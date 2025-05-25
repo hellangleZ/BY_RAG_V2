@@ -529,3 +529,149 @@ id,text
 > 如果出现 UI Bug，刷新可以解决！
 ```
 
+## FastAPI API 文档
+
+除了 Streamlit Web UI，本项目还提供了一个 FastAPI 接口，允许通过编程方式与问答系统进行交互。
+
+### 运行 API 服务器
+
+1.  **安装依赖**:
+    确保所有必要的 Python 包已安装。进入项目根目录并运行：
+    ```bash
+    pip install -r requirements.txt
+    ```
+    这会安装 FastAPI, Uvicorn, 以及 `core_logic.py` 和 `api.py` 所需的其他依赖。
+
+2.  **启动服务器**:
+    在项目根目录下，使用以下命令启动 API 服务器：
+    ```bash
+    python api.py
+    ```
+    或者，您也可以使用 Uvicorn直接运行，这提供了更多的配置选项 (例如，工作进程数量):
+    ```bash
+    uvicorn api:app --reload --host 0.0.0.0 --port 8000
+    ```
+    参数说明:
+    *   `api:app`: 指向 `api.py` 文件中的 FastAPI 应用实例 `app`。
+    *   `--reload`: 开发时使用，服务器会在代码更改后自动重启。生产环境请移除此选项。
+    *   `--host 0.0.0.0`: 使服务器可以从本地网络中的其他设备访问。
+    *   `--port 8000`: 指定服务器监听的端口。
+
+3.  **API 文档 (Swagger UI & ReDoc)**:
+    服务器运行后，您可以在以下路径访问自动生成的 API 文档：
+    *   **Swagger UI**: [http://localhost:8000/docs](http://localhost:8000/docs)
+    *   **ReDoc**: [http://localhost:8000/redoc](http://localhost:8000/redoc)
+    这些界面提供了详细的端点信息、请求/响应模型，并允许直接在浏览器中进行 API 调用测试。
+
+### API 端点
+
+#### `/api/health` (GET)
+
+*   **描述**: 检查 API 服务的健康状况以及核心逻辑组件（如数据文件）的一致性。
+*   **请求**: 无请求体。
+*   **响应 (200 OK)**:
+    ```json
+    {
+      "status": "ok",
+      "message": "API is healthy and core logic components seem okay.",
+      "core_logic_report": [
+        "Info: Questions list file exists: /path/to/your/project/questions.pkl",
+        "Info: Questions list size: 150",
+        "Info: Documents list file exists: /path/to/your/project/documents.pkl",
+        "Info: Documents list size: 75",
+        // ... other consistency checks ...
+      ]
+    }
+    ```
+    如果 `core_logic_report` 中包含 "Warning:" 或 "Error:" 条目，`message` 字段会反映核心逻辑可能存在问题。
+
+#### `/api/query` (POST)
+
+*   **描述**: 提交一个问题，系统将使用已构建的向量库和 BM25（如果启用）进行检索，并生成答案。
+*   **请求体**:
+    ```json
+    {
+      "question": "您的问题是什么?",
+      "vectorizer_params": {
+        "model_type": "local", 
+        "model_name": "all-MiniLM-L6-v2", 
+        "device": "cpu"
+      },
+      "use_bm25": false
+    }
+    ```
+    *   `question` (string, required): 用户提出的问题。
+    *   `vectorizer_params` (object, optional): 指定向量化时使用的模型参数。
+        *   如果未提供，API 将尝试使用默认配置：首先检查 Azure OpenAI 环境变量 (`AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY` 等)，如果配置完整则使用 Azure OpenAI；否则，使用本地默认模型 (如 `all-MiniLM-L6-v2` 在 CPU 上)。
+        *   示例 (Azure):
+            ```json
+            {
+              "model_type": "azure_openai",
+              "api_key": "YOUR_AZURE_API_KEY",
+              "api_base": "YOUR_AZURE_ENDPOINT",
+              "api_version": "2023-05-15",
+              "embedding_model": "text-embedding-ada-002"
+            }
+            ```
+    *   `use_bm25` (boolean, optional): 是否在检索中结合 BM25 算法。默认为 `false`。
+
+*   **响应 (200 OK - 成功)**:
+    ```json
+    {
+      "answer": "这是针对您问题的答案...",
+      "source_documents": [
+        {
+          "id": "doc_chunk_id_1",
+          "text": "包含答案的第一个相关文档片段...",
+          "source": "original_document_name_1.pdf"
+        },
+        {
+          "id": "doc_chunk_id_2",
+          "text": "包含答案的第二个相关文档片段...",
+          "source": "original_document_name_2.txt"
+        }
+      ],
+      "related_questions": [
+        {
+          "question_text": "一个相似的预生成问题?",
+          "similarity": 0.95
+        }
+      ],
+      "error": null
+    }
+    ```
+    *   `source_documents`: 列出与答案最相关的文档片段。
+    *   `related_questions`: 列出与用户问题相似的、在构建向量库时可能生成的问题。
+
+*   **错误响应**:
+    *   **400 Bad Request**: 通常表示核心逻辑在处理请求时遇到问题，例如所需的数据文件（索引、映射等）丢失。错误详情会包含具体信息。
+        ```json
+        {
+          "detail": "Error from core logic: Missing required files: /path/to/vector_index_questions.faiss. Please rebuild the database."
+        }
+        ```
+    *   **422 Unprocessable Entity**: 请求体不符合 Pydantic 模型定义的结构（例如，字段缺失、类型错误）。
+        ```json
+        {
+          "detail": [
+            {
+              "loc": ["body", "question"],
+              "msg": "field required",
+              "type": "value_error.missing"
+            }
+          ]
+        }
+        ```
+    *   **500 Internal Server Error**: API 或核心逻辑中发生未预料的错误，或者默认的 Azure OpenAI 配置不完整但被选为默认向量化器。
+        ```json
+        {
+          "detail": "An unexpected error occurred: [具体错误信息]"
+        }
+        ```
+        或者
+        ```json
+        {
+          "detail": "Default Azure OpenAI configuration is incomplete. Missing: api_key. Check API key, endpoint, version, and model name in environment variables."
+        }
+        ```
+

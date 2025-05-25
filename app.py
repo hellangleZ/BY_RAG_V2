@@ -1,98 +1,41 @@
 import streamlit as st
-from data_loader import load_documents
-from vectorizer import vectorize_questions, vectorize_documents, build_vector_db, get_vector_model
-from retriever import retrieve_documents
-from answer_generator import generate_final_answer
 import os
 from dotenv import load_dotenv
-#import numpy as np
-import faiss
-import pickle
-#import time
-from functools import lru_cache
-import hashlib
-from rank_bm25 import BM25Okapi
+import pickle # Keep for PREVIOUS_QUESTIONS_FILE in debug tab, if not moved
+
+# Import functions from core_logic.py
+from core_logic import (
+    handle_document_processing_pipeline,
+    handle_query_pipeline,
+    get_previous_questions, # For debug tab
+    verify_data_consistency_core, # For debug tab
+    BASE_DIR, # If needed for paths not managed by core_logic, e.g. temp uploads
+    DOCUMENTS_DIR, # Potentially for direct inspection if ever needed by UI
+    generate_file_hash # May be needed if app.py handles file pre-checks
+)
 
 # 加载环境变量
 load_dotenv()
 
-# 显示当前工作目录
-current_dir = os.path.dirname(os.path.abspath(__file__))
+# 显示当前工作目录 (app.py's location)
+current_app_dir = os.path.dirname(os.path.abspath(__file__))
 
-print(f"AZURE_OPENAI_ENDPOINT in app.py: {os.getenv('AZURE_OPENAI_ENDPOINT')}")
+print(f"AZURE_OPENAI_ENDPOINT in app.py (after core_logic import): {os.getenv('AZURE_OPENAI_ENDPOINT')}")
+print(f"BASE_DIR from core_logic: {BASE_DIR}")
 
-# 定义索引文件路径
-INDEX_FILE_QUESTIONS = "vector_index_questions.faiss"
-INDEX_FILE_DOCUMENTS = "vector_index_documents.faiss"
-MAPPING_FILE = "question_to_doc_mapping.pkl"
-PREVIOUS_QUESTIONS_FILE = "previous_questions.pkl"
-
-@st.cache_resource
-def get_generate_questions():
-    """使用 Streamlit 缓存机制加载 generate_questions 函数"""
-    from question_generator import generate_questions
-    return generate_questions
-
-@st.cache_data
-def process_documents_with_questions(documents):
-    """
-    处理文档并生成问题，使用 Streamlit 缓存避免重复处理
-    """
-    print("开始处理文档和生成问题...")
-    print(f"文档数量: {len(documents)}")
-    
-    generate_questions = get_generate_questions()
-    questions = []
-    question_to_doc_mapping = {}
-    
-    for doc in documents:
-        generated_questions = generate_questions([doc])
-        questions.extend(generated_questions)
-        question_to_doc_mapping.update({q: doc["id"] for q in generated_questions})
-    
-    print("文档处理完成")
-    return questions, question_to_doc_mapping
-
-def verify_data_consistency():
-    """��证数据一致性"""
-    files_to_check = {
-        "questions.pkl": (list, "问题列表"),
-        "documents.pkl": (list, "文档列表"),
-        "question_to_doc_mapping.pkl": (dict, "问题文档映射"),
-        "vector_index_questions.faiss": (None, "问题向量索引"),
-        "vector_index_documents.faiss": (None, "文档向量索引")
-    }
-    
-    for filename, (expected_type, desc) in files_to_check.items():
-        filepath = os.path.join(current_dir, filename)
-        if not os.path.exists(filepath):
-            print(f"警告: {desc} 文件不存在: {filepath}")
-            continue
-            
-        if expected_type:
-            with open(filepath, 'rb') as f:
-                data = pickle.load(f)
-                if not isinstance(data, expected_type):
-                    print(f"警告: {desc} 类型不正确")
-                print(f"{desc} 大小: {len(data)}")
-
-def generate_file_hash(file_path):
-    """生成文件的SHA256哈希值。"""
-    sha256_hash = hashlib.sha256()
-    with open(file_path, "rb") as f:
-        for byte_block in iter(lambda: f.read(4096), b""):
-            sha256_hash.update(byte_block)
-    return sha256_hash.hexdigest()
 
 def main():
     # 添加一个清理缓存的按钮
     if st.sidebar.button("清理缓存"):
-        st.cache_resource.clear()
-        st.cache_data.clear()
-        st.session_state.pop('vectorizer_params', None)  # 清除存储的 vectorizer_params
-        st.success("缓存已清理")
+        st.cache_resource.clear() # Clears Streamlit's internal caching for functions decorated with @st.cache_resource
+        st.cache_data.clear()    # Clears Streamlit's internal caching for functions decorated with @st.cache_data
+        # Core logic's data (pickles, FAISS indexes) are not cleared by this.
+        # A separate mechanism in core_logic or triggered via API would be needed to clear those.
+        st.session_state.pop('vectorizer_params', None)  # Clear vectorizer_params from session
+        st.success("Streamlit UI缓存已清理。核心数据（如向量库）需通过其他方式管理。")
 
-    verify_data_consistency()
+    # Initial consistency check displayed in debug tab, but good to call once if needed.
+    # verify_data_consistency_core() 
     st.title("文档问答系统")
 
     # 创建选项卡
