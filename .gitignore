@@ -6,3 +6,8 @@ __pycache__/
 *.faiss
 *.pkl
 /documents/
+
+# Auth + multi-tenancy runtime artifacts
+auth.db
+/tenant_data/
+.pytest_cache/

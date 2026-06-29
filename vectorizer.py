@@ -1,4 +1,3 @@
-from sentence_transformers import SentenceTransformer
 import faiss
 import numpy as np
 from functools import lru_cache
@@ -23,6 +22,7 @@ def get_vector_model(model_type='local', model_name='all-mpnet-base-v2', device=
         object: 初始化后的模型对象。
     """
     if model_type == 'local':
+        from sentence_transformers import SentenceTransformer  # 延迟导入，避免无 torch 环境导入失败
         return SentenceTransformer(model_name, device=device)
     elif model_type == 'azure_openai':
         openai.api_type = "azure"

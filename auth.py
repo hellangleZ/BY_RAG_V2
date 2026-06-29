@@ -1,0 +1,284 @@
+"""Authentication and tenant/user management.
+
+Provides:
+    * A small SQLite-backed store for tenants and users.
+    * Password hashing/verification (bcrypt).
+    * JWT access-token creation/decoding (python-jose).
+    * FastAPI dependencies used to protect endpoints and resolve the calling
+      user's tenant.
+
+The database location can be overridden with the ``AUTH_DB_PATH`` environment
+variable (useful for tests). The JWT signing secret comes from
+``AUTH_SECRET_KEY``; a development default is used when it is not set, and a
+warning is printed so it is not silently relied upon in production.
+"""
+
+import os
+import re
+import uuid
+import sqlite3
+import secrets
+import datetime as _dt
+from typing import Optional
+
+import bcrypt
+from jose import jwt, JWTError
+from pydantic import BaseModel
+from fastapi import Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer
+
+# --- Configuration --------------------------------------------------------
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+_DEFAULT_DB_PATH = os.path.join(BASE_DIR, "auth.db")
+
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "60"))
+
+# Random per-process fallback secret, used only when AUTH_SECRET_KEY is unset.
+# Being random (not a published constant) and regenerated each process, it
+# cannot be used by an attacker to forge tokens.
+_EPHEMERAL_SECRET = secrets.token_urlsafe(64)
+
+# bcrypt only hashes the first 72 bytes of the input.
+_BCRYPT_MAX_BYTES = 72
+
+_USERNAME_RE = re.compile(r"^[A-Za-z0-9_.@+-]{3,64}$")
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="api/auth/token")
+
+
+def get_secret_key() -> str:
+    """Returns the JWT signing secret.
+
+    Prefers ``AUTH_SECRET_KEY``; otherwise falls back to a random per-process
+    secret (with a warning) so there is never a publicly-known default that
+    could be used to forge tokens.
+    """
+    secret = os.getenv("AUTH_SECRET_KEY")
+    if not secret:
+        print("WARNING: AUTH_SECRET_KEY not set; using a random per-process secret. "
+              "Tokens will not survive a restart or work across multiple workers. "
+              "Set AUTH_SECRET_KEY for any real deployment.")
+        return _EPHEMERAL_SECRET
+    return secret
+
+
+def get_db_path() -> str:
+    """Returns the SQLite database path (env-overridable, read at call time)."""
+    return os.getenv("AUTH_DB_PATH", _DEFAULT_DB_PATH)
+
+
+# --- Pydantic models ------------------------------------------------------
+class Token(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+
+class UserCreate(BaseModel):
+    username: str
+    password: str
+    # If tenant_id is provided, join that existing tenant; otherwise a new
+    # tenant is created using tenant_name (or the username) as its display name.
+    tenant_id: Optional[str] = None
+    tenant_name: Optional[str] = None
+
+
+class TenantUserCreate(BaseModel):
+    """Payload for adding a member to the caller's own tenant."""
+    username: str
+    password: str
+
+
+class UserPublic(BaseModel):
+    id: int
+    username: str
+    tenant_id: str
+    is_active: bool
+
+
+# --- Database layer -------------------------------------------------------
+
+def _connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(get_db_path())
+    conn.row_factory = sqlite3.Row
+    # Enforce foreign keys for referential integrity between users and tenants.
+    conn.execute("PRAGMA foreign_keys = ON;")
+    return conn
+
+
+def init_db() -> None:
+    """Creates the tenants/users tables if they do not exist."""
+    db_dir = os.path.dirname(get_db_path())
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
+    with _connect() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tenants (
+                id         TEXT PRIMARY KEY,
+                name       TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                username        TEXT NOT NULL UNIQUE,
+                hashed_password TEXT NOT NULL,
+                tenant_id       TEXT NOT NULL,
+                is_active       INTEGER NOT NULL DEFAULT 1,
+                created_at      TEXT NOT NULL,
+                FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+            )
+            """
+        )
+        conn.commit()
+
+
+# --- Password helpers -----------------------------------------------------
+
+def _to_bcrypt_bytes(password: str) -> bytes:
+    """Encodes and safely truncates a password for bcrypt's 72-byte limit."""
+    return password.encode("utf-8")[:_BCRYPT_MAX_BYTES]
+
+
+def hash_password(password: str) -> str:
+    if not password:
+        raise ValueError("Password must not be empty.")
+    return bcrypt.hashpw(_to_bcrypt_bytes(password), bcrypt.gensalt()).decode("utf-8")
+
+
+def verify_password(password: str, hashed_password: str) -> bool:
+    try:
+        return bcrypt.checkpw(_to_bcrypt_bytes(password), hashed_password.encode("utf-8"))
+    except (ValueError, TypeError):
+        return False
+
+
+# --- Tenant / user operations --------------------------------------------
+
+def create_tenant(name: str) -> str:
+    """Creates a new tenant with a generated id and returns the id."""
+    tenant_id = uuid.uuid4().hex  # 32 hex chars -> valid tenant id
+    now = _dt.datetime.now(_dt.timezone.utc).isoformat()
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)",
+            (tenant_id, name, now),
+        )
+        conn.commit()
+    return tenant_id
+
+
+def tenant_exists(tenant_id: str) -> bool:
+    with _connect() as conn:
+        row = conn.execute("SELECT 1 FROM tenants WHERE id = ?", (tenant_id,)).fetchone()
+    return row is not None
+
+
+def get_user_by_username(username: str) -> Optional[dict]:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM users WHERE username = ?", (username,)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def create_user(username: str, password: str,
+                tenant_id: Optional[str] = None,
+                tenant_name: Optional[str] = None) -> dict:
+    """Creates a user. Creates a new tenant when ``tenant_id`` is not given.
+
+    Raises ``ValueError`` for invalid input, duplicate usernames, or an unknown
+    ``tenant_id``.
+    """
+    if not _USERNAME_RE.match(username or ""):
+        raise ValueError("Invalid username. Use 3-64 chars of [A-Za-z0-9_.@+-].")
+    if not password:
+        raise ValueError("Password must not be empty.")
+    if get_user_by_username(username) is not None:
+        raise ValueError("Username already exists.")
+
+    if tenant_id is None:
+        tenant_id = create_tenant(tenant_name or username)
+    elif not tenant_exists(tenant_id):
+        raise ValueError("Unknown tenant_id.")
+
+    now = _dt.datetime.now(_dt.timezone.utc).isoformat()
+    hashed = hash_password(password)
+    with _connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO users (username, hashed_password, tenant_id, is_active, created_at) "
+            "VALUES (?, ?, ?, 1, ?)",
+            (username, hashed, tenant_id, now),
+        )
+        conn.commit()
+        user_id = cur.lastrowid
+    return {
+        "id": user_id,
+        "username": username,
+        "tenant_id": tenant_id,
+        "is_active": True,
+    }
+
+
+def authenticate_user(username: str, password: str) -> Optional[dict]:
+    """Returns the user dict if credentials are valid and the user is active."""
+    user = get_user_by_username(username)
+    if not user:
+        return None
+    if not user["is_active"]:
+        return None
+    if not verify_password(password, user["hashed_password"]):
+        return None
+    return user
+
+
+# --- JWT helpers ----------------------------------------------------------
+
+def create_access_token(data: dict, expires_delta: Optional[_dt.timedelta] = None) -> str:
+    to_encode = data.copy()
+    expire = _dt.datetime.now(_dt.timezone.utc) + (
+        expires_delta or _dt.timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    )
+    to_encode["exp"] = expire
+    return jwt.encode(to_encode, get_secret_key(), algorithm=ALGORITHM)
+
+
+def decode_access_token(token: str) -> dict:
+    """Decodes a token, raising ``JWTError`` on any problem."""
+    return jwt.decode(token, get_secret_key(), algorithms=[ALGORITHM])
+
+
+# --- FastAPI dependency ---------------------------------------------------
+
+def get_current_user(token: str = Depends(oauth2_scheme)) -> UserPublic:
+    """FastAPI dependency that resolves and validates the calling user."""
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    try:
+        payload = decode_access_token(token)
+        username = payload.get("sub")
+        if not username:
+            raise credentials_exception
+    except JWTError:
+        raise credentials_exception
+
+    user = get_user_by_username(username)
+    if user is None:
+        raise credentials_exception
+    if not user["is_active"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Inactive user"
+        )
+    return UserPublic(
+        id=user["id"],
+        username=user["username"],
+        tenant_id=user["tenant_id"],
+        is_active=bool(user["is_active"]),
+    )

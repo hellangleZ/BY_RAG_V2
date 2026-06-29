@@ -72,25 +72,39 @@ def chunk_text(text, chunk_size=2000):
         chunks.append(text[i:i + chunk_size])  # 切分文本并添加到列表
     return chunks  # 返回文本块列表
 
-def load_documents(directory, chunk_sizes=[500]):
+def load_documents(directory, chunk_sizes=None, specific_files=None):
     """
     载入指定目录的文档，并根据多个 chunk_size 切分为多个块。
 
     参数:
         directory (str): 包含文档的目录路径。
-        chunk_sizes (list of int): 每个块的最大字符数列表。
+        chunk_sizes (list of int): 每个块的最大字符数列表。默认为 [500]。
+        specific_files (list of str, optional): 仅处理这些具体文件路径（绝对或相对）。
+            如果为 None，则扫描整个 directory。
 
     返回:
         list of dict: 切分后的文档块列表，每个块包含ID、chunk_size和文本。
     """
+    if chunk_sizes is None:
+        chunk_sizes = [500]  # 使用默认值，避免可变默认参数带来的副作用
+
     documents = []  # 初始化文档列表
     meta_files = {"processed_files.txt", "processed_hashes.txt"}  # 定义要排除的元文件
 
-    for filename in os.listdir(directory):
+    # 确定要遍历的文件名集合
+    if specific_files is not None:
+        # 仅处理调用方指定的文件（取其 basename，统一在 directory 下解析）
+        filenames = [os.path.basename(fp) for fp in specific_files]
+    else:
+        filenames = os.listdir(directory)
+
+    for filename in filenames:
         if filename in meta_files:
             continue  # 跳过元文件
 
         file_path = os.path.join(directory, filename)  # 获取文件完整路径
+        if not os.path.isfile(file_path):
+            continue  # 跳过不存在的文件或目录
         if filename.endswith(".csv"):
             docs = load_documents_from_csv(file_path)  # 加载CSV文件
         elif filename.endswith(".pdf"):

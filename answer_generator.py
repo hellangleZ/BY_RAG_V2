@@ -10,12 +10,22 @@ AZURE_OPENAI_API_KEY = os.getenv("AZURE_OPENAI_API_KEY")  # 从环境变量获�
 DEPLOYMENT_NAME = os.getenv("DEPLOYMENT_NAME")  # 从环境变量获取部署名称
 API_VERSION = "2024-10-21"  # 使用有效的API版本
 
-# 初始化AzureOpenAI客户端
-client = AzureOpenAI(
-    azure_endpoint=AZURE_OPENAI_ENDPOINT,
-    api_key=AZURE_OPENAI_API_KEY,
-    api_version=API_VERSION
-)
+# 延迟初始化 AzureOpenAI 客户端：仅在真正调用时创建，
+# 避免在缺少 Azure 凭据的环境（如本地模型 / 单元测试）中导入即失败。
+_client = None
+
+
+def get_client():
+    """惰性创建并返回 AzureOpenAI 客户端。"""
+    global _client
+    if _client is None:
+        _client = AzureOpenAI(
+            azure_endpoint=AZURE_OPENAI_ENDPOINT,
+            api_key=AZURE_OPENAI_API_KEY,
+            api_version=API_VERSION,
+        )
+    return _client
+
 
 print(f"Using Azure OpenAI Endpoint in answer_generator.py: {AZURE_OPENAI_ENDPOINT}")  # 添加调试信息
 
@@ -34,7 +44,7 @@ def generate_final_answer(context, user_question):
         start_time = time.time()  # 记录开始时间
         if not context or not user_question:
             raise ValueError("Context and user question must be provided")
-        response = client.chat.completions.create(
+        response = get_client().chat.completions.create(
             model=DEPLOYMENT_NAME,  # 使用部署名称作为模型
             messages=[
                 {"role": "system", "content": "You are a helpful assistant."},

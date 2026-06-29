@@ -1,225 +1,305 @@
-import pytest
-from fastapi.testclient import TestClient
+"""API-level tests for the multi-tenant FastAPI service.
+
+The heavy RAG pipeline (handle_query_pipeline / handle_document_processing_pipeline)
+is mocked so these tests focus on auth, tenant scoping, request validation and
+response shaping.
+"""
+
 from unittest.mock import patch
-import os
 
-# Ensure the app can find core_logic and other modules
-import sys
-# Add the parent directory to sys.path to allow imports from the root project folder
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+from conftest import register_and_login
 
-from api import app # Import the FastAPI app instance
 
-# Initialize TestClient
-client = TestClient(app)
+# --- Health (public) ------------------------------------------------------
+def test_health_is_public(client):
+    resp = client.get("/api/health")
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "ok"
 
-# --- Test for /api/health ---
-@patch("api.verify_data_consistency_core") # Mocking to isolate API test
-def test_health_check(mock_verify_consistency):
-    mock_verify_consistency.return_value = ["Mocked: Core logic check passed."]
-    response = client.get("/api/health")
-    assert response.status_code == 200
-    json_response = response.json()
-    assert "status" in json_response
-    assert "message" in json_response
-    assert "core_logic_report" in json_response
-    assert json_response["status"] == "ok"
-    assert "Mocked: Core logic check passed." in json_response["core_logic_report"]
 
-# --- Tests for /api/query ---
+# --- Registration / login -------------------------------------------------
+def test_register_and_login_flow(client):
+    headers, reg = register_and_login(client, "alice", "secret123")
+    assert reg["username"] == "alice"
+    assert reg["tenant_id"]
+    me = client.get("/api/me", headers=headers)
+    assert me.status_code == 200
+    assert me.json()["username"] == "alice"
+    assert me.json()["tenant_id"] == reg["tenant_id"]
 
-# 1. Success Case
-@patch("api.handle_query_pipeline") 
-def test_query_success(mock_handle_query):
-    mock_core_response = {
-        "answer": "This is a test answer.",
-        "related_documents": [
-            {"id": "doc1", "text": "Test document 1 text", "source": "TestSource1"}
-        ],
-        "related_questions": [
-            {"question_text": "Related Q1?", "similarity": 0.9}
-        ]
-    }
-    mock_handle_query.return_value = mock_core_response
 
-    payload = {
-        "question": "What is a test?",
-        "vectorizer_params": {"model_type": "local", "model_name": "all-MiniLM-L6-v2", "device": "cpu"},
-        "use_bm25": False
-    }
-    response = client.post("/api/query", json=payload)
+def test_register_duplicate_username(client):
+    register_and_login(client, "alice", "secret123")
+    dup = client.post("/api/auth/register", json={"username": "alice", "password": "x2yzzz"})
+    assert dup.status_code == 400
+    assert "already exists" in dup.json()["detail"]
 
-    assert response.status_code == 200
-    json_response = response.json()
-    
-    assert json_response["answer"] == mock_core_response["answer"]
-    assert len(json_response["source_documents"]) == 1
-    assert json_response["source_documents"][0]["text"] == mock_core_response["related_documents"][0]["text"]
-    assert json_response["related_questions"][0]["question_text"] == mock_core_response["related_questions"][0]["question_text"]
-    assert json_response.get("error") is None
-    
-    mock_handle_query.assert_called_once_with(
-        user_query_text=payload["question"],
-        vectorizer_config=payload["vectorizer_params"],
-        use_bm25_flag=payload["use_bm25"]
+
+def test_register_invalid_username(client):
+    resp = client.post("/api/auth/register", json={"username": "ab", "password": "secret123"})
+    assert resp.status_code == 400
+
+
+def test_login_wrong_password(client):
+    register_and_login(client, "alice", "secret123")
+    resp = client.post("/api/auth/token", data={"username": "alice", "password": "nope"})
+    assert resp.status_code == 401
+
+
+def test_register_ignores_client_tenant_id(client):
+    """A client-supplied tenant_id on public register must be ignored."""
+    _, owner = register_and_login(client, "owner", "secret123")
+    resp = client.post(
+        "/api/auth/register",
+        json={"username": "intruder", "password": "secret123", "tenant_id": owner["tenant_id"]},
     )
-
-# 2.a. Error Case from Core Logic (400 type)
-@patch("api.handle_query_pipeline")
-def test_query_core_logic_error_400(mock_handle_query):
-    mock_error_message = "Test error from core logic due to Missing required files"
-    mock_handle_query.return_value = {"error": mock_error_message}
-    payload = {"question": "This will cause a 400 error"} # Default vectorizer_params and use_bm25
-    response = client.post("/api/query", json=payload)
-    assert response.status_code == 400
-    json_response = response.json()
-    assert "detail" in json_response
-    assert json_response["detail"] == mock_error_message
-
-# 2.b. Error Case from Core Logic (500 type)
-@patch("api.handle_query_pipeline")
-def test_query_core_logic_error_500(mock_handle_query):
-    mock_error_message = "Some other internal server error in core logic"
-    mock_handle_query.return_value = {"error": mock_error_message}
-    payload = {"question": "This will cause a 500 error"} # Default vectorizer_params and use_bm25
-    response = client.post("/api/query", json=payload)
-    assert response.status_code == 500
-    json_response = response.json()
-    assert "detail" in json_response
-    assert json_response["detail"] == mock_error_message
-    
-# 3. Validation Error Case (Invalid Payload)
-def test_query_validation_error_missing_question():
-    payload = {"not_question": "This is not the question field"} 
-    response = client.post("/api/query", json=payload)
-    assert response.status_code == 422 
-
-def test_query_validation_error_wrong_type():
-    payload = {"question": 12345, "use_bm25": "not_a_boolean"} 
-    response = client.post("/api/query", json=payload)
-    assert response.status_code == 422
-
-# --- Test for default vectorizer_params logic in /api/query ---
-@patch("api.handle_query_pipeline")
-def test_query_default_vectorizer_params_local(mock_handle_query):
-    mock_handle_query.return_value = {"answer": "Default local works"}
-    
-    original_azure_endpoint = os.environ.pop("AZURE_OPENAI_ENDPOINT", None)
-    original_azure_key = os.environ.pop("AZURE_OPENAI_API_KEY", None)
-
-    try:
-        response = client.post("/api/query", json={"question": "Test local default"})
-        assert response.status_code == 200
-        mock_handle_query.assert_called_once_with(
-            user_query_text="Test local default",
-            vectorizer_config={
-                "model_type": "local",
-                "model_name": os.getenv("DEFAULT_LOCAL_MODEL_NAME", "all-MiniLM-L6-v2"),
-                "device": os.getenv("DEFAULT_LOCAL_DEVICE", "cpu")
-            },
-            use_bm25_flag=False 
-        )
-    finally:
-        if original_azure_endpoint is not None:
-            os.environ["AZURE_OPENAI_ENDPOINT"] = original_azure_endpoint
-        if original_azure_key is not None:
-            os.environ["AZURE_OPENAI_API_KEY"] = original_azure_key
+    assert resp.status_code == 201
+    # A brand-new tenant is created instead of joining the owner's tenant.
+    assert resp.json()["tenant_id"] != owner["tenant_id"]
 
 
-@patch("api.handle_query_pipeline")
-def test_query_default_vectorizer_params_azure_success(mock_handle_query):
-    """Tests Azure default params when all AZURE env vars are correctly set."""
-    mock_handle_query.return_value = {"answer": "Default Azure works"}
-    
-    temp_azure_vars = {
-        "AZURE_OPENAI_ENDPOINT": "https://test-endpoint.openai.azure.com/",
-        "AZURE_OPENAI_API_KEY": "test-azure-key-for-default-success",
-        "AZURE_OPENAI_API_VERSION": "2023-05-15", # Assuming this is the default in api.py or from env
-        "AZURE_OPENAI_EMBEDDING_MODEL": "text-embedding-ada-002" # Assuming this is default
+def test_add_tenant_user_requires_auth(client):
+    resp = client.post("/api/tenant/users", json={"username": "x", "password": "secret123"})
+    assert resp.status_code == 401
+
+
+def test_add_tenant_user_shares_tenant(client):
+    headers, owner = register_and_login(client, "owner", "secret123")
+    resp = client.post(
+        "/api/tenant/users",
+        json={"username": "teammate", "password": "secret123"},
+        headers=headers,
+    )
+    assert resp.status_code == 201
+    assert resp.json()["tenant_id"] == owner["tenant_id"]
+    # The new member can log in and resolves to the same tenant.
+    tok = client.post("/api/auth/token", data={"username": "teammate", "password": "secret123"})
+    assert tok.status_code == 200
+    member_headers = {"Authorization": f"Bearer {tok.json()['access_token']}"}
+    me = client.get("/api/me", headers=member_headers).json()
+    assert me["tenant_id"] == owner["tenant_id"]
+
+
+def test_add_tenant_user_duplicate_username(client):
+    headers, _ = register_and_login(client, "owner", "secret123")
+    dup = client.post(
+        "/api/tenant/users",
+        json={"username": "owner", "password": "secret123"},
+        headers=headers,
+    )
+    assert dup.status_code == 400
+
+
+# --- Auth enforcement -----------------------------------------------------
+def test_query_requires_auth(client):
+    resp = client.post("/api/query", json={"question": "hi"})
+    assert resp.status_code == 401
+
+
+def test_me_requires_auth(client):
+    assert client.get("/api/me").status_code == 401
+
+
+def test_invalid_token_rejected(client):
+    resp = client.get("/api/me", headers={"Authorization": "Bearer garbage.token.here"})
+    assert resp.status_code == 401
+
+
+def test_expired_token_rejected_at_api(client, auth_headers):
+    import datetime as dt
+    import auth
+    token = auth.create_access_token(
+        {"sub": "alice"}, expires_delta=dt.timedelta(seconds=-1)
+    )
+    resp = client.get("/api/me", headers={"Authorization": f"Bearer {token}"})
+    assert resp.status_code == 401
+
+
+def test_token_without_sub_rejected(client):
+    import auth
+    token = auth.create_access_token({"tenant_id": "whatever"})  # no 'sub'
+    resp = client.get("/api/me", headers={"Authorization": f"Bearer {token}"})
+    assert resp.status_code == 401
+
+
+def test_token_for_deleted_user_rejected(client):
+    import auth
+    # Token references a user that was never persisted.
+    token = auth.create_access_token({"sub": "ghost-user"})
+    resp = client.get("/api/me", headers={"Authorization": f"Bearer {token}"})
+    assert resp.status_code == 401
+
+
+# --- Query (mocked pipeline) ----------------------------------------------
+def test_query_success_passes_tenant(client, auth_headers):
+    me = client.get("/api/me", headers=auth_headers).json()
+    tenant_id = me["tenant_id"]
+
+    mock_resp = {
+        "answer": "A test answer.",
+        "related_documents": [{"doc_id": "doc1", "text": "Doc text", "source": "src1"}],
+        "related_questions": [{"question_text": "Related?", "similarity": 0.9}],
     }
-    original_env_vars = {}
-    for k,v_test in temp_azure_vars.items():
-        original_env_vars[k] = os.environ.get(k)
-        os.environ[k] = v_test
-        
-    try:
-        response = client.post("/api/query", json={"question": "Test Azure default success"})
-        assert response.status_code == 200 
-        json_response = response.json()
-        assert json_response["answer"] == "Default Azure works"
-        
-        mock_handle_query.assert_called_once_with(
-            user_query_text="Test Azure default success",
-            vectorizer_config={
-                "model_type": "azure_openai",
-                "api_key": temp_azure_vars["AZURE_OPENAI_API_KEY"],
-                "api_base": temp_azure_vars["AZURE_OPENAI_ENDPOINT"],
-                "api_version": temp_azure_vars["AZURE_OPENAI_API_VERSION"],
-                "embedding_model": temp_azure_vars["AZURE_OPENAI_EMBEDDING_MODEL"]
-            },
-            use_bm25_flag=False
-        )
-    finally:
-        for k,v_orig in original_env_vars.items():
-            if v_orig is None: os.environ.pop(k, None)
-            else: os.environ[k] = v_orig
-
-@patch("api.handle_query_pipeline")
-def test_query_default_vectorizer_params_azure_fail_incomplete_env(mock_handle_query):
-    """Tests that an error is raised if Azure default is chosen but env vars are incomplete."""
-    # Ensure AZURE_OPENAI_ENDPOINT is set to trigger Azure default path, but API_KEY is missing
-    original_endpoint = os.environ.get("AZURE_OPENAI_ENDPOINT")
-    original_key = os.environ.get("AZURE_OPENAI_API_KEY")
-
-    os.environ["AZURE_OPENAI_ENDPOINT"] = "https://test-endpoint.openai.azure.com/"
-    if "AZURE_OPENAI_API_KEY" in os.environ:
-        del os.environ["AZURE_OPENAI_API_KEY"] # Ensure key is missing
-
-    try:
-        response = client.post("/api/query", json={"question": "Test Azure default incomplete"})
-        # Expecting 500 based on api.py logic:
-        # `if not all(k in vectorizer_params_to_use and vectorizer_params_to_use[k] for k in [...]`
-        # `raise HTTPException(status_code=500, detail=f"Default Azure OpenAI configuration is incomplete. Missing: {', '.join(missing_params)}")`
-        assert response.status_code == 500
-        json_response = response.json()
-        assert "Default Azure OpenAI configuration is incomplete" in json_response.get("detail", "")
-        assert "api_key" in json_response.get("detail", "").lower() # Check if "api_key" is mentioned as missing
-        mock_handle_query.assert_not_called() # Pipeline should not be called if config fails
-    finally:
-        # Restore original environment variables
-        if original_endpoint is None: os.environ.pop("AZURE_OPENAI_ENDPOINT", None)
-        else: os.environ["AZURE_OPENAI_ENDPOINT"] = original_endpoint
-        if original_key is None: os.environ.pop("AZURE_OPENAI_API_KEY", None)
-        else: os.environ["AZURE_OPENAI_API_KEY"] = original_key
-
-# Additional test for use_bm25 default value
-@patch("api.handle_query_pipeline") 
-def test_query_default_use_bm25(mock_handle_query):
-    mock_handle_query.return_value = {"answer": "BM25 default test"}
-    payload = {
-        "question": "Test use_bm25 default",
-        # use_bm25 is omitted, should default to False as per api.py
-    }
-    response = client.post("/api/query", json=payload)
-    assert response.status_code == 200
-    # Default vectorizer params will be used, check based on env
-    expected_default_vectorizer_params = {
-        "model_type": "local",
-        "model_name": os.getenv("DEFAULT_LOCAL_MODEL_NAME", "all-MiniLM-L6-v2"),
-        "device": os.getenv("DEFAULT_LOCAL_DEVICE", "cpu")
-    }
-    if os.getenv("AZURE_OPENAI_ENDPOINT") and os.getenv("AZURE_OPENAI_API_KEY") and \
-       os.getenv("AZURE_OPENAI_API_VERSION") and os.getenv("AZURE_OPENAI_EMBEDDING_MODEL"):
-         expected_default_vectorizer_params = {
-            "model_type": "azure_openai",
-            "api_key": os.getenv("AZURE_OPENAI_API_KEY"),
-            "api_base": os.getenv("AZURE_OPENAI_ENDPOINT"),
-            "api_version": os.getenv("AZURE_OPENAI_API_VERSION"),
-            "embedding_model": os.getenv("AZURE_OPENAI_EMBEDDING_MODEL")
+    with patch("api.handle_query_pipeline", return_value=mock_resp) as mock_pipe:
+        payload = {
+            "question": "What is a test?",
+            "vectorizer_params": {"model_type": "local", "model_name": "m", "device": "cpu"},
+            "use_bm25": False,
         }
-    
-    mock_handle_query.assert_called_once_with(
-        user_query_text=payload["question"],
-        vectorizer_config=expected_default_vectorizer_params,
-        use_bm25_flag=False # This is the key assertion for this test
+        resp = client.post("/api/query", json=payload, headers=auth_headers)
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["answer"] == "A test answer."
+    assert body["source_documents"][0]["text"] == "Doc text"
+    assert body["source_documents"][0]["id"] == "doc1"
+    mock_pipe.assert_called_once_with(
+        tenant_id=tenant_id,
+        user_query_text="What is a test?",
+        vectorizer_config=payload["vectorizer_params"],
+        use_bm25_flag=False,
     )
+
+
+def test_query_core_error_400(client, auth_headers):
+    with patch("api.handle_query_pipeline",
+               return_value={"error": "Missing required files: x. Please rebuild the database."}):
+        resp = client.post("/api/query", json={"question": "q"}, headers=auth_headers)
+    assert resp.status_code == 400
+
+
+def test_query_core_error_500(client, auth_headers):
+    with patch("api.handle_query_pipeline", return_value={"error": "Some internal error"}):
+        resp = client.post("/api/query", json={"question": "q"}, headers=auth_headers)
+    assert resp.status_code == 500
+
+
+def test_query_validation_error(client, auth_headers):
+    resp = client.post("/api/query", json={"not_question": "x"}, headers=auth_headers)
+    assert resp.status_code == 422
+
+
+def test_query_default_local_params(client, auth_headers):
+    with patch("api.handle_query_pipeline", return_value={"answer": "ok"}) as mock_pipe:
+        resp = client.post("/api/query", json={"question": "q"}, headers=auth_headers)
+    assert resp.status_code == 200
+    # No vectorizer_params -> local default (Azure env vars are unset in conftest).
+    called = mock_pipe.call_args.kwargs
+    assert called["vectorizer_config"]["model_type"] == "local"
+    assert called["use_bm25_flag"] is False
+
+
+# --- Tenant isolation through the API ------------------------------------
+def test_two_tenants_get_different_ids(client):
+    h1, r1 = register_and_login(client, "alice", "secret123")
+    h2, r2 = register_and_login(client, "bob", "secret123")
+    assert r1["tenant_id"] != r2["tenant_id"]
+
+    captured = {}
+
+    def fake_pipeline(tenant_id, **kw):
+        captured.setdefault("tenants", []).append(tenant_id)
+        return {"answer": "ok"}
+
+    with patch("api.handle_query_pipeline", side_effect=fake_pipeline):
+        client.post("/api/query", json={"question": "q"}, headers=h1)
+        client.post("/api/query", json={"question": "q"}, headers=h2)
+
+    assert captured["tenants"] == [r1["tenant_id"], r2["tenant_id"]]
+
+
+# --- Build endpoint (mocked pipeline) ------------------------------------
+def test_build_requires_auth(client):
+    resp = client.post("/api/build", files={"files": ("a.txt", b"hi", "text/plain")})
+    assert resp.status_code == 401
+
+
+def test_build_success(client, auth_headers):
+    me = client.get("/api/me", headers=auth_headers).json()
+    with patch("api.handle_document_processing_pipeline",
+               return_value={"status": "Vector database built/updated successfully."}) as mock_build:
+        resp = client.post(
+            "/api/build",
+            headers=auth_headers,
+            files={"files": ("doc.txt", b"hello world", "text/plain")},
+            data={"chunk_sizes": "100,200", "use_bm25": "true"},
+        )
+    assert resp.status_code == 200, resp.text
+    assert "successfully" in resp.json()["status"].lower()
+    kwargs = mock_build.call_args.kwargs
+    assert kwargs["tenant_id"] == me["tenant_id"]
+    assert kwargs["chunk_sizes_list"] == [100, 200]
+    assert kwargs["build_bm25_flag"] is True
+
+
+def test_build_error_returns_non_200(client, auth_headers):
+    with patch("api.handle_document_processing_pipeline",
+               return_value={"error": "Question and document vector dimensions do not match."}):
+        resp = client.post(
+            "/api/build",
+            headers=auth_headers,
+            files={"files": ("doc.txt", b"hi", "text/plain")},
+            data={"chunk_sizes": "100"},
+        )
+    assert resp.status_code == 400
+    assert "dimensions do not match" in resp.json()["detail"]
+
+
+def test_build_rejects_zero_chunk_size(client, auth_headers):
+    with patch("api.handle_document_processing_pipeline", return_value={"status": "ok"}):
+        resp = client.post(
+            "/api/build",
+            headers=auth_headers,
+            files={"files": ("doc.txt", b"hi", "text/plain")},
+            data={"chunk_sizes": "0"},
+        )
+    assert resp.status_code == 422
+
+
+def test_build_rejects_duplicate_filenames(client, auth_headers):
+    with patch("api.handle_document_processing_pipeline", return_value={"status": "ok"}):
+        resp = client.post(
+            "/api/build",
+            headers=auth_headers,
+            files=[
+                ("files", ("doc.txt", b"a", "text/plain")),
+                ("files", ("doc.txt", b"b", "text/plain")),
+            ],
+            data={"chunk_sizes": "100"},
+        )
+    assert resp.status_code == 422
+    assert "Duplicate filename" in resp.json()["detail"]
+
+
+def test_build_rejects_unsupported_type(client, auth_headers):
+    with patch("api.handle_document_processing_pipeline", return_value={"status": "ok"}):
+        resp = client.post(
+            "/api/build",
+            headers=auth_headers,
+            files={"files": ("evil.exe", b"MZ", "application/octet-stream")},
+            data={"chunk_sizes": "100"},
+        )
+    assert resp.status_code == 422
+
+
+def test_build_rejects_bad_chunk_sizes(client, auth_headers):
+    with patch("api.handle_document_processing_pipeline", return_value={"status": "ok"}):
+        resp = client.post(
+            "/api/build",
+            headers=auth_headers,
+            files={"files": ("doc.txt", b"hi", "text/plain")},
+            data={"chunk_sizes": "abc"},
+        )
+    assert resp.status_code == 422
+
+
+# --- Consistency endpoint -------------------------------------------------
+def test_consistency_requires_auth(client):
+    assert client.get("/api/consistency").status_code == 401
+
+
+def test_consistency_for_new_tenant_reports_missing(client, auth_headers):
+    resp = client.get("/api/consistency", headers=auth_headers)
+    assert resp.status_code == 200
+    # A freshly-registered tenant has no data files yet.
+    assert any("does not exist" in line for line in resp.json()["core_logic_report"])
