@@ -11,3 +11,9 @@ python-multipart==0.0.6
 # Retrieval stack used by core_logic / retriever / vectorizer
 faiss-cpu>=1.8.0
 rank-bm25==0.2.2
+
+# Rate limiting
+slowapi>=0.1.9
+
+# Structured logging (optional but recommended)
+structlog>=23.0.0

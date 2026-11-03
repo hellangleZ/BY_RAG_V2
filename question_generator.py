@@ -1,72 +1,69 @@
-import os  # 导入os模块用于获取环境变量
-from dotenv import load_dotenv  # 导入dotenv模块
-from openai import AzureOpenAI  # 导入官方AzureOpenAI客户端
-import time  # 导入time模块用于计时
+"""Question generation using Azure OpenAI.
 
-load_dotenv()  # 加载环境变量
+This module generates questions from document chunks to enable
+question-to-question retrieval in the RAG system.
+"""
 
-AZURE_OPENAI_ENDPOINT = os.getenv("AZURE_OPENAI_ENDPOINT")  # 从环境变量获取Azure OpenAI端点
-AZURE_OPENAI_API_KEY = os.getenv("AZURE_OPENAI_API_KEY")  # 从环境变量获取Azure OpenAI API密钥
-DEPLOYMENT_NAME = os.getenv("DEPLOYMENT_NAME")  # 从环境变量获取部署名称
-API_VERSION = "2024-10-21"  # 使用有效的API版本
+import logging
+from typing import List
 
-# 延迟初始化 AzureOpenAI 客户端：仅在真正调用时创建，
-# 避免在缺少 Azure 凭据的环境（如本地模型 / 单元测试）中导入即失败。
-_client = None
+from azure_client import chat_completion, is_configured
+
+# Configure logging
+logger = logging.getLogger(__name__)
 
 
-def get_client():
-    """惰性创建并返回 AzureOpenAI 客户端。"""
-    global _client
-    if _client is None:
-        _client = AzureOpenAI(
-            azure_endpoint=AZURE_OPENAI_ENDPOINT,
-            api_key=AZURE_OPENAI_API_KEY,
-            api_version=API_VERSION,
-        )
-    return _client
+def generate_questions(document_chunks: List[dict]) -> List[str]:
+    """Generate questions from document chunks.
 
+    For each document chunk, generates 3 related questions that could
+    be answered by the content in that chunk.
 
-print(f"Using Azure OpenAI Endpoint in question_generator.py: {AZURE_OPENAI_ENDPOINT}")  # 添加调试信息
+    Args:
+        document_chunks: List of dicts with 'text' field containing document content.
 
-def generate_questions(document_chunks):
+    Returns:
+        List of generated questions.
+
+    Raises:
+        Exception: If the LLM call fails.
     """
-    调用 Azure OpenAI API 生成问题。
+    if not document_chunks:
+        logger.warning("No document chunks provided for question generation")
+        return []
 
-    参数:
-        document_chunks (list of dict): 包含文档文本的块，每个块为一个字典。
+    if not is_configured():
+        logger.warning("Azure OpenAI not configured, returning empty questions")
+        return []
 
-    返回:
-        list of str: 生成的问题列表。
-    """
-    questions = []  # 初始化问题列表
+    questions = []
+
     for chunk in document_chunks:
-        try:
-            start_time = time.time()  # 记录开始时间
-            response = get_client().chat.completions.create(
-                model=DEPLOYMENT_NAME,  # 使用部署名称作为模型
-                messages=[
-                    {"role": "system", "content": "You are a helpful assistant."},
-                    {"role": "user", "content": f"根据以下内容生成3个相关问题：\n{chunk['text']}"}
-                ],
-                max_tokens=100,
-                temperature=0.7,
-                n=1,
-            )
-            end_time = time.time()  # 记录结束时间
-            print(f"API 调用耗时: {end_time - start_time} 秒")  # 打印API调用时间
+        text = chunk.get("text", "")
+        if not text:
+            continue
 
-            choices = response.choices
-            if choices:
-                # 假设生成的问题以换行符分隔
-                chunk_questions = choices[0].message.content.strip().split("\n")
-                # 清理和过滤生成的问题
-                cleaned_questions = [q.strip() for q in chunk_questions if q.strip()]
-                questions.extend(cleaned_questions)
-                print(f"生成了 {len(cleaned_questions)} 个问题。")  # 添加调试信息
-            else:
-                raise ValueError("API 响应中没有找到 'choices' 字段")
+        messages = [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {
+                "role": "user",
+                "content": f"根据以下内容生成3个相关问题：\n{text}",
+            },
+        ]
+
+        try:
+            response_text = chat_completion(messages, max_tokens=100, temperature=0.7)
+
+            # Parse questions (assumes newline-separated)
+            chunk_questions = response_text.strip().split("\n")
+            cleaned_questions = [q.strip() for q in chunk_questions if q.strip()]
+
+            questions.extend(cleaned_questions)
+            logger.debug(f"Generated {len(cleaned_questions)} questions from chunk")
+
         except Exception as e:
-            print(f"生成问题失败: {e}")  # 添加调试信息
+            logger.error(f"Failed to generate questions for chunk: {e}")
             raise
-    return questions  # 返回生成的问题列表
+
+    logger.info(f"Generated total of {len(questions)} questions from {len(document_chunks)} chunks")
+    return questions

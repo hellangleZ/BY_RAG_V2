@@ -1,7 +1,7 @@
 """Core business logic for the document QA system.
 
 This module is intentionally free of any web-framework code so it can be reused
-by both the Streamlit UI and the FastAPI service, and unit-tested in isolation.
+by the FastAPI service, and unit-tested in isolation.
 
 Multi-tenancy
 -------------
@@ -21,13 +21,18 @@ installed.
 
 import os
 import re
-import pickle
 import hashlib
+import logging
 
 from dotenv import load_dotenv
 
+from secure_pickle import secure_pickle_dump, secure_pickle_load
+
 # Load environment variables
 load_dotenv()
+
+# Configure logging
+logger = logging.getLogger(__name__)
 
 # --- Base locations -------------------------------------------------------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -100,8 +105,8 @@ def get_generate_questions_func():
 
 def process_documents_and_questions(documents_list, generate_questions_func):
     """Processes documents and generates questions for each of them."""
-    print("Starting document processing and question generation...")
-    print(f"Number of documents: {len(documents_list)}")
+    logger.info("Starting document processing and question generation...")
+    logger.info(f"Number of documents: {len(documents_list)}")
 
     questions = []
     question_to_doc_mapping = {}
@@ -111,7 +116,7 @@ def process_documents_and_questions(documents_list, generate_questions_func):
         questions.extend(generated_qs)
         question_to_doc_mapping.update({q: doc["id"] for q in generated_qs})
 
-    print("Document processing finished.")
+    logger.info("Document processing finished.")
     return questions, question_to_doc_mapping
 
 
@@ -180,7 +185,7 @@ def build_or_update_database(tenant_id, uploaded_file_paths, chunk_sizes,
                 {"name": file_name, "path": dest_path, "hash": file_hash}
             )
         else:
-            print(f"File {file_name} (hash: {file_hash}) already processed. Skipping.")
+            logger.info(f"File {file_name} (hash: {file_hash}) already processed. Skipping.")
             # Remove the freshly-copied duplicate (only if we copied it in).
             if os.path.abspath(uploaded_file_path) != os.path.abspath(dest_path):
                 os.remove(dest_path)
@@ -190,19 +195,25 @@ def build_or_update_database(tenant_id, uploaded_file_paths, chunk_sizes,
 
     # Load existing data if available
     try:
-        with open(paths.questions_file, "rb") as f:
-            existing_questions = pickle.load(f)
+        existing_questions = secure_pickle_load(paths.questions_file)
     except FileNotFoundError:
         existing_questions = []
+    except ValueError as e:
+        logger.warning(f"Questions file integrity check failed, starting fresh: {e}")
+        existing_questions = []
     try:
-        with open(paths.documents_file, "rb") as f:
-            existing_documents = pickle.load(f)
+        existing_documents = secure_pickle_load(paths.documents_file)
     except FileNotFoundError:
         existing_documents = []
+    except ValueError as e:
+        logger.warning(f"Documents file integrity check failed, starting fresh: {e}")
+        existing_documents = []
     try:
-        with open(paths.mapping_file, "rb") as f:
-            existing_mapping = pickle.load(f)
+        existing_mapping = secure_pickle_load(paths.mapping_file)
     except FileNotFoundError:
+        existing_mapping = {}
+    except ValueError as e:
+        logger.warning(f"Mapping file integrity check failed, starting fresh: {e}")
         existing_mapping = {}
 
     newly_loaded_documents = load_documents(
@@ -227,12 +238,12 @@ def build_or_update_database(tenant_id, uploaded_file_paths, chunk_sizes,
     all_questions = existing_questions + new_questions
     all_question_to_doc_mapping = {**existing_mapping, **new_question_to_doc_mapping}
 
-    print("Vectorizing all questions...")
+    logger.info("Vectorizing all questions...")
     question_vectors = vectorize_questions(all_questions, **vectorizer_params)
     if question_vectors.size == 0:
         return {"error": "No question vectors were generated."}
 
-    print("Vectorizing all documents...")
+    logger.info("Vectorizing all documents...")
     document_vectors = vectorize_documents(all_documents, **vectorizer_params)
     if document_vectors.size == 0:
         return {"error": "No document vectors were generated."}
@@ -245,14 +256,10 @@ def build_or_update_database(tenant_id, uploaded_file_paths, chunk_sizes,
     faiss.write_index(indices["questions"], paths.index_questions)
     faiss.write_index(indices["documents"], paths.index_documents)
 
-    with open(paths.mapping_file, "wb") as f:
-        pickle.dump(all_question_to_doc_mapping, f)
-    with open(paths.questions_file, "wb") as f:
-        pickle.dump(all_questions, f)
-    with open(paths.documents_file, "wb") as f:
-        pickle.dump(all_documents, f)
-    with open(paths.previous_questions_file, "wb") as f:
-        pickle.dump(all_questions, f)
+    secure_pickle_dump(all_question_to_doc_mapping, paths.mapping_file)
+    secure_pickle_dump(all_questions, paths.questions_file)
+    secure_pickle_dump(all_documents, paths.documents_file)
+    secure_pickle_dump(all_questions, paths.previous_questions_file)
 
     # Update processed-files tracking
     for info in new_files_to_process_info:
@@ -267,15 +274,14 @@ def build_or_update_database(tenant_id, uploaded_file_paths, chunk_sizes,
             ph.write(f"{fhash}\n")
 
     if use_bm25:
-        print("Building BM25 model...")
+        logger.info("Building BM25 model...")
         tokenized_corpus = [doc["text"].split() for doc in all_documents]
         bm25_model = BM25Okapi(tokenized_corpus)
-        with open(paths.bm25_model_file, "wb") as f:
-            pickle.dump(bm25_model, f)
-        print("BM25 model built and saved.")
+        secure_pickle_dump(bm25_model, paths.bm25_model_file)
+        logger.info("BM25 model built and saved.")
     elif os.path.exists(paths.bm25_model_file):
         os.remove(paths.bm25_model_file)
-        print("BM25 model file removed as per 'use_bm25=False'.")
+        logger.info("BM25 model file removed as per 'use_bm25=False'.")
 
     return {
         "status": "Vector database built/updated successfully.",
@@ -323,17 +329,15 @@ def query_documents(tenant_id, user_query, vectorizer_params, use_bm25=False):
     try:
         index_questions = faiss.read_index(paths.index_questions)
         index_documents = faiss.read_index(paths.index_documents)
-        with open(paths.mapping_file, "rb") as f:
-            question_to_doc_mapping = pickle.load(f)
-        with open(paths.questions_file, "rb") as f:
-            questions = pickle.load(f)
-        with open(paths.documents_file, "rb") as f:
-            documents = pickle.load(f)
+        question_to_doc_mapping = secure_pickle_load(paths.mapping_file)
+        questions = secure_pickle_load(paths.questions_file)
+        documents = secure_pickle_load(paths.documents_file)
 
         bm25_model = None
         if use_bm25:
-            with open(paths.bm25_model_file, "rb") as f:
-                bm25_model = pickle.load(f)
+            bm25_model = secure_pickle_load(paths.bm25_model_file)
+    except ValueError as e:
+        return {"error": f"Data integrity check failed: {str(e)}"}
     except Exception as e:  # noqa: BLE001 - surfaced to caller as an error string
         return {"error": f"Error loading database files: {str(e)}"}
 
@@ -381,8 +385,11 @@ def get_previous_questions(tenant_id):
     """Loads and returns a tenant's list of previously generated questions."""
     paths = get_tenant_paths(tenant_id)
     if os.path.exists(paths.previous_questions_file):
-        with open(paths.previous_questions_file, "rb") as f:
-            return pickle.load(f)
+        try:
+            return secure_pickle_load(paths.previous_questions_file)
+        except ValueError as e:
+            logger.warning(f"Previous questions file integrity check failed: {e}")
+            return []
     return []
 
 
@@ -410,13 +417,14 @@ def verify_data_consistency_core(tenant_id):
 
         if expected_type:  # pickle files
             try:
-                with open(filepath, "rb") as f:
-                    data = pickle.load(f)
+                data = secure_pickle_load(filepath)
                 if not isinstance(data, expected_type):
                     issues.append(
                         f"Warning: {desc} type incorrect. Expected {expected_type}, got {type(data)}."
                     )
                 issues.append(f"Info: {desc} size: {len(data)}")
+            except ValueError as e:
+                issues.append(f"Error: {desc} integrity check failed: {str(e)}")
             except Exception as e:  # noqa: BLE001
                 issues.append(f"Error loading {desc} from {filepath}: {str(e)}")
         else:  # FAISS indexes
@@ -424,8 +432,7 @@ def verify_data_consistency_core(tenant_id):
             if filepath == paths.index_questions and os.path.exists(paths.questions_file):
                 try:
                     idx = faiss.read_index(filepath)
-                    with open(paths.questions_file, "rb") as f_q:
-                        q_list = pickle.load(f_q)
+                    q_list = secure_pickle_load(paths.questions_file)
                     if idx.ntotal != len(q_list):
                         issues.append(
                             f"Warning: {desc} count ({idx.ntotal}) != questions list count ({len(q_list)})"
@@ -436,8 +443,7 @@ def verify_data_consistency_core(tenant_id):
             if filepath == paths.index_documents and os.path.exists(paths.documents_file):
                 try:
                     idx = faiss.read_index(filepath)
-                    with open(paths.documents_file, "rb") as f_d:
-                        d_list = pickle.load(f_d)
+                    d_list = secure_pickle_load(paths.documents_file)
                     if idx.ntotal != len(d_list):
                         issues.append(
                             f"Warning: {desc} count ({idx.ntotal}) != documents list count ({len(d_list)})"
@@ -453,7 +459,7 @@ def handle_document_processing_pipeline(tenant_id, uploaded_file_paths_list,
                                         chunk_sizes_list, vectorizer_config,
                                         build_bm25_flag):
     """Orchestrates the document processing pipeline for a tenant."""
-    print(f"[tenant={tenant_id}] Process documents: {uploaded_file_paths_list}")
+    logger.info(f"[tenant={tenant_id}] Process documents: {uploaded_file_paths_list}")
 
     if vectorizer_config.get("model_type") == "azure_openai":
         vectorizer_config = dict(vectorizer_config)  # avoid mutating caller's dict
@@ -469,13 +475,21 @@ def handle_document_processing_pipeline(tenant_id, uploaded_file_paths_list,
         vectorizer_params=vectorizer_config,
         use_bm25=build_bm25_flag,
     )
-    print(f"Processing result: {result}")
+    logger.info(f"Processing result: {result}")
     return result
 
 
-def handle_query_pipeline(tenant_id, user_query_text, vectorizer_config, use_bm25_flag):
-    """Orchestrates the query pipeline for a tenant."""
-    print(f"[tenant={tenant_id}] Query: {user_query_text}")
+def handle_query_pipeline(tenant_id, user_query_text, vectorizer_config, use_bm25_flag, use_graph=False):
+    """Orchestrates the query pipeline for a tenant.
+
+    Args:
+        tenant_id: Tenant identifier
+        user_query_text: User's query
+        vectorizer_config: Vectorizer configuration
+        use_bm25_flag: Whether to use BM25
+        use_graph: Whether to enhance with knowledge graph context
+    """
+    logger.info(f"[tenant={tenant_id}] Query: {user_query_text}")
 
     if vectorizer_config.get("model_type") == "azure_openai":
         vectorizer_config = dict(vectorizer_config)  # avoid mutating caller's dict
@@ -484,11 +498,114 @@ def handle_query_pipeline(tenant_id, user_query_text, vectorizer_config, use_bm2
         if not all(vectorizer_config.get(k) for k in ["api_key", "api_base", "api_version", "embedding_model"]):
             return {"error": "Missing Azure OpenAI configuration details in vectorizer_params."}
 
+    # Get vector/BM25 results
     result = query_documents(
         tenant_id=tenant_id,
         user_query=user_query_text,
         vectorizer_params=vectorizer_config,
         use_bm25=use_bm25_flag,
     )
-    print(f"Query result keys: {list(result.keys())}")
+
+    # Enhance with graph context if enabled
+    if use_graph:
+        graph_context = _get_graph_context(user_query_text)
+        if graph_context:
+            result["graph_context"] = graph_context
+            # Prepend graph context to the answer generation
+            if "final_answer" in result and graph_context.get("summary"):
+                result["graph_enhanced"] = True
+                logger.info(f"Graph context added: {len(graph_context.get('entities', []))} entities")
+
+    logger.info(f"Query result keys: {list(result.keys())}")
     return result
+
+
+def _get_graph_context(query: str) -> dict:
+    """Extract relevant graph context for a query.
+
+    Searches for entities mentioned in the query and retrieves their relations.
+    """
+    try:
+        from graph_builder import GraphQuerier
+
+        neo4j_uri = os.getenv("NEO4J_URI", "bolt://localhost:7687")
+        neo4j_user = os.getenv("NEO4J_USER", "neo4j")
+        neo4j_password = os.getenv("NEO4J_PASSWORD", "password")
+
+        querier = GraphQuerier(
+            neo4j_uri=neo4j_uri,
+            neo4j_user=neo4j_user,
+            neo4j_password=neo4j_password,
+        )
+
+        # Extract keywords from query (simple: split by common delimiters)
+        keywords = _extract_keywords(query)
+
+        all_entities = []
+        all_relations = []
+
+        for keyword in keywords[:5]:  # Limit to top 5 keywords
+            # Search entities
+            entities = querier.search_entities(keyword, limit=5)
+            all_entities.extend(entities)
+
+            # Get relations for found entities
+            for entity in entities[:2]:  # Top 2 per keyword
+                relations = querier.get_entity_relations(entity["name"])
+                all_relations.extend(relations.relations[:10])
+
+        querier.close()
+
+        # Deduplicate
+        seen_entities = set()
+        unique_entities = []
+        for e in all_entities:
+            if e["name"] not in seen_entities:
+                seen_entities.add(e["name"])
+                unique_entities.append(e)
+
+        seen_relations = set()
+        unique_relations = []
+        for r in all_relations:
+            key = (r.get("source"), r.get("relation"), r.get("target"))
+            if key not in seen_relations:
+                seen_relations.add(key)
+                unique_relations.append(r)
+
+        # Build summary for LLM context
+        summary = ""
+        if unique_entities:
+            summary += "相关实体：\n"
+            for e in unique_entities[:10]:
+                summary += f"- {e['name']} ({e.get('type', '未知')}): {e.get('description', '')}\n"
+
+        if unique_relations:
+            summary += "\n相关关系：\n"
+            for r in unique_relations[:15]:
+                summary += f"- {r.get('source')} --[{r.get('relation')}]--> {r.get('target')}\n"
+
+        return {
+            "entities": unique_entities[:10],
+            "relations": unique_relations[:15],
+            "summary": summary if summary else None,
+        }
+
+    except Exception as e:
+        logger.warning(f"Graph context extraction failed: {e}")
+        return {}
+
+
+def _extract_keywords(text: str) -> list:
+    """Extract potential entity keywords from text."""
+    import re
+
+    # Remove common question words
+    stop_words = {"什么", "怎么", "如何", "为什么", "哪里", "谁", "是", "的", "了", "吗", "呢", "啊", "吧"}
+
+    # Split by punctuation and whitespace (use raw string properly)
+    words = re.split(r'[\s,，。！？、；：""\'\'（）\[\]【】]+', text)
+
+    # Filter
+    keywords = [w for w in words if len(w) >= 2 and w not in stop_words]
+
+    return keywords

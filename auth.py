@@ -44,6 +44,10 @@ _BCRYPT_MAX_BYTES = 72
 
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9_.@+-]{3,64}$")
 
+# Password requirements
+_PASSWORD_MIN_LENGTH = 8
+_PASSWORD_PATTERN = re.compile(r'^(?=.*[a-z])(?=.*[A-Z])(?=.*\d).+$')
+
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="api/auth/token")
 
 
@@ -144,9 +148,25 @@ def _to_bcrypt_bytes(password: str) -> bytes:
     return password.encode("utf-8")[:_BCRYPT_MAX_BYTES]
 
 
-def hash_password(password: str) -> str:
+def validate_password(password: str) -> None:
+    """Validate password strength.
+
+    Raises:
+        ValueError: If password doesn't meet requirements.
+    """
     if not password:
         raise ValueError("Password must not be empty.")
+    if len(password) < _PASSWORD_MIN_LENGTH:
+        raise ValueError(f"Password must be at least {_PASSWORD_MIN_LENGTH} characters.")
+    if not _PASSWORD_PATTERN.match(password):
+        raise ValueError(
+            "Password must contain at least one uppercase letter, "
+            "one lowercase letter, and one digit."
+        )
+
+
+def hash_password(password: str) -> str:
+    validate_password(password)
     return bcrypt.hashpw(_to_bcrypt_bytes(password), bcrypt.gensalt()).decode("utf-8")
 
 

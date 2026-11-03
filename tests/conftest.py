@@ -41,9 +41,12 @@ def client(fresh_db):
         yield c
 
 
-def register_and_login(client, username="alice", password="secret123",
+def register_and_login(client, username="alice", password="Secret123",
                        tenant_id=None, tenant_name=None):
-    """Registers a user and returns (auth_headers, register_json)."""
+    """Registers a user and returns (auth_headers, register_json).
+
+    Note: Password must meet strength requirements (8+ chars, uppercase, lowercase, digit).
+    """
     payload = {"username": username, "password": password}
     if tenant_id is not None:
         payload["tenant_id"] = tenant_id

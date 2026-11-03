@@ -19,7 +19,7 @@ def test_health_is_public(client):
 
 # --- Registration / login -------------------------------------------------
 def test_register_and_login_flow(client):
-    headers, reg = register_and_login(client, "alice", "secret123")
+    headers, reg = register_and_login(client, "alice", "Secret123")
     assert reg["username"] == "alice"
     assert reg["tenant_id"]
     me = client.get("/api/me", headers=headers)
@@ -29,29 +29,29 @@ def test_register_and_login_flow(client):
 
 
 def test_register_duplicate_username(client):
-    register_and_login(client, "alice", "secret123")
+    register_and_login(client, "alice", "Secret123")
     dup = client.post("/api/auth/register", json={"username": "alice", "password": "x2yzzz"})
     assert dup.status_code == 400
     assert "already exists" in dup.json()["detail"]
 
 
 def test_register_invalid_username(client):
-    resp = client.post("/api/auth/register", json={"username": "ab", "password": "secret123"})
+    resp = client.post("/api/auth/register", json={"username": "ab", "password": "Secret123"})
     assert resp.status_code == 400
 
 
 def test_login_wrong_password(client):
-    register_and_login(client, "alice", "secret123")
+    register_and_login(client, "alice", "Secret123")
     resp = client.post("/api/auth/token", data={"username": "alice", "password": "nope"})
     assert resp.status_code == 401
 
 
 def test_register_ignores_client_tenant_id(client):
     """A client-supplied tenant_id on public register must be ignored."""
-    _, owner = register_and_login(client, "owner", "secret123")
+    _, owner = register_and_login(client, "owner", "Secret123")
     resp = client.post(
         "/api/auth/register",
-        json={"username": "intruder", "password": "secret123", "tenant_id": owner["tenant_id"]},
+        json={"username": "intruder", "password": "Secret123", "tenant_id": owner["tenant_id"]},
     )
     assert resp.status_code == 201
     # A brand-new tenant is created instead of joining the owner's tenant.
@@ -59,21 +59,21 @@ def test_register_ignores_client_tenant_id(client):
 
 
 def test_add_tenant_user_requires_auth(client):
-    resp = client.post("/api/tenant/users", json={"username": "x", "password": "secret123"})
+    resp = client.post("/api/tenant/users", json={"username": "x", "password": "Secret123"})
     assert resp.status_code == 401
 
 
 def test_add_tenant_user_shares_tenant(client):
-    headers, owner = register_and_login(client, "owner", "secret123")
+    headers, owner = register_and_login(client, "owner", "Secret123")
     resp = client.post(
         "/api/tenant/users",
-        json={"username": "teammate", "password": "secret123"},
+        json={"username": "teammate", "password": "Secret123"},
         headers=headers,
     )
     assert resp.status_code == 201
     assert resp.json()["tenant_id"] == owner["tenant_id"]
     # The new member can log in and resolves to the same tenant.
-    tok = client.post("/api/auth/token", data={"username": "teammate", "password": "secret123"})
+    tok = client.post("/api/auth/token", data={"username": "teammate", "password": "Secret123"})
     assert tok.status_code == 200
     member_headers = {"Authorization": f"Bearer {tok.json()['access_token']}"}
     me = client.get("/api/me", headers=member_headers).json()
@@ -81,10 +81,10 @@ def test_add_tenant_user_shares_tenant(client):
 
 
 def test_add_tenant_user_duplicate_username(client):
-    headers, _ = register_and_login(client, "owner", "secret123")
+    headers, _ = register_and_login(client, "owner", "Secret123")
     dup = client.post(
         "/api/tenant/users",
-        json={"username": "owner", "password": "secret123"},
+        json={"username": "owner", "password": "Secret123"},
         headers=headers,
     )
     assert dup.status_code == 400
@@ -191,8 +191,8 @@ def test_query_default_local_params(client, auth_headers):
 
 # --- Tenant isolation through the API ------------------------------------
 def test_two_tenants_get_different_ids(client):
-    h1, r1 = register_and_login(client, "alice", "secret123")
-    h2, r2 = register_and_login(client, "bob", "secret123")
+    h1, r1 = register_and_login(client, "alice", "Secret123")
+    h2, r2 = register_and_login(client, "bob", "Secret123")
     assert r1["tenant_id"] != r2["tenant_id"]
 
     captured = {}
