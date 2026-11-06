@@ -158,6 +158,7 @@ def test_query_success_passes_tenant(client, auth_headers):
         user_query_text="What is a test?",
         vectorizer_config=payload["vectorizer_params"],
         use_bm25_flag=False,
+        use_graph=False,
     )
 
 

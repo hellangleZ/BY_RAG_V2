@@ -4,7 +4,7 @@ pytest
 httpx
 
 # Authentication / multi-tenancy
-python-jose[cryptography]==3.5.0
+PyJWT==2.15.1
 bcrypt>=3.2.2
 python-multipart==0.0.6
 
@@ -17,3 +17,8 @@ slowapi>=0.1.9
 
 # Structured logging (optional but recommended)
 structlog>=23.0.0
+
+# Direct imports used by the API and vectorizer
+python-dotenv==1.2.4
+openai>=1.55,<3
+pypdf==6.21.4

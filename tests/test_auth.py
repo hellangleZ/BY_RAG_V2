@@ -6,7 +6,7 @@ Note: Passwords must meet strength requirements (8+ chars, uppercase, lowercase,
 import datetime as dt
 
 import pytest
-from jose import JWTError
+from jwt import InvalidTokenError as JWTError
 
 # Valid password for tests (meets strength requirements)
 TEST_PASSWORD = "TestPass1"

@@ -1,6 +1,6 @@
 import os  # 导入os模块用于文件操作
 import csv  # 导入csv模块用于处理CSV文件
-import PyPDF2  # 导入PyPDF2用于PDF文件处理
+import pypdf  # 导入pypdf用于PDF文件处理
 
 def load_documents_from_csv(file_path):
     """
@@ -31,7 +31,7 @@ def load_documents_from_pdf(file_path):
     """
     documents = []  # 初始化文档列表
     with open(file_path, "rb") as pdf_file:
-        reader = PyPDF2.PdfReader(pdf_file)  # 创建PDF阅读器
+        reader = pypdf.PdfReader(pdf_file)  # 创建PDF阅读器
         text = ""
         for page in reader.pages:
             extracted_text = page.extract_text()
