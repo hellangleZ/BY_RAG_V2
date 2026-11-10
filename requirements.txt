@@ -6,7 +6,7 @@ httpx
 # Authentication / multi-tenancy
 PyJWT==2.15.1
 bcrypt>=3.2.2
-python-multipart==0.0.6
+python-multipart==0.0.33
 
 # Retrieval stack used by core_logic / retriever / vectorizer
 faiss-cpu>=1.8.0
