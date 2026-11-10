@@ -1,4 +1,4 @@
-fastapi==0.115.5
+fastapi==0.162.2
 uvicorn==0.32.0
 pytest
 httpx
