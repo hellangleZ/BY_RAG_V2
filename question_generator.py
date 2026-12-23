@@ -1,33 +1,44 @@
 """Question generation using Azure OpenAI.
 
 This module generates questions from document chunks to enable
-question-to-question retrieval in the RAG system.
+question-to-question (doc2q2q) retrieval in the RAG system.
 """
 
 import logging
+import os
+import re
 from typing import List
 
 from azure_client import chat_completion, is_configured
 
-# Configure logging
 logger = logging.getLogger(__name__)
+
+_PREFIX_RE = re.compile(r"^\s*(?:[-*•]+|\d+\s*[.、)）:：]|Q\d+\s*[:：.])\s*", re.IGNORECASE)
+_META_LINE_RE = re.compile(r"^(?:以下是|下面|相关问题|问题如下|Here are|Questions)", re.IGNORECASE)
+
+
+def _parse_questions(response_text: str, max_per_chunk: int = 3) -> List[str]:
+    """Clean numbered/bulleted LLM output into standalone questions."""
+    parsed: List[str] = []
+    seen = set()
+    for raw_line in response_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if _META_LINE_RE.match(line) and (line.endswith(":") or line.endswith("：")):
+            continue
+        cleaned = _PREFIX_RE.sub("", line).strip()
+        if len(cleaned) < 4 or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        parsed.append(cleaned)
+        if len(parsed) >= max_per_chunk:
+            break
+    return parsed
 
 
 def generate_questions(document_chunks: List[dict]) -> List[str]:
-    """Generate questions from document chunks.
-
-    For each document chunk, generates 3 related questions that could
-    be answered by the content in that chunk.
-
-    Args:
-        document_chunks: List of dicts with 'text' field containing document content.
-
-    Returns:
-        List of generated questions.
-
-    Raises:
-        Exception: If the LLM call fails.
-    """
+    """Generate up to 3 concise questions per document chunk."""
     if not document_chunks:
         logger.warning("No document chunks provided for question generation")
         return []
@@ -36,34 +47,36 @@ def generate_questions(document_chunks: List[dict]) -> List[str]:
         logger.warning("Azure OpenAI not configured, returning empty questions")
         return []
 
-    questions = []
+    max_tokens = int(os.getenv("QUESTION_GEN_MAX_TOKENS", "300"))
+    questions: List[str] = []
 
     for chunk in document_chunks:
-        text = chunk.get("text", "")
+        text = (chunk.get("text") or "").strip()
         if not text:
             continue
 
         messages = [
-            {"role": "system", "content": "You are a helpful assistant."},
+            {
+                "role": "system",
+                "content": (
+                    "你是一个精准的问答数据生成助手。根据给定文本片段，生成3个用户可能会提出的高质量问题。"
+                    "每行输出一个问题，不要输出序号、前缀或解释性文字。"
+                ),
+            },
             {
                 "role": "user",
-                "content": f"根据以下内容生成3个相关问题：\n{text}",
+                "content": f"请根据以下内容生成3个最核心的问题：\n\n{text}",
             },
         ]
 
         try:
-            response_text = chat_completion(messages, max_tokens=100, temperature=0.7)
-
-            # Parse questions (assumes newline-separated)
-            chunk_questions = response_text.strip().split("\n")
-            cleaned_questions = [q.strip() for q in chunk_questions if q.strip()]
-
+            response_text = chat_completion(messages, max_tokens=max_tokens, temperature=0.5)
+            cleaned_questions = _parse_questions(response_text, max_per_chunk=3)
             questions.extend(cleaned_questions)
-            logger.debug(f"Generated {len(cleaned_questions)} questions from chunk")
-
+            logger.debug("Generated %d questions from chunk", len(cleaned_questions))
         except Exception as e:
-            logger.error(f"Failed to generate questions for chunk: {e}")
+            logger.error("Failed to generate questions for chunk: %s", e)
             raise
 
-    logger.info(f"Generated total of {len(questions)} questions from {len(document_chunks)} chunks")
+    logger.info("Generated total of %d questions from %d chunks", len(questions), len(document_chunks))
     return questions

@@ -15,19 +15,50 @@ Usage:
     await builder.build_from_text(text, source="document.txt")
 """
 
+import asyncio
 import json
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Optional
+from typing import Callable, Optional
 
 from dotenv import load_dotenv
 
 load_dotenv()
 
 logger = logging.getLogger(__name__)
+
+_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_MAX_GRAPH_DEPTH = 6
+
+
+def _validate_depth(depth: int, max_allowed: int = _MAX_GRAPH_DEPTH) -> int:
+    """Validate and clamp Cypher variable-length path depth as a safe int."""
+    try:
+        val = int(depth)
+    except (TypeError, ValueError) as e:
+        raise ValueError("depth must be an integer") from e
+    if val < 1 or val > max_allowed:
+        raise ValueError(f"depth must be between 1 and {max_allowed}")
+    return val
+
+
+def _parse_json_object(raw: str) -> dict:
+    """Parse JSON object from LLM output, stripping optional markdown fences."""
+    cleaned = _CODE_FENCE_RE.sub("", (raw or "").strip()).strip()
+    return json.loads(cleaned)
+
+
+def _infer_tenant_id(source: str, explicit_tenant_id: Optional[str]) -> str:
+    if explicit_tenant_id:
+        return explicit_tenant_id
+    if source and ":" in source:
+        prefix = source.split(":", 1)[0].strip()
+        if prefix:
+            return prefix
+    return "default"
 
 # Extraction prompt - single call extracts both entities and relations
 EXTRACTION_PROMPT = """从以下文本中提取知识图谱的实体和关系。
@@ -90,6 +121,7 @@ class ExtractionResult:
     relations: list[Relation] = field(default_factory=list)
     chunk_index: int = 0
     source: str = ""
+    error: Optional[str] = None
 
 
 @dataclass
@@ -114,23 +146,26 @@ class GraphBuilder:
         neo4j_password: str = "password",
         chunk_size: int = 4000,
         chunk_overlap: int = 200,
+        max_concurrency: int = 4,
     ):
-        """Initialize the graph builder.
-
-        Args:
-            neo4j_uri: Neo4j connection URI
-            neo4j_user: Neo4j username
-            neo4j_password: Neo4j password
-            chunk_size: Size of text chunks in characters
-            chunk_overlap: Overlap between chunks
-        """
+        """Initialize the graph builder."""
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be a positive integer")
         self.neo4j_uri = neo4j_uri
         self.neo4j_user = neo4j_user
         self.neo4j_password = neo4j_password
-        self.chunk_size = chunk_size
-        self.chunk_overlap = chunk_overlap
+        self.chunk_size = int(chunk_size)
+        # Clamp overlap strictly below half of chunk_size to prevent infinite loops.
+        self.chunk_overlap = max(0, min(int(chunk_overlap), self.chunk_size // 2))
+        self.max_concurrency = max(1, int(max_concurrency))
         self._driver = None
         self._llm_client = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
 
     def _get_neo4j_driver(self):
         """Get or create Neo4j driver."""
@@ -155,93 +190,85 @@ class GraphBuilder:
         return self._llm_client
 
     def chunk_text(self, text: str) -> list[str]:
-        """Split text into chunks with overlap.
-
-        Args:
-            text: Text to split
-
-        Returns:
-            List of text chunks
-        """
+        """Split text into chunks with bounded overlap (guaranteed to terminate)."""
+        if not text or not text.strip():
+            return []
         if len(text) <= self.chunk_size:
-            return [text]
+            return [text.strip()]
 
         chunks = []
+        text_len = len(text)
         start = 0
 
-        while start < len(text):
-            end = start + self.chunk_size
+        while start < text_len:
+            end = min(start + self.chunk_size, text_len)
 
-            # Try to end at a sentence boundary
-            if end < len(text):
-                # Look for sentence endings
-                for sep in ["。", "！", "？", ".", "!", "?", "\n\n", "\n"]:
-                    last_sep = text[start:end].rfind(sep)
+            if end < text_len:
+                window = text[start:end]
+                for sep in ("。", "！", "？", ".", "!", "?", "\n\n", "\n"):
+                    last_sep = window.rfind(sep)
                     if last_sep > self.chunk_size // 2:
-                        end = start + last_sep + 1
+                        end = start + last_sep + len(sep)
                         break
 
             chunk = text[start:end].strip()
             if chunk:
                 chunks.append(chunk)
 
-            start = end - self.chunk_overlap
+            if end >= text_len:
+                break
+
+            next_start = end - self.chunk_overlap
+            start = next_start if next_start > start else end
 
         return chunks
 
     async def extract_from_chunk(self, text: str, chunk_index: int = 0) -> ExtractionResult:
-        """Extract entities and relations from a single chunk.
-
-        This is the core function - ONE LLM call per chunk.
-
-        Args:
-            text: Text chunk to process
-            chunk_index: Index of this chunk
-
-        Returns:
-            ExtractionResult with entities and relations
-        """
-        import os
-        from openai import AzureOpenAI
-
-        client = self._get_llm_client()
-        deployment = os.getenv("DEPLOYMENT_NAME")
+        """Extract entities and relations from a single chunk without blocking the event loop."""
+        from azure_client import chat_completion
 
         prompt = EXTRACTION_PROMPT.format(text=text)
 
         try:
-            response = client.chat.completions.create(
-                model=deployment,
-                messages=[{"role": "user", "content": prompt}],
-                max_completion_tokens=4000,  # Use max_completion_tokens for gpt-5.x models
-                response_format={"type": "json_object"},
+            content = await asyncio.to_thread(
+                chat_completion,
+                [{"role": "user", "content": prompt}],
+                4000,
+                0.2,
+                None,
+                {"type": "json_object"},
             )
-
-            content = response.choices[0].message.content
-            data = json.loads(content)
+            data = _parse_json_object(content)
 
             entities = [
                 Entity(
-                    name=e.get("name", ""),
-                    type=e.get("type", "未知"),
-                    description=e.get("description", ""),
+                    name=str(e.get("name", "")).strip(),
+                    type=str(e.get("type", "未知")).strip() or "未知",
+                    description=str(e.get("description", "")).strip(),
                 )
                 for e in data.get("entities", [])
-                if e.get("name")
+                if isinstance(e, dict) and str(e.get("name", "")).strip()
             ]
 
             relations = [
                 Relation(
-                    source=r.get("source", ""),
-                    target=r.get("target", ""),
-                    relation=r.get("relation", "相关"),
-                    description=r.get("description", ""),
+                    source=str(r.get("source", "")).strip(),
+                    target=str(r.get("target", "")).strip(),
+                    relation=str(r.get("relation", "相关")).strip() or "相关",
+                    description=str(r.get("description", "")).strip(),
                 )
                 for r in data.get("relations", [])
-                if r.get("source") and r.get("target")
+                if isinstance(r, dict)
+                and str(r.get("source", "")).strip()
+                and str(r.get("target", "")).strip()
             ]
 
-            logger.info(f"Chunk {chunk_index}: extracted {len(entities)} entities, {len(relations)} relations")
+            logger.info(
+                "Chunk %d: extracted %d entities, %d relations",
+                chunk_index,
+                len(entities),
+                len(relations),
+            )
 
             return ExtractionResult(
                 entities=entities,
@@ -250,116 +277,123 @@ class GraphBuilder:
             )
 
         except json.JSONDecodeError as e:
-            logger.error(f"Chunk {chunk_index}: JSON parse error: {e}")
-            return ExtractionResult(chunk_index=chunk_index)
+            msg = f"Chunk {chunk_index}: JSON parse error: {e}"
+            logger.error(msg)
+            return ExtractionResult(chunk_index=chunk_index, error=msg)
         except Exception as e:
-            logger.error(f"Chunk {chunk_index}: extraction error: {e}")
-            return ExtractionResult(chunk_index=chunk_index)
+            msg = f"Chunk {chunk_index}: extraction error: {e}"
+            logger.error(msg)
+            return ExtractionResult(chunk_index=chunk_index, error=msg)
 
-    def _write_to_neo4j(self, result: ExtractionResult, source: str) -> tuple[int, int]:
-        """Write extraction result to Neo4j.
+    def _write_to_neo4j(
+        self,
+        result: ExtractionResult,
+        source: str,
+        tenant_id: str = "default",
+    ) -> tuple[int, int]:
+        """Batch-write tenant-scoped entities and relations to Neo4j using UNWIND."""
+        if not result.entities and not result.relations:
+            return 0, 0
 
-        Args:
-            result: Extraction result
-            source: Source document identifier
-
-        Returns:
-            Tuple of (entities_created, relations_created)
-        """
         driver = self._get_neo4j_driver()
-        entities_created = 0
-        relations_created = 0
+        entity_rows = [e.to_dict() for e in result.entities]
+        relation_rows = [r.to_dict() for r in result.relations]
 
         with driver.session() as session:
-            # Create entities
-            for entity in result.entities:
-                try:
-                    session.run(
-                        """
-                        MERGE (e:Entity {name: $name})
-                        ON CREATE SET
-                            e.type = $type,
-                            e.description = $description,
-                            e.source = $source,
-                            e.created_at = datetime()
-                        ON MATCH SET
-                            e.type = COALESCE(e.type, $type),
-                            e.description = CASE
-                                WHEN e.description IS NULL OR e.description = '' THEN $description
-                                ELSE e.description
-                            END
-                        """,
-                        name=entity.name,
-                        type=entity.type,
-                        description=entity.description,
-                        source=source,
-                    )
-                    entities_created += 1
-                except Exception as e:
-                    logger.warning(f"Failed to create entity {entity.name}: {e}")
+            if entity_rows:
+                session.run(
+                    """
+                    UNWIND $entities AS ent
+                    MERGE (e:Entity {tenant_id: $tenant_id, name: ent.name})
+                    ON CREATE SET
+                        e.type = ent.type,
+                        e.description = ent.description,
+                        e.source = $source,
+                        e.created_at = datetime()
+                    ON MATCH SET
+                        e.type = COALESCE(e.type, ent.type),
+                        e.description = CASE
+                            WHEN e.description IS NULL OR e.description = '' THEN ent.description
+                            ELSE e.description
+                        END
+                    """,
+                    entities=entity_rows,
+                    tenant_id=tenant_id,
+                    source=source,
+                )
 
-            # Create relations
-            for rel in result.relations:
-                try:
-                    session.run(
-                        """
-                        MATCH (a:Entity {name: $source})
-                        MATCH (b:Entity {name: $target})
-                        MERGE (a)-[r:RELATES {type: $relation}]->(b)
-                        ON CREATE SET
-                            r.description = $description,
-                            r.source = $doc_source,
-                            r.created_at = datetime()
-                        """,
-                        source=rel.source,
-                        target=rel.target,
-                        relation=rel.relation,
-                        description=rel.description,
-                        doc_source=source,
-                    )
-                    relations_created += 1
-                except Exception as e:
-                    logger.warning(f"Failed to create relation {rel.source}->{rel.target}: {e}")
+            if relation_rows:
+                # MERGE endpoints within the same tenant so relations aren't silently dropped
+                # when the LLM omits an endpoint from the entities array.
+                session.run(
+                    """
+                    UNWIND $relations AS rel
+                    MERGE (a:Entity {tenant_id: $tenant_id, name: rel.source})
+                    ON CREATE SET a.type = '未知', a.description = '', a.source = $source, a.created_at = datetime()
+                    MERGE (b:Entity {tenant_id: $tenant_id, name: rel.target})
+                    ON CREATE SET b.type = '未知', b.description = '', b.source = $source, b.created_at = datetime()
+                    MERGE (a)-[r:RELATES {tenant_id: $tenant_id, type: rel.relation}]->(b)
+                    ON CREATE SET
+                        r.description = rel.description,
+                        r.source = $source,
+                        r.created_at = datetime()
+                    """,
+                    relations=relation_rows,
+                    tenant_id=tenant_id,
+                    source=source,
+                )
 
-        return entities_created, relations_created
+        return len(entity_rows), len(relation_rows)
 
     async def build_from_text(
         self,
         text: str,
         source: str = "unknown",
-        progress_callback: Optional[callable] = None,
+        progress_callback: Optional[Callable] = None,
+        tenant_id: Optional[str] = None,
     ) -> GraphBuildResult:
-        """Build knowledge graph from text.
-
-        Args:
-            text: Full text to process
-            source: Source identifier (e.g., filename)
-            progress_callback: Optional callback(chunk_index, total_chunks, message)
-
-        Returns:
-            GraphBuildResult with statistics
-        """
-        import time
+        """Build a tenant-scoped knowledge graph from text with bounded concurrency."""
         start_time = time.time()
+        resolved_tenant = _infer_tenant_id(source, tenant_id)
 
         result = GraphBuildResult()
         chunks = self.chunk_text(text)
         result.chunks_processed = 0
 
-        logger.info(f"Building graph from {len(chunks)} chunks, source: {source}")
+        if not chunks:
+            result.duration_seconds = time.time() - start_time
+            return result
+
+        logger.info(
+            "Building graph for tenant=%s from %d chunks, source=%s",
+            resolved_tenant,
+            len(chunks),
+            source,
+        )
+
+        semaphore = asyncio.Semaphore(self.max_concurrency)
+
+        async def _process_chunk(idx: int, chunk_str: str) -> ExtractionResult:
+            async with semaphore:
+                if progress_callback:
+                    progress_callback(idx, len(chunks), f"Processing chunk {idx + 1}/{len(chunks)}")
+                return await self.extract_from_chunk(chunk_str, chunk_index=idx)
+
+        extractions = await asyncio.gather(
+            *(_process_chunk(i, chunk) for i, chunk in enumerate(chunks))
+        )
 
         all_entities = set()
         all_relations = set()
 
-        for i, chunk in enumerate(chunks):
-            if progress_callback:
-                progress_callback(i, len(chunks), f"Processing chunk {i+1}/{len(chunks)}")
+        for extraction in extractions:
+            if extraction.error:
+                result.errors.append(extraction.error)
 
-            # Extract (1 LLM call)
-            extraction = await self.extract_from_chunk(chunk, chunk_index=i)
-
-            # Write to Neo4j
-            entities_created, relations_created = self._write_to_neo4j(extraction, source)
+            if extraction.entities or extraction.relations:
+                await asyncio.to_thread(
+                    self._write_to_neo4j, extraction, source, resolved_tenant
+                )
 
             result.total_entities += len(extraction.entities)
             result.total_relations += len(extraction.relations)
@@ -376,8 +410,12 @@ class GraphBuilder:
         result.duration_seconds = time.time() - start_time
 
         logger.info(
-            f"Graph build complete: {result.unique_entities} entities, "
-            f"{result.unique_relations} relations in {result.duration_seconds:.1f}s"
+            "Graph build complete for tenant=%s: %d entities, %d relations in %.1fs (%d errors)",
+            resolved_tenant,
+            result.unique_entities,
+            result.unique_relations,
+            result.duration_seconds,
+            len(result.errors),
         )
 
         return result
@@ -456,18 +494,26 @@ class GraphQueryResult:
 
 
 class GraphQuerier:
-    """Query knowledge graph in Neo4j."""
+    """Tenant-scoped knowledge graph querier for Neo4j."""
 
     def __init__(
         self,
         neo4j_uri: str = "bolt://localhost:7687",
         neo4j_user: str = "neo4j",
         neo4j_password: str = "password",
+        tenant_id: Optional[str] = None,
     ):
         self.neo4j_uri = neo4j_uri
         self.neo4j_user = neo4j_user
         self.neo4j_password = neo4j_password
+        self.tenant_id = tenant_id
         self._driver = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
 
     def _get_driver(self):
         if self._driver is None:
@@ -478,61 +524,71 @@ class GraphQuerier:
             )
         return self._driver
 
-    def search_entities(self, keyword: str, limit: int = 20) -> list[dict]:
-        """Search entities by name (fuzzy match).
+    def _tenant_filter(self, alias: str, tenant_id: Optional[str]) -> tuple[str, dict]:
+        effective_tenant = tenant_id if tenant_id is not None else self.tenant_id
+        if effective_tenant:
+            return f"{alias}.tenant_id = $tenant_id", {"tenant_id": effective_tenant}
+        return "true", {}
 
-        Args:
-            keyword: Search keyword
-            limit: Max results
-
-        Returns:
-            List of matching entities
-        """
+    def search_entities(
+        self,
+        keyword: str,
+        limit: int = 20,
+        tenant_id: Optional[str] = None,
+    ) -> list[dict]:
+        """Search entities by name or description within the tenant's graph."""
+        safe_limit = max(1, min(int(limit or 20), 200))
+        tenant_clause, extra = self._tenant_filter("e", tenant_id)
         driver = self._get_driver()
         with driver.session() as session:
             result = session.run(
-                """
+                f"""
                 MATCH (e:Entity)
-                WHERE toLower(e.name) CONTAINS toLower($keyword)
-                   OR toLower(e.description) CONTAINS toLower($keyword)
+                WHERE ({tenant_clause})
+                  AND (
+                      toLower(e.name) CONTAINS toLower($keyword)
+                      OR toLower(COALESCE(e.description, '')) CONTAINS toLower($keyword)
+                  )
                 RETURN e.name AS name, e.type AS type, e.description AS description
                 LIMIT $limit
                 """,
                 keyword=keyword,
-                limit=limit,
+                limit=safe_limit,
+                **extra,
             )
             return [dict(record) for record in result]
 
-    def get_entity_relations(self, entity_name: str) -> GraphQueryResult:
-        """Get all relations for an entity.
-
-        Args:
-            entity_name: Name of the entity
-
-        Returns:
-            GraphQueryResult with the entity and its relations
-        """
+    def get_entity_relations(
+        self,
+        entity_name: str,
+        tenant_id: Optional[str] = None,
+    ) -> GraphQueryResult:
+        """Get all incoming and outgoing relations for an entity in the tenant's graph."""
+        t_e, extra = self._tenant_filter("e", tenant_id)
+        t_other, _ = self._tenant_filter("other", tenant_id)
         driver = self._get_driver()
         with driver.session() as session:
-            # Get outgoing relations
             out_result = session.run(
-                """
-                MATCH (e:Entity {name: $name})-[r:RELATES]->(t:Entity)
-                RETURN e.name AS source, r.type AS relation, t.name AS target,
-                       r.description AS rel_desc, t.type AS target_type
+                f"""
+                MATCH (e:Entity {{name: $name}})-[r:RELATES]->(other:Entity)
+                WHERE ({t_e}) AND ({t_other})
+                RETURN e.name AS source, r.type AS relation, other.name AS target,
+                       r.description AS rel_desc, other.type AS target_type
                 """,
                 name=entity_name,
+                **extra,
             )
             outgoing = [dict(r) for r in out_result]
 
-            # Get incoming relations
             in_result = session.run(
-                """
-                MATCH (s:Entity)-[r:RELATES]->(e:Entity {name: $name})
-                RETURN s.name AS source, r.type AS relation, e.name AS target,
-                       r.description AS rel_desc, s.type AS source_type
+                f"""
+                MATCH (other:Entity)-[r:RELATES]->(e:Entity {{name: $name}})
+                WHERE ({t_e}) AND ({t_other})
+                RETURN other.name AS source, r.type AS relation, e.name AS target,
+                       r.description AS rel_desc, other.type AS source_type
                 """,
                 name=entity_name,
+                **extra,
             )
             incoming = [dict(r) for r in in_result]
 
@@ -543,29 +599,30 @@ class GraphQuerier:
         from_entity: str,
         to_entity: str,
         max_depth: int = 4,
+        tenant_id: Optional[str] = None,
     ) -> GraphQueryResult:
-        """Find shortest path between two entities.
+        """Find shortest path between two entities within the tenant's graph."""
+        safe_depth = _validate_depth(max_depth)
+        t_a, extra = self._tenant_filter("a", tenant_id)
+        t_b, _ = self._tenant_filter("b", tenant_id)
+        node_guard = "AND ALL(n IN nodes(path) WHERE n.tenant_id = $tenant_id)" if extra else ""
 
-        Args:
-            from_entity: Start entity name
-            to_entity: End entity name
-            max_depth: Maximum path length
-
-        Returns:
-            GraphQueryResult with path information
-        """
         driver = self._get_driver()
         with driver.session() as session:
+            # Cypher requires an integer literal for variable-length path bounds (not $depth).
             result = session.run(
-                """
-                MATCH path = shortestPath(
-                    (a:Entity {name: $from})-[*1..$depth]-(b:Entity {name: $to})
-                )
-                RETURN [n IN nodes(path) | {name: n.name, type: n.type}] AS nodes,
-                       [r IN relationships(path) | {type: r.type, desc: r.description}] AS rels
+                f"""
+                MATCH (a:Entity {{name: $from_name}}), (b:Entity {{name: $to_name}})
+                WHERE ({t_a}) AND ({t_b})
+                MATCH path = shortestPath((a)-[:RELATES*1..{safe_depth}]-(b))
+                WHERE true {node_guard}
+                RETURN [n IN nodes(path) | {{name: n.name, type: n.type}}] AS nodes,
+                       [r IN relationships(path) | {{type: r.type, desc: r.description}}] AS rels
                 LIMIT 1
                 """,
-                {"from": from_entity, "to": to_entity, "depth": max_depth},
+                from_name=from_entity,
+                to_name=to_entity,
+                **extra,
             )
             record = result.single()
             if record:
@@ -574,58 +631,83 @@ class GraphQuerier:
                 )
             return GraphQueryResult()
 
-    def get_neighbors(self, entity_name: str, depth: int = 1) -> GraphQueryResult:
-        """Get entity neighborhood (for visualization).
+    def get_neighbors(
+        self,
+        entity_name: str,
+        depth: int = 1,
+        tenant_id: Optional[str] = None,
+    ) -> GraphQueryResult:
+        """Get entity neighborhood within the tenant's graph (for visualization)."""
+        safe_depth = _validate_depth(depth, max_allowed=4)
+        t_center, extra = self._tenant_filter("center", tenant_id)
+        t_neighbor, _ = self._tenant_filter("neighbor", tenant_id)
 
-        Args:
-            entity_name: Center entity
-            depth: How many hops
-
-        Returns:
-            GraphQueryResult with entities and relations in neighborhood
-        """
         driver = self._get_driver()
         with driver.session() as session:
             result = session.run(
-                """
-                MATCH (center:Entity {name: $name})
-                CALL {
-                    WITH center
-                    MATCH (center)-[r:RELATES*1..$depth]-(neighbor:Entity)
-                    RETURN DISTINCT neighbor, r
-                }
+                f"""
+                MATCH (center:Entity {{name: $name}})
+                WHERE ({t_center})
+                OPTIONAL MATCH (center)-[:RELATES*1..{safe_depth}]-(neighbor:Entity)
+                WHERE ({t_neighbor})
                 WITH center, collect(DISTINCT neighbor) AS neighbors
-                MATCH (a:Entity)-[r:RELATES]->(b:Entity)
-                WHERE a IN neighbors + [center] AND b IN neighbors + [center]
+                WITH [center] + [n IN neighbors WHERE n IS NOT NULL] AS scope_nodes
+                OPTIONAL MATCH (a:Entity)-[r:RELATES]->(b:Entity)
+                WHERE a IN scope_nodes AND b IN scope_nodes
                 RETURN DISTINCT
                     a.name AS source, a.type AS source_type,
-                    r.type AS relation,
-                    b.name AS target, b.type AS target_type
+                    r.type AS relation, r.description AS description,
+                    b.name AS target, b.type AS target_type,
+                    center.name AS center_name, center.type AS center_type
                 """,
                 name=entity_name,
-                depth=depth,
+                **extra,
             )
-            relations = [dict(r) for r in result]
+            records = [dict(r) for r in result]
 
-            # Extract unique entities
-            entities = {}
-            for rel in relations:
-                entities[rel["source"]] = {"name": rel["source"], "type": rel["source_type"]}
-                entities[rel["target"]] = {"name": rel["target"], "type": rel["target_type"]}
+        relations = []
+        entities = {}
+        for rec in records:
+            if rec.get("center_name") and rec["center_name"] not in entities:
+                entities[rec["center_name"]] = {
+                    "name": rec["center_name"],
+                    "type": rec.get("center_type") or "未知",
+                }
+            if rec.get("source") and rec.get("target") and rec.get("relation"):
+                relations.append({
+                    "source": rec["source"],
+                    "source_type": rec.get("source_type") or "未知",
+                    "relation": rec["relation"],
+                    "description": rec.get("description") or "",
+                    "target": rec["target"],
+                    "target_type": rec.get("target_type") or "未知",
+                })
+                entities[rec["source"]] = {"name": rec["source"], "type": rec.get("source_type") or "未知"}
+                entities[rec["target"]] = {"name": rec["target"], "type": rec.get("target_type") or "未知"}
 
         return GraphQueryResult(
             entities=list(entities.values()),
             relations=relations,
         )
 
-    def get_stats(self) -> dict:
-        """Get graph statistics."""
+    def get_stats(self, tenant_id: Optional[str] = None) -> dict:
+        """Get graph statistics scoped to the tenant."""
+        t_e, extra = self._tenant_filter("e", tenant_id)
+        t_a, _ = self._tenant_filter("a", tenant_id)
+        t_b, _ = self._tenant_filter("b", tenant_id)
         driver = self._get_driver()
         with driver.session() as session:
-            entity_count = session.run("MATCH (e:Entity) RETURN count(e) AS cnt").single()["cnt"]
-            relation_count = session.run("MATCH ()-[r:RELATES]->() RETURN count(r) AS cnt").single()["cnt"]
+            entity_count = session.run(
+                f"MATCH (e:Entity) WHERE ({t_e}) RETURN count(e) AS cnt",
+                **extra,
+            ).single()["cnt"]
+            relation_count = session.run(
+                f"MATCH (a:Entity)-[r:RELATES]->(b:Entity) WHERE ({t_a}) AND ({t_b}) RETURN count(r) AS cnt",
+                **extra,
+            ).single()["cnt"]
             type_counts = session.run(
-                "MATCH (e:Entity) RETURN e.type AS type, count(*) AS cnt ORDER BY cnt DESC"
+                f"MATCH (e:Entity) WHERE ({t_e}) RETURN COALESCE(e.type, '未知') AS type, count(*) AS cnt ORDER BY cnt DESC",
+                **extra,
             )
             types = {r["type"]: r["cnt"] for r in type_counts}
 

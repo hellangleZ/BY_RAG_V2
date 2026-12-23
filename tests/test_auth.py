@@ -123,3 +123,22 @@ def test_jwt_tampered(fresh_db):
     token = auth.create_access_token({"sub": "alice"})
     with pytest.raises(JWTError):
         auth.decode_access_token(token + "tampered")
+
+
+def test_weak_password_does_not_create_orphan_tenant(fresh_db):
+    import auth
+    assert auth.count_tenants() == 0
+    with pytest.raises(ValueError, match="at least 8 characters"):
+        auth.create_user("alice", "weak")
+    assert auth.count_tenants() == 0
+
+
+def test_list_tenant_users_scoped(fresh_db):
+    import auth
+    u1 = auth.create_user("alice", TEST_PASSWORD, tenant_name="Team A")
+    auth.create_user("alice2", TEST_PASSWORD, tenant_id=u1["tenant_id"])
+    auth.create_user("bob", TEST_PASSWORD, tenant_name="Team B")
+
+    members = auth.list_tenant_users(u1["tenant_id"])
+    assert [m["username"] for m in members] == ["alice", "alice2"]
+    assert auth.count_tenants() == 2

@@ -3,14 +3,14 @@
 Provides:
     * A small SQLite-backed store for tenants and users.
     * Password hashing/verification (bcrypt).
-    * JWT access-token creation/decoding (python-jose).
+    * JWT access-token creation/decoding (PyJWT).
     * FastAPI dependencies used to protect endpoints and resolve the calling
       user's tenant.
 
 The database location can be overridden with the ``AUTH_DB_PATH`` environment
 variable (useful for tests). The JWT signing secret comes from
-``AUTH_SECRET_KEY``; a development default is used when it is not set, and a
-warning is printed so it is not silently relied upon in production.
+``AUTH_SECRET_KEY``; a random per-process fallback is used when it is not set,
+and a warning is logged once so it is not silently relied upon in production.
 """
 
 import os
@@ -18,8 +18,10 @@ import re
 import uuid
 import sqlite3
 import secrets
+import logging
 import datetime as _dt
-from typing import Optional
+from contextlib import contextmanager
+from typing import List, Optional
 
 import bcrypt
 import jwt
@@ -27,6 +29,8 @@ from jwt import InvalidTokenError as JWTError
 from pydantic import BaseModel
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
+
+logger = logging.getLogger(__name__)
 
 # --- Configuration --------------------------------------------------------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -36,9 +40,8 @@ ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "60"))
 
 # Random per-process fallback secret, used only when AUTH_SECRET_KEY is unset.
-# Being random (not a published constant) and regenerated each process, it
-# cannot be used by an attacker to forge tokens.
 _EPHEMERAL_SECRET = secrets.token_urlsafe(64)
+_EPHEMERAL_WARNED = False
 
 # bcrypt only hashes the first 72 bytes of the input.
 _BCRYPT_MAX_BYTES = 72
@@ -56,14 +59,19 @@ def get_secret_key() -> str:
     """Returns the JWT signing secret.
 
     Prefers ``AUTH_SECRET_KEY``; otherwise falls back to a random per-process
-    secret (with a warning) so there is never a publicly-known default that
+    secret (logged once) so there is never a publicly-known default that
     could be used to forge tokens.
     """
+    global _EPHEMERAL_WARNED
     secret = os.getenv("AUTH_SECRET_KEY")
     if not secret:
-        print("WARNING: AUTH_SECRET_KEY not set; using a random per-process secret. "
-              "Tokens will not survive a restart or work across multiple workers. "
-              "Set AUTH_SECRET_KEY for any real deployment.")
+        if not _EPHEMERAL_WARNED:
+            logger.warning(
+                "AUTH_SECRET_KEY not set; using a random per-process secret. "
+                "Tokens will not survive a restart or work across multiple workers. "
+                "Set AUTH_SECRET_KEY for any real deployment."
+            )
+            _EPHEMERAL_WARNED = True
         return _EPHEMERAL_SECRET
     return secret
 
@@ -103,12 +111,21 @@ class UserPublic(BaseModel):
 
 # --- Database layer -------------------------------------------------------
 
-def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(get_db_path())
+@contextmanager
+def _connect():
+    conn = sqlite3.connect(get_db_path(), timeout=15.0)
     conn.row_factory = sqlite3.Row
-    # Enforce foreign keys for referential integrity between users and tenants.
-    conn.execute("PRAGMA foreign_keys = ON;")
-    return conn
+    try:
+        # Enforce foreign keys and busy timeout for safe concurrent access.
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA busy_timeout = 15000;")
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db() -> None:
@@ -117,6 +134,7 @@ def init_db() -> None:
     if db_dir:
         os.makedirs(db_dir, exist_ok=True)
     with _connect() as conn:
+        conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS tenants (
@@ -139,7 +157,9 @@ def init_db() -> None:
             )
             """
         )
-        conn.commit()
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_users_tenant_id ON users(tenant_id);"
+        )
 
 
 # --- Password helpers -----------------------------------------------------
@@ -189,7 +209,6 @@ def create_tenant(name: str) -> str:
             "INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)",
             (tenant_id, name, now),
         )
-        conn.commit()
     return tenant_id
 
 
@@ -197,6 +216,39 @@ def tenant_exists(tenant_id: str) -> bool:
     with _connect() as conn:
         row = conn.execute("SELECT 1 FROM tenants WHERE id = ?", (tenant_id,)).fetchone()
     return row is not None
+
+
+def get_tenant_info(tenant_id: str) -> Optional[dict]:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT id, name, created_at FROM tenants WHERE id = ?", (tenant_id,)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def count_tenants() -> int:
+    with _connect() as conn:
+        row = conn.execute("SELECT COUNT(*) AS cnt FROM tenants").fetchone()
+    return int(row["cnt"]) if row else 0
+
+
+def list_tenant_users(tenant_id: str) -> List[dict]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT id, username, tenant_id, is_active, created_at FROM users "
+            "WHERE tenant_id = ? ORDER BY id ASC",
+            (tenant_id,),
+        ).fetchall()
+    return [
+        {
+            "id": r["id"],
+            "username": r["username"],
+            "tenant_id": r["tenant_id"],
+            "is_active": bool(r["is_active"]),
+            "created_at": r["created_at"],
+        }
+        for r in rows
+    ]
 
 
 def get_user_by_username(username: str) -> Optional[dict]:
@@ -212,8 +264,8 @@ def create_user(username: str, password: str,
                 tenant_name: Optional[str] = None) -> dict:
     """Creates a user. Creates a new tenant when ``tenant_id`` is not given.
 
-    Raises ``ValueError`` for invalid input, duplicate usernames, or an unknown
-    ``tenant_id``.
+    Validates username & password BEFORE creating any tenant row so failed
+    registrations never leave orphan tenants behind.
     """
     if not _USERNAME_RE.match(username or ""):
         raise ValueError("Invalid username. Use 3-64 chars of [A-Za-z0-9_.@+-].")
@@ -222,21 +274,34 @@ def create_user(username: str, password: str,
     if get_user_by_username(username) is not None:
         raise ValueError("Username already exists.")
 
-    if tenant_id is None:
-        tenant_id = create_tenant(tenant_name or username)
-    elif not tenant_exists(tenant_id):
-        raise ValueError("Unknown tenant_id.")
-
-    now = _dt.datetime.now(_dt.timezone.utc).isoformat()
+    # Validate & hash password before touching the database to avoid orphan tenants.
     hashed = hash_password(password)
-    with _connect() as conn:
-        cur = conn.execute(
-            "INSERT INTO users (username, hashed_password, tenant_id, is_active, created_at) "
-            "VALUES (?, ?, ?, 1, ?)",
-            (username, hashed, tenant_id, now),
-        )
-        conn.commit()
-        user_id = cur.lastrowid
+    now = _dt.datetime.now(_dt.timezone.utc).isoformat()
+
+    try:
+        with _connect() as conn:
+            if tenant_id is None:
+                tenant_id = uuid.uuid4().hex
+                conn.execute(
+                    "INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)",
+                    (tenant_id, (tenant_name or username).strip() or username, now),
+                )
+            else:
+                row = conn.execute(
+                    "SELECT 1 FROM tenants WHERE id = ?", (tenant_id,)
+                ).fetchone()
+                if row is None:
+                    raise ValueError("Unknown tenant_id.")
+
+            cur = conn.execute(
+                "INSERT INTO users (username, hashed_password, tenant_id, is_active, created_at) "
+                "VALUES (?, ?, ?, 1, ?)",
+                (username, hashed, tenant_id, now),
+            )
+            user_id = cur.lastrowid
+    except sqlite3.IntegrityError:
+        raise ValueError("Username already exists.")
+
     return {
         "id": user_id,
         "username": username,

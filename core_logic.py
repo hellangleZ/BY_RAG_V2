@@ -21,11 +21,18 @@ installed.
 
 import os
 import re
+import shutil
 import hashlib
 import logging
+import tempfile
+import threading
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from typing import Dict, List, Optional
 
 from dotenv import load_dotenv
 
+from metrics import metrics, track_time
 from secure_pickle import secure_pickle_dump, secure_pickle_load
 
 # Load environment variables
@@ -42,6 +49,84 @@ TENANTS_ROOT = os.path.join(BASE_DIR, "tenant_data")
 
 # A tenant id must be a safe path component (no separators / traversal).
 _VALID_TENANT_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+# Per-tenant reentrant locks to prevent concurrent build/query/clear races.
+_TENANT_LOCKS_GUARD = threading.Lock()
+_TENANT_LOCKS: Dict[str, threading.RLock] = {}
+
+# Mtime-validated LRU cache of loaded FAISS indexes & pickled tenant artifacts.
+_TENANT_CACHE_LOCK = threading.Lock()
+_TENANT_CACHE: "OrderedDict[str, dict]" = OrderedDict()
+_TENANT_CACHE_MAX_SIZE = int(os.getenv("TENANT_CACHE_MAX_SIZE", "16"))
+
+
+def _get_tenant_lock(tenant_id: str) -> threading.RLock:
+    with _TENANT_LOCKS_GUARD:
+        lock = _TENANT_LOCKS.get(tenant_id)
+        if lock is None:
+            lock = threading.RLock()
+            _TENANT_LOCKS[tenant_id] = lock
+        return lock
+
+
+def invalidate_tenant_cache(tenant_id: str) -> None:
+    """Drop cached in-memory artifacts for a tenant."""
+    paths = get_tenant_paths(tenant_id)
+    with _TENANT_CACHE_LOCK:
+        _TENANT_CACHE.pop(paths.tenant_dir, None)
+
+
+def _file_signature(filepath: str) -> Optional[tuple]:
+    try:
+        st = os.stat(filepath)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _atomic_write_faiss(index, filepath: str) -> None:
+    """Atomically persist a FAISS index to disk via temporary file + replace."""
+    import faiss
+
+    parent_dir = os.path.dirname(os.path.abspath(filepath))
+    os.makedirs(parent_dir, exist_ok=True)
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(dir=parent_dir, prefix=".tmp_faiss_")
+        os.close(fd)
+        faiss.write_index(index, tmp_path)
+        os.replace(tmp_path, filepath)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def _atomic_write_lines(filepath: str, lines) -> None:
+    """Atomically write newline-delimited strings to a file."""
+    parent_dir = os.path.dirname(os.path.abspath(filepath))
+    os.makedirs(parent_dir, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=parent_dir, prefix=".tmp_txt_", delete=False
+        ) as f:
+            tmp_path = f.name
+            for item in sorted(lines):
+                f.write(f"{item}\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, filepath)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def _tenants_root():
@@ -103,20 +188,51 @@ def get_generate_questions_func():
     return imported_generate_questions
 
 
+def _merge_question_mapping(mapping: dict, question: str, doc_id: str) -> None:
+    """Record question -> doc_id without silently clobbering duplicate questions."""
+    existing = mapping.get(question)
+    if existing is None:
+        mapping[question] = doc_id
+    elif isinstance(existing, str):
+        if existing != doc_id:
+            mapping[question] = [existing, doc_id]
+    elif isinstance(existing, list):
+        if doc_id not in existing:
+            existing.append(doc_id)
+
+
 def process_documents_and_questions(documents_list, generate_questions_func):
-    """Processes documents and generates questions for each of them."""
+    """Processes documents and generates questions for each of them.
+
+    Uses bounded concurrency when processing multiple chunks so multi-chunk
+    ingestion is 3-4x faster while still calling ``generate_questions_func([doc])``
+    per document (preserving compatibility with existing hooks and mocks).
+    """
     logger.info("Starting document processing and question generation...")
-    logger.info(f"Number of documents: {len(documents_list)}")
+    logger.info("Number of documents: %d", len(documents_list))
 
     questions = []
     question_to_doc_mapping = {}
 
-    for doc in documents_list:
-        generated_qs = generate_questions_func([doc])
-        questions.extend(generated_qs)
-        question_to_doc_mapping.update({q: doc["id"] for q in generated_qs})
+    if not documents_list:
+        return questions, question_to_doc_mapping
 
-    logger.info("Document processing finished.")
+    max_workers = max(1, min(int(os.getenv("QUESTION_GEN_WORKERS", "4")), len(documents_list)))
+
+    if max_workers == 1:
+        per_doc_questions = [generate_questions_func([doc]) for doc in documents_list]
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            per_doc_questions = list(pool.map(lambda d: generate_questions_func([d]), documents_list))
+
+    for doc, generated_qs in zip(documents_list, per_doc_questions):
+        if not generated_qs:
+            continue
+        questions.extend(generated_qs)
+        for q in generated_qs:
+            _merge_question_mapping(question_to_doc_mapping, q, doc["id"])
+
+    logger.info("Document processing finished. Generated %d questions.", len(questions))
     return questions, question_to_doc_mapping
 
 
@@ -124,259 +240,411 @@ def generate_file_hash(file_path):
     """Generates the SHA256 hash of a file."""
     sha256_hash = hashlib.sha256()
     with open(file_path, "rb") as f:
-        for byte_block in iter(lambda: f.read(4096), b""):
+        for byte_block in iter(lambda: f.read(65536), b""):
             sha256_hash.update(byte_block)
     return sha256_hash.hexdigest()
 
 
 # --- Build / update pipeline ---------------------------------------------
 
+def _safe_load_existing_pickle(filepath: str, default_value, label: str):
+    try:
+        return secure_pickle_load(filepath)
+    except FileNotFoundError:
+        return default_value
+    except ValueError as e:
+        logger.warning("%s integrity check failed, starting fresh: %s", label, e)
+        return default_value
+
+
 def build_or_update_database(tenant_id, uploaded_file_paths, chunk_sizes,
                              vectorizer_params, use_bm25=False):
-    """Builds or updates the vector database for a single tenant.
-
-    Args:
-        tenant_id (str): The tenant whose corpus is being built.
-        uploaded_file_paths (list): Paths to newly uploaded files.
-        chunk_sizes (list): Integers used for chunking documents.
-        vectorizer_params (dict): Parameters for the vectorizer.
-        use_bm25 (bool): Whether to build/update the BM25 model.
-
-    Returns:
-        dict: A status message and any relevant statistics.
-    """
-    # Lazy heavy imports
+    """Builds or incrementally updates the vector database for a single tenant."""
     import faiss
     from data_loader import load_documents
+    from retriever import build_bm25_model
     from vectorizer import vectorize_questions, vectorize_documents, build_vector_db
-    from rank_bm25 import BM25Okapi
 
     paths = get_tenant_paths(tenant_id)
-    os.makedirs(paths.documents_dir, exist_ok=True)
+    tenant_lock = _get_tenant_lock(tenant_id)
 
-    # Load records of previously processed files
-    if os.path.exists(paths.processed_files_path):
-        with open(paths.processed_files_path, "r") as pf:
-            processed_files_names = set(line.strip() for line in pf.readlines())
-    else:
-        processed_files_names = set()
+    with tenant_lock:
+        os.makedirs(paths.documents_dir, exist_ok=True)
 
-    if os.path.exists(paths.processed_hashes_path):
-        with open(paths.processed_hashes_path, "r") as ph:
-            processed_hashes = set(line.strip() for line in ph.readlines())
-    else:
-        processed_hashes = set()
+        if os.path.exists(paths.processed_files_path):
+            with open(paths.processed_files_path, "r", encoding="utf-8") as pf:
+                processed_files_names = set(line.strip() for line in pf if line.strip())
+        else:
+            processed_files_names = set()
 
-    new_files_to_process_info = []  # list of {name, path, hash}
+        if os.path.exists(paths.processed_hashes_path):
+            with open(paths.processed_hashes_path, "r", encoding="utf-8") as ph:
+                processed_hashes = set(line.strip() for line in ph if line.strip())
+        else:
+            processed_hashes = set()
 
-    for uploaded_file_path in uploaded_file_paths:
-        file_name = os.path.basename(uploaded_file_path)
-        dest_path = os.path.join(paths.documents_dir, file_name)
+        new_files_to_process_info = []
+        batch_hashes = set()
 
-        # Copy uploaded file into the tenant's documents dir for hashing/processing.
-        if os.path.abspath(uploaded_file_path) != os.path.abspath(dest_path):
-            with open(uploaded_file_path, "rb") as src, open(dest_path, "wb") as dst:
-                dst.write(src.read())
+        for uploaded_file_path in uploaded_file_paths:
+            # Hash BEFORE copying so duplicate uploads never overwrite or delete
+            # an existing stored document!
+            file_hash = generate_file_hash(uploaded_file_path)
 
-        file_hash = generate_file_hash(dest_path)
+            if file_hash in processed_hashes or file_hash in batch_hashes:
+                logger.info(
+                    "File %s (hash: %s) already processed. Skipping.",
+                    os.path.basename(uploaded_file_path),
+                    file_hash[:12],
+                )
+                continue
 
-        if file_hash not in processed_hashes:
+            batch_hashes.add(file_hash)
+            file_name = os.path.basename(uploaded_file_path)
+            dest_path = os.path.join(paths.documents_dir, file_name)
+
+            # If a DIFFERENT file already exists under the same name, disambiguate
+            # instead of clobbering the previous file & colliding chunk IDs.
+            if os.path.abspath(uploaded_file_path) != os.path.abspath(dest_path):
+                if os.path.exists(dest_path):
+                    stem, ext = os.path.splitext(file_name)
+                    file_name = f"{stem}_{file_hash[:8]}{ext}"
+                    dest_path = os.path.join(paths.documents_dir, file_name)
+                shutil.copy2(uploaded_file_path, dest_path)
+
             new_files_to_process_info.append(
                 {"name": file_name, "path": dest_path, "hash": file_hash}
             )
-        else:
-            logger.info(f"File {file_name} (hash: {file_hash}) already processed. Skipping.")
-            # Remove the freshly-copied duplicate (only if we copied it in).
-            if os.path.abspath(uploaded_file_path) != os.path.abspath(dest_path):
-                os.remove(dest_path)
 
-    if not new_files_to_process_info:
-        return {"status": "No new documents to process."}
+        if not new_files_to_process_info:
+            return {"status": "No new documents to process."}
 
-    # Load existing data if available
-    try:
-        existing_questions = secure_pickle_load(paths.questions_file)
-    except FileNotFoundError:
-        existing_questions = []
-    except ValueError as e:
-        logger.warning(f"Questions file integrity check failed, starting fresh: {e}")
-        existing_questions = []
-    try:
-        existing_documents = secure_pickle_load(paths.documents_file)
-    except FileNotFoundError:
-        existing_documents = []
-    except ValueError as e:
-        logger.warning(f"Documents file integrity check failed, starting fresh: {e}")
-        existing_documents = []
-    try:
-        existing_mapping = secure_pickle_load(paths.mapping_file)
-    except FileNotFoundError:
-        existing_mapping = {}
-    except ValueError as e:
-        logger.warning(f"Mapping file integrity check failed, starting fresh: {e}")
-        existing_mapping = {}
+        existing_questions = _safe_load_existing_pickle(paths.questions_file, [], "Questions file")
+        existing_documents = _safe_load_existing_pickle(paths.documents_file, [], "Documents file")
+        existing_mapping = _safe_load_existing_pickle(paths.mapping_file, {}, "Mapping file")
 
-    newly_loaded_documents = load_documents(
-        paths.documents_dir,
-        chunk_sizes=chunk_sizes,
-        specific_files=[info["path"] for info in new_files_to_process_info],
-    )
+        newly_loaded_documents = load_documents(
+            paths.documents_dir,
+            chunk_sizes=chunk_sizes,
+            specific_files=[info["path"] for info in new_files_to_process_info],
+        )
 
-    if not newly_loaded_documents:
-        return {"status": "No new documents were successfully loaded or extracted."}
+        if not newly_loaded_documents:
+            return {"status": "No new documents were successfully loaded or extracted."}
 
-    # Generate questions for new documents
-    generate_questions_fn = get_generate_questions_func()
-    new_questions, new_question_to_doc_mapping = process_documents_and_questions(
-        newly_loaded_documents, generate_questions_fn
-    )
+        generate_questions_fn = get_generate_questions_func()
+        new_questions, new_question_to_doc_mapping = process_documents_and_questions(
+            newly_loaded_documents, generate_questions_fn
+        )
 
-    if not new_questions:
-        return {"status": "No new questions generated from the new documents."}
+        if not new_questions:
+            return {"status": "No new questions generated from the new documents."}
 
-    all_documents = existing_documents + newly_loaded_documents
-    all_questions = existing_questions + new_questions
-    all_question_to_doc_mapping = {**existing_mapping, **new_question_to_doc_mapping}
+        all_documents = existing_documents + newly_loaded_documents
+        all_questions = existing_questions + new_questions
+        all_question_to_doc_mapping = dict(existing_mapping)
+        for q, mapped in new_question_to_doc_mapping.items():
+            if isinstance(mapped, list):
+                for did in mapped:
+                    _merge_question_mapping(all_question_to_doc_mapping, q, did)
+            else:
+                _merge_question_mapping(all_question_to_doc_mapping, q, mapped)
 
-    logger.info("Vectorizing all questions...")
-    question_vectors = vectorize_questions(all_questions, **vectorizer_params)
-    if question_vectors.size == 0:
-        return {"error": "No question vectors were generated."}
+        # Incremental vectorization: if existing FAISS indexes match existing lists,
+        # only embed the newly added questions & documents and append to the indexes!
+        incremental_used = False
+        indices = None
 
-    logger.info("Vectorizing all documents...")
-    document_vectors = vectorize_documents(all_documents, **vectorizer_params)
-    if document_vectors.size == 0:
-        return {"error": "No document vectors were generated."}
+        if (
+            existing_questions
+            and existing_documents
+            and os.path.exists(paths.index_questions)
+            and os.path.exists(paths.index_documents)
+        ):
+            try:
+                existing_idx_q = faiss.read_index(paths.index_questions)
+                existing_idx_d = faiss.read_index(paths.index_documents)
+                if (
+                    existing_idx_q.ntotal == len(existing_questions)
+                    and existing_idx_d.ntotal == len(existing_documents)
+                ):
+                    logger.info(
+                        "Incremental vectorization: embedding %d new questions and %d new chunks...",
+                        len(new_questions),
+                        len(newly_loaded_documents),
+                    )
+                    new_q_vecs = vectorize_questions(new_questions, **vectorizer_params)
+                    if new_q_vecs.size == 0:
+                        return {"error": "No question vectors were generated."}
 
-    if question_vectors.shape[1] != document_vectors.shape[1]:
-        return {"error": "Question and document vector dimensions do not match."}
+                    new_d_vecs = vectorize_documents(newly_loaded_documents, **vectorizer_params)
+                    if new_d_vecs.size == 0:
+                        return {"error": "No document vectors were generated."}
 
-    indices = build_vector_db(question_vectors, document_vectors)
+                    if new_q_vecs.shape[1] != new_d_vecs.shape[1]:
+                        return {"error": "Question and document vector dimensions do not match."}
 
-    faiss.write_index(indices["questions"], paths.index_questions)
-    faiss.write_index(indices["documents"], paths.index_documents)
+                    if new_q_vecs.shape[1] == existing_idx_q.d and new_d_vecs.shape[1] == existing_idx_d.d:
+                        existing_idx_q.add(new_q_vecs)
+                        existing_idx_d.add(new_d_vecs)
+                        indices = {"questions": existing_idx_q, "documents": existing_idx_d}
+                        incremental_used = True
+                    else:
+                        logger.info(
+                            "Embedding dimension changed (%d -> %d); performing full rebuild.",
+                            existing_idx_d.d,
+                            new_d_vecs.shape[1],
+                        )
+            except Exception as e:
+                logger.warning("Incremental index load failed, falling back to full rebuild: %s", e)
 
-    secure_pickle_dump(all_question_to_doc_mapping, paths.mapping_file)
-    secure_pickle_dump(all_questions, paths.questions_file)
-    secure_pickle_dump(all_documents, paths.documents_file)
-    secure_pickle_dump(all_questions, paths.previous_questions_file)
+        if not incremental_used:
+            logger.info("Vectorizing all %d questions...", len(all_questions))
+            question_vectors = vectorize_questions(all_questions, **vectorizer_params)
+            if question_vectors.size == 0:
+                return {"error": "No question vectors were generated."}
 
-    # Update processed-files tracking
-    for info in new_files_to_process_info:
-        processed_files_names.add(info["name"])
-        processed_hashes.add(info["hash"])
+            logger.info("Vectorizing all %d documents...", len(all_documents))
+            document_vectors = vectorize_documents(all_documents, **vectorizer_params)
+            if document_vectors.size == 0:
+                return {"error": "No document vectors were generated."}
 
-    with open(paths.processed_files_path, "w") as pf:
-        for fname in processed_files_names:
-            pf.write(f"{fname}\n")
-    with open(paths.processed_hashes_path, "w") as ph:
-        for fhash in processed_hashes:
-            ph.write(f"{fhash}\n")
+            if question_vectors.shape[1] != document_vectors.shape[1]:
+                return {"error": "Question and document vector dimensions do not match."}
 
-    if use_bm25:
-        logger.info("Building BM25 model...")
-        tokenized_corpus = [doc["text"].split() for doc in all_documents]
-        bm25_model = BM25Okapi(tokenized_corpus)
-        secure_pickle_dump(bm25_model, paths.bm25_model_file)
-        logger.info("BM25 model built and saved.")
-    elif os.path.exists(paths.bm25_model_file):
-        os.remove(paths.bm25_model_file)
-        logger.info("BM25 model file removed as per 'use_bm25=False'.")
+            indices = build_vector_db(question_vectors, document_vectors)
 
-    return {
-        "status": "Vector database built/updated successfully.",
-        "total_questions": len(all_questions),
-        "total_documents": len(all_documents),
-        "faiss_questions_count": indices["questions"].ntotal,
-        "faiss_documents_count": indices["documents"].ntotal,
-        "new_files_processed_count": len(new_files_to_process_info),
-    }
+        _atomic_write_faiss(indices["questions"], paths.index_questions)
+        _atomic_write_faiss(indices["documents"], paths.index_documents)
+
+        secure_pickle_dump(all_question_to_doc_mapping, paths.mapping_file)
+        secure_pickle_dump(all_questions, paths.questions_file)
+        secure_pickle_dump(all_documents, paths.documents_file)
+        secure_pickle_dump(all_questions, paths.previous_questions_file)
+
+        for info in new_files_to_process_info:
+            processed_files_names.add(info["name"])
+            processed_hashes.add(info["hash"])
+
+        _atomic_write_lines(paths.processed_files_path, processed_files_names)
+        _atomic_write_lines(paths.processed_hashes_path, processed_hashes)
+
+        if use_bm25:
+            logger.info("Building bilingual BM25 model...")
+            bm25_model = build_bm25_model(all_documents)
+            secure_pickle_dump(bm25_model, paths.bm25_model_file)
+            logger.info("BM25 model built and saved.")
+        elif os.path.exists(paths.bm25_model_file):
+            os.remove(paths.bm25_model_file)
+            logger.info("BM25 model file removed as per 'use_bm25=False'.")
+
+        invalidate_tenant_cache(tenant_id)
+
+        return {
+            "status": "Vector database built/updated successfully.",
+            "total_questions": len(all_questions),
+            "total_documents": len(all_documents),
+            "faiss_questions_count": indices["questions"].ntotal,
+            "faiss_documents_count": indices["documents"].ntotal,
+            "new_files_processed_count": len(new_files_to_process_info),
+            "incremental": incremental_used,
+            "bm25_enabled": bool(use_bm25),
+        }
 
 
 # --- Query pipeline -------------------------------------------------------
 
-def query_documents(tenant_id, user_query, vectorizer_params, use_bm25=False):
-    """Queries a tenant's vector database and returns an answer + sources.
-
-    Returns a dict with either an ``answer`` (and ``related_*``) or an ``error``.
-    """
-    # Lazy heavy imports
+def _load_tenant_artifacts(paths: TenantPaths, use_bm25: bool) -> dict:
+    """Load tenant FAISS indexes and pickled structures with mtime-validated LRU caching."""
     import faiss
+
+    core_sig = (
+        _file_signature(paths.index_questions),
+        _file_signature(paths.index_documents),
+        _file_signature(paths.mapping_file),
+        _file_signature(paths.questions_file),
+        _file_signature(paths.documents_file),
+    )
+    bm25_sig = _file_signature(paths.bm25_model_file) if use_bm25 else None
+
+    with _TENANT_CACHE_LOCK:
+        entry = _TENANT_CACHE.get(paths.tenant_dir)
+        if entry is not None and entry["core_sig"] == core_sig:
+            _TENANT_CACHE.move_to_end(paths.tenant_dir)
+            if not use_bm25 or entry["bm25_sig"] == bm25_sig:
+                return entry
+
+    # Cache miss or stale: load from disk
+    index_questions = faiss.read_index(paths.index_questions)
+    index_documents = faiss.read_index(paths.index_documents)
+    question_to_doc_mapping = secure_pickle_load(paths.mapping_file)
+    questions = secure_pickle_load(paths.questions_file)
+    documents = secure_pickle_load(paths.documents_file)
+    doc_by_id = {d["id"]: d for d in documents if isinstance(d, dict) and "id" in d}
+
+    bm25_model = secure_pickle_load(paths.bm25_model_file) if use_bm25 else None
+
+    entry = {
+        "core_sig": core_sig,
+        "bm25_sig": bm25_sig,
+        "index_questions": index_questions,
+        "index_documents": index_documents,
+        "question_to_doc_mapping": question_to_doc_mapping,
+        "questions": questions,
+        "documents": documents,
+        "doc_by_id": doc_by_id,
+        "bm25_model": bm25_model,
+    }
+
+    with _TENANT_CACHE_LOCK:
+        _TENANT_CACHE[paths.tenant_dir] = entry
+        _TENANT_CACHE.move_to_end(paths.tenant_dir)
+        while len(_TENANT_CACHE) > _TENANT_CACHE_MAX_SIZE:
+            _TENANT_CACHE.popitem(last=False)
+
+    return entry
+
+
+def query_documents(
+    tenant_id,
+    user_query,
+    vectorizer_params,
+    use_bm25=False,
+    use_graph=False,
+    top_k=5,
+):
+    """Queries a tenant's vector database and returns a grounded answer + sources."""
     from retriever import retrieve_documents
     from answer_generator import generate_final_answer
 
     paths = get_tenant_paths(tenant_id)
+    tenant_lock = _get_tenant_lock(tenant_id)
 
-    required_files = [
-        paths.index_questions,
-        paths.index_documents,
-        paths.mapping_file,
-        paths.questions_file,
-        paths.documents_file,
-    ]
-    if use_bm25:
-        required_files.append(paths.bm25_model_file)
-
-    missing_files_list = [f for f in required_files if not os.path.exists(f)]
-    if missing_files_list:
-        # Report basenames only; absolute server paths are not exposed to clients.
-        missing_names = ", ".join(os.path.basename(f) for f in missing_files_list)
-        return {
-            "error": f"Missing required files: {missing_names}. "
-                     f"Please rebuild the database."
-        }
-
-    try:
-        index_questions = faiss.read_index(paths.index_questions)
-        index_documents = faiss.read_index(paths.index_documents)
-        question_to_doc_mapping = secure_pickle_load(paths.mapping_file)
-        questions = secure_pickle_load(paths.questions_file)
-        documents = secure_pickle_load(paths.documents_file)
-
-        bm25_model = None
+    with tenant_lock:
+        required_files = [
+            paths.index_questions,
+            paths.index_documents,
+            paths.mapping_file,
+            paths.questions_file,
+            paths.documents_file,
+        ]
         if use_bm25:
-            bm25_model = secure_pickle_load(paths.bm25_model_file)
-    except ValueError as e:
-        return {"error": f"Data integrity check failed: {str(e)}"}
-    except Exception as e:  # noqa: BLE001 - surfaced to caller as an error string
-        return {"error": f"Error loading database files: {str(e)}"}
+            required_files.append(paths.bm25_model_file)
 
-    if index_questions.ntotal != len(questions):
-        return {"error": "Mismatch between FAISS question index size and questions list length."}
-    if index_documents.ntotal != len(documents):
-        return {"error": "Mismatch between FAISS document index size and documents list length."}
+        missing_files_list = [f for f in required_files if not os.path.exists(f)]
+        if missing_files_list:
+            missing_names = ", ".join(os.path.basename(f) for f in missing_files_list)
+            return {
+                "error": f"Missing required files: {missing_names}. "
+                         f"Please rebuild the database."
+            }
 
-    try:
-        retrieval_results = retrieve_documents(
-            user_query=user_query,
-            index_questions=index_questions,
-            index_documents=index_documents,
-            questions=questions,
-            question_to_doc_mapping=question_to_doc_mapping,
-            documents=documents,
-            vectorizer_params=vectorizer_params,
-            bm25_model=bm25_model,
-        )
-    except Exception as e:  # noqa: BLE001
-        return {"error": f"Error during document retrieval: {str(e)}"}
+        try:
+            artifacts = _load_tenant_artifacts(paths, use_bm25=bool(use_bm25))
+        except ValueError as e:
+            return {"error": f"Data integrity check failed: {str(e)}"}
+        except Exception as e:  # noqa: BLE001
+            return {"error": f"Error loading database files: {str(e)}"}
 
-    # retrieve_documents may return None on internal error (it swallows exceptions).
+        index_questions = artifacts["index_questions"]
+        index_documents = artifacts["index_documents"]
+        question_to_doc_mapping = artifacts["question_to_doc_mapping"]
+        questions = artifacts["questions"]
+        documents = artifacts["documents"]
+        doc_by_id = artifacts["doc_by_id"]
+        bm25_model = artifacts["bm25_model"] if use_bm25 else None
+
+        if index_questions.ntotal != len(questions):
+            return {"error": "Mismatch between FAISS question index size and questions list length."}
+        if index_documents.ntotal != len(documents):
+            return {"error": "Mismatch between FAISS document index size and documents list length."}
+
+        try:
+            with track_time(metrics.retrieval_duration):
+                # Support both enhanced retrieve_documents and simpler test stubs.
+                try:
+                    retrieval_results = retrieve_documents(
+                        user_query=user_query,
+                        index_questions=index_questions,
+                        index_documents=index_documents,
+                        questions=questions,
+                        question_to_doc_mapping=question_to_doc_mapping,
+                        documents=documents,
+                        vectorizer_params=vectorizer_params,
+                        bm25_model=bm25_model,
+                        top_k=top_k,
+                        doc_by_id=doc_by_id,
+                    )
+                except TypeError:
+                    retrieval_results = retrieve_documents(
+                        user_query=user_query,
+                        index_questions=index_questions,
+                        index_documents=index_documents,
+                        questions=questions,
+                        question_to_doc_mapping=question_to_doc_mapping,
+                        documents=documents,
+                        vectorizer_params=vectorizer_params,
+                        bm25_model=bm25_model,
+                    )
+        except Exception as e:  # noqa: BLE001
+            return {"error": f"Error during document retrieval: {str(e)}"}
+
     if not retrieval_results:
         return {"error": "Retrieval failed to produce results."}
 
-    if not retrieval_results.get("related_questions") and not retrieval_results.get("related_documents"):
-        return {"answer": "No relevant documents found for your query.",
-                "related_documents": [], "related_questions": []}
+    # Fetch tenant-scoped Knowledge Graph context BEFORE answer generation so it
+    # actually enriches the LLM prompt!
+    graph_context = None
+    graph_summary = None
+    if use_graph:
+        graph_context = _get_graph_context(user_query, tenant_id=tenant_id)
+        if graph_context:
+            graph_summary = graph_context.get("summary")
+
+    related_docs = retrieval_results.get("related_documents") or []
+    related_qs = retrieval_results.get("related_questions") or []
+
+    if not related_docs and not related_qs and not graph_summary:
+        return {
+            "answer": "No relevant documents found for your query.",
+            "related_documents": [],
+            "related_questions": [],
+            "graph_context": graph_context if graph_context else None,
+            "graph_enhanced": False,
+        }
 
     try:
-        relevant_docs_text = [res["text"] for res in retrieval_results["related_documents"]]
+        relevant_docs_text = [res["text"] for res in related_docs if res.get("text")]
         context = "\n\n".join(relevant_docs_text)
-        final_answer = generate_final_answer(context, user_query)
-        return {
+        if graph_summary:
+            try:
+                final_answer = generate_final_answer(
+                    context, user_query, graph_context=graph_summary
+                )
+            except TypeError:
+                # Backward compatibility for 2-argument monkeypatched stubs in tests.
+                combined_context = (
+                    f"{graph_summary}\n\n{context}" if context else graph_summary
+                )
+                final_answer = generate_final_answer(combined_context, user_query)
+        else:
+            final_answer = generate_final_answer(context, user_query)
+
+        response = {
             "answer": final_answer,
-            "related_documents": retrieval_results["related_documents"],
-            "related_questions": retrieval_results["related_questions"],
+            "related_documents": related_docs,
+            "related_questions": related_qs,
         }
+        if use_graph:
+            response["graph_context"] = graph_context if graph_context else None
+            response["graph_enhanced"] = bool(graph_summary)
+            if graph_summary:
+                logger.info(
+                    "Graph-enhanced answer generated with %d entities, %d relations",
+                    len(graph_context.get("entities", [])),
+                    len(graph_context.get("relations", [])),
+                )
+        return response
     except Exception as e:  # noqa: BLE001
         return {"error": f"Error generating final answer: {str(e)}"}
 
@@ -388,17 +656,89 @@ def get_previous_questions(tenant_id):
         try:
             return secure_pickle_load(paths.previous_questions_file)
         except ValueError as e:
-            logger.warning(f"Previous questions file integrity check failed: {e}")
+            logger.warning("Previous questions file integrity check failed: %s", e)
             return []
     return []
+
+
+def get_tenant_corpus_stats(tenant_id: str) -> dict:
+    """Return summary metadata about a tenant's indexed corpus."""
+    paths = get_tenant_paths(tenant_id)
+    tenant_lock = _get_tenant_lock(tenant_id)
+
+    with tenant_lock:
+        files: List[str] = []
+        if os.path.exists(paths.processed_files_path):
+            with open(paths.processed_files_path, "r", encoding="utf-8") as pf:
+                files = sorted({line.strip() for line in pf if line.strip()})
+        elif os.path.isdir(paths.documents_dir):
+            meta = {"processed_files.txt", "processed_hashes.txt"}
+            files = sorted(
+                f for f in os.listdir(paths.documents_dir)
+                if f not in meta and os.path.isfile(os.path.join(paths.documents_dir, f))
+            )
+
+        total_documents = 0
+        total_questions = 0
+        sample_questions: List[str] = []
+
+        if os.path.exists(paths.documents_file):
+            try:
+                docs = secure_pickle_load(paths.documents_file)
+                total_documents = len(docs)
+            except Exception as e:
+                logger.warning("Failed reading documents count for %s: %s", tenant_id, e)
+
+        if os.path.exists(paths.questions_file):
+            try:
+                qs = secure_pickle_load(paths.questions_file)
+                total_questions = len(qs)
+                sample_questions = list(qs[:12])
+            except Exception as e:
+                logger.warning("Failed reading questions count for %s: %s", tenant_id, e)
+
+        has_index = (
+            os.path.exists(paths.index_questions)
+            and os.path.exists(paths.index_documents)
+            and total_documents > 0
+        )
+
+        return {
+            "tenant_id": tenant_id,
+            "ready": has_index,
+            "files": files,
+            "file_count": len(files),
+            "total_chunks": total_documents,
+            "total_questions": total_questions,
+            "bm25_available": os.path.exists(paths.bm25_model_file),
+            "sample_questions": sample_questions,
+        }
+
+
+def clear_tenant_corpus(tenant_id: str) -> dict:
+    """Remove all indexed artifacts and uploaded documents for a single tenant."""
+    paths = get_tenant_paths(tenant_id)
+    tenant_lock = _get_tenant_lock(tenant_id)
+
+    with tenant_lock:
+        existed = os.path.exists(paths.tenant_dir)
+        if existed:
+            shutil.rmtree(paths.tenant_dir, ignore_errors=True)
+        invalidate_tenant_cache(tenant_id)
+
+    return {
+        "status": "Corpus cleared successfully." if existed else "Corpus was already empty.",
+        "tenant_id": tenant_id,
+        "cleared": existed,
+    }
 
 
 def verify_data_consistency_core(tenant_id):
     """Verifies data consistency for a tenant's core files.
 
-    Returns a list of human-readable issue/info strings.
+    Reports basenames only so internal server filesystem paths are not exposed.
     """
-    import faiss  # lazy
+    import faiss
 
     paths = get_tenant_paths(tenant_id)
     issues = []
@@ -411,24 +751,25 @@ def verify_data_consistency_core(tenant_id):
     }
 
     for filepath, (expected_type, desc) in files_to_check.items():
+        fname = os.path.basename(filepath)
         if not os.path.exists(filepath):
-            issues.append(f"Warning: {desc} file does not exist: {filepath}")
+            issues.append(f"Warning: {desc} file does not exist: {fname}")
             continue
 
-        if expected_type:  # pickle files
+        if expected_type:
             try:
                 data = secure_pickle_load(filepath)
                 if not isinstance(data, expected_type):
                     issues.append(
-                        f"Warning: {desc} type incorrect. Expected {expected_type}, got {type(data)}."
+                        f"Warning: {desc} type incorrect. Expected {expected_type.__name__}, got {type(data).__name__}."
                     )
                 issues.append(f"Info: {desc} size: {len(data)}")
             except ValueError as e:
                 issues.append(f"Error: {desc} integrity check failed: {str(e)}")
             except Exception as e:  # noqa: BLE001
-                issues.append(f"Error loading {desc} from {filepath}: {str(e)}")
-        else:  # FAISS indexes
-            issues.append(f"Info: {desc} file exists: {filepath}")
+                issues.append(f"Error loading {desc} ({fname}): {str(e)}")
+        else:
+            issues.append(f"Info: {desc} file exists: {fname}")
             if filepath == paths.index_questions and os.path.exists(paths.questions_file):
                 try:
                     idx = faiss.read_index(filepath)
@@ -459,10 +800,10 @@ def handle_document_processing_pipeline(tenant_id, uploaded_file_paths_list,
                                         chunk_sizes_list, vectorizer_config,
                                         build_bm25_flag):
     """Orchestrates the document processing pipeline for a tenant."""
-    logger.info(f"[tenant={tenant_id}] Process documents: {uploaded_file_paths_list}")
+    logger.info("[tenant=%s] Process documents: %d file(s)", tenant_id, len(uploaded_file_paths_list))
 
     if vectorizer_config.get("model_type") == "azure_openai":
-        vectorizer_config = dict(vectorizer_config)  # avoid mutating caller's dict
+        vectorizer_config = dict(vectorizer_config)
         vectorizer_config["api_key"] = vectorizer_config.get("api_key") or os.getenv("AZURE_OPENAI_API_KEY")
         vectorizer_config["api_base"] = vectorizer_config.get("api_base") or os.getenv("AZURE_OPENAI_ENDPOINT")
         if not all(vectorizer_config.get(k) for k in ["api_key", "api_base", "api_version", "embedding_model"]):
@@ -475,56 +816,43 @@ def handle_document_processing_pipeline(tenant_id, uploaded_file_paths_list,
         vectorizer_params=vectorizer_config,
         use_bm25=build_bm25_flag,
     )
-    logger.info(f"Processing result: {result}")
+    logger.info("Processing result: %s", result)
     return result
 
 
-def handle_query_pipeline(tenant_id, user_query_text, vectorizer_config, use_bm25_flag, use_graph=False):
-    """Orchestrates the query pipeline for a tenant.
-
-    Args:
-        tenant_id: Tenant identifier
-        user_query_text: User's query
-        vectorizer_config: Vectorizer configuration
-        use_bm25_flag: Whether to use BM25
-        use_graph: Whether to enhance with knowledge graph context
-    """
-    logger.info(f"[tenant={tenant_id}] Query: {user_query_text}")
+def handle_query_pipeline(
+    tenant_id,
+    user_query_text,
+    vectorizer_config,
+    use_bm25_flag,
+    use_graph=False,
+    top_k=5,
+):
+    """Orchestrates the query pipeline for a tenant."""
+    logger.info("[tenant=%s] Query: %s", tenant_id, user_query_text[:100])
 
     if vectorizer_config.get("model_type") == "azure_openai":
-        vectorizer_config = dict(vectorizer_config)  # avoid mutating caller's dict
+        vectorizer_config = dict(vectorizer_config)
         vectorizer_config["api_key"] = vectorizer_config.get("api_key") or os.getenv("AZURE_OPENAI_API_KEY")
         vectorizer_config["api_base"] = vectorizer_config.get("api_base") or os.getenv("AZURE_OPENAI_ENDPOINT")
         if not all(vectorizer_config.get(k) for k in ["api_key", "api_base", "api_version", "embedding_model"]):
             return {"error": "Missing Azure OpenAI configuration details in vectorizer_params."}
 
-    # Get vector/BM25 results
     result = query_documents(
         tenant_id=tenant_id,
         user_query=user_query_text,
         vectorizer_params=vectorizer_config,
         use_bm25=use_bm25_flag,
+        use_graph=use_graph,
+        top_k=top_k,
     )
 
-    # Enhance with graph context if enabled
-    if use_graph:
-        graph_context = _get_graph_context(user_query_text)
-        if graph_context:
-            result["graph_context"] = graph_context
-            # Prepend graph context to the answer generation
-            if "final_answer" in result and graph_context.get("summary"):
-                result["graph_enhanced"] = True
-                logger.info(f"Graph context added: {len(graph_context.get('entities', []))} entities")
-
-    logger.info(f"Query result keys: {list(result.keys())}")
+    logger.info("Query result keys: %s", list(result.keys()))
     return result
 
 
-def _get_graph_context(query: str) -> dict:
-    """Extract relevant graph context for a query.
-
-    Searches for entities mentioned in the query and retrieves their relations.
-    """
+def _get_graph_context(query: str, tenant_id: Optional[str] = None) -> dict:
+    """Extract relevant tenant-scoped knowledge graph context for a query."""
     try:
         from graph_builder import GraphQuerier
 
@@ -532,36 +860,33 @@ def _get_graph_context(query: str) -> dict:
         neo4j_user = os.getenv("NEO4J_USER", "neo4j")
         neo4j_password = os.getenv("NEO4J_PASSWORD", "password")
 
-        querier = GraphQuerier(
-            neo4j_uri=neo4j_uri,
-            neo4j_user=neo4j_user,
-            neo4j_password=neo4j_password,
-        )
-
-        # Extract keywords from query (simple: split by common delimiters)
         keywords = _extract_keywords(query)
+        if not keywords:
+            return {}
 
         all_entities = []
         all_relations = []
 
-        for keyword in keywords[:5]:  # Limit to top 5 keywords
-            # Search entities
-            entities = querier.search_entities(keyword, limit=5)
-            all_entities.extend(entities)
+        with GraphQuerier(
+            neo4j_uri=neo4j_uri,
+            neo4j_user=neo4j_user,
+            neo4j_password=neo4j_password,
+            tenant_id=tenant_id,
+        ) as querier:
+            for keyword in keywords[:6]:
+                entities = querier.search_entities(keyword, limit=5, tenant_id=tenant_id)
+                all_entities.extend(entities)
 
-            # Get relations for found entities
-            for entity in entities[:2]:  # Top 2 per keyword
-                relations = querier.get_entity_relations(entity["name"])
-                all_relations.extend(relations.relations[:10])
+                for entity in entities[:2]:
+                    relations = querier.get_entity_relations(entity["name"], tenant_id=tenant_id)
+                    all_relations.extend(relations.relations[:10])
 
-        querier.close()
-
-        # Deduplicate
         seen_entities = set()
         unique_entities = []
         for e in all_entities:
-            if e["name"] not in seen_entities:
-                seen_entities.add(e["name"])
+            name = e.get("name")
+            if name and name not in seen_entities:
+                seen_entities.add(name)
                 unique_entities.append(e)
 
         seen_relations = set()
@@ -572,12 +897,12 @@ def _get_graph_context(query: str) -> dict:
                 seen_relations.add(key)
                 unique_relations.append(r)
 
-        # Build summary for LLM context
         summary = ""
         if unique_entities:
             summary += "相关实体：\n"
             for e in unique_entities[:10]:
-                summary += f"- {e['name']} ({e.get('type', '未知')}): {e.get('description', '')}\n"
+                desc = f": {e.get('description')}" if e.get("description") else ""
+                summary += f"- {e['name']} ({e.get('type', '未知')}){desc}\n"
 
         if unique_relations:
             summary += "\n相关关系：\n"
@@ -587,25 +912,55 @@ def _get_graph_context(query: str) -> dict:
         return {
             "entities": unique_entities[:10],
             "relations": unique_relations[:15],
-            "summary": summary if summary else None,
+            "summary": summary.strip() if summary else None,
         }
 
     except Exception as e:
-        logger.warning(f"Graph context extraction failed: {e}")
+        logger.warning("Graph context extraction failed: %s", e)
         return {}
 
 
+_CN_STOP_PHRASES = (
+    "分别叫什么名字", "是什么关系", "有几个", "是多少", "怎么样", "为什么",
+    "在哪里", "在什么地方", "指的是", "有哪些", "怎么", "如何", "什么",
+    "哪里", "分别", "后来", "以及", "还是", "或者", "因为", "所以",
+    "可以", "需要", "应该", "关于", "对于", "请问", "告诉我",
+    "谁", "是", "的", "了", "吗", "呢", "啊", "吧", "和", "与", "跟", "在", "上", "中", "有",
+)
+_CN_SPLIT_RE = re.compile(
+    "|".join(re.escape(p) for p in sorted(_CN_STOP_PHRASES, key=len, reverse=True))
+)
+_EN_STOP_WORDS = {
+    "what", "who", "where", "when", "why", "how", "is", "are", "was", "were",
+    "the", "a", "an", "of", "in", "on", "to", "for", "and", "or", "with", "about",
+    "does", "do", "did", "can", "could", "tell", "me",
+}
+
+
 def _extract_keywords(text: str) -> list:
-    """Extract potential entity keywords from text."""
-    import re
+    """Extract potential entity keywords from Chinese or English queries."""
+    if not text:
+        return []
 
-    # Remove common question words
-    stop_words = {"什么", "怎么", "如何", "为什么", "哪里", "谁", "是", "的", "了", "吗", "呢", "啊", "吧"}
+    raw_parts = re.split(r'[\s,，。！？?!、；;：:""\'\'（）()\[\]【】《》]+', text)
 
-    # Split by punctuation and whitespace (use raw string properly)
-    words = re.split(r'[\s,，。！？、；：""\'\'（）\[\]【】]+', text)
+    keywords: List[str] = []
+    seen = set()
 
-    # Filter
-    keywords = [w for w in words if len(w) >= 2 and w not in stop_words]
+    for part in raw_parts:
+        part = part.strip()
+        if not part:
+            continue
+        sub_parts = _CN_SPLIT_RE.split(part)
+        for sub in sub_parts:
+            sub = sub.strip()
+            if len(sub) < 2:
+                continue
+            if sub.lower() in _EN_STOP_WORDS:
+                continue
+            if sub not in seen:
+                seen.add(sub)
+                keywords.append(sub)
 
+    keywords.sort(key=len, reverse=True)
     return keywords

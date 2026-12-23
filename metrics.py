@@ -26,11 +26,6 @@ from dataclasses import dataclass, field
 from typing import Dict, Optional, Callable, Any
 from functools import wraps
 
-# Configure structured logging
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-)
 logger = logging.getLogger("rag_metrics")
 
 
@@ -318,12 +313,15 @@ def track_request_time(endpoint: str = "unknown"):
         metrics.request_duration.observe(duration)
         metrics.active_requests.dec()
 
+        duration_ms = round(duration * 1000, 2)
         logger.info(
-            f"Request completed",
+            "Request completed endpoint=%s duration_ms=%.2f",
+            endpoint,
+            duration_ms,
             extra={
                 "endpoint": endpoint,
-                "duration_ms": round(duration * 1000, 2),
-            }
+                "duration_ms": duration_ms,
+            },
         )
 
 

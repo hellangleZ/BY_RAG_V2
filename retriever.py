@@ -1,155 +1,256 @@
-from vectorizer import vectorize_questions
-import numpy as np
 import logging
-import faiss  # 确保导入 faiss
-from rank_bm25 import BM25Okapi  # 导入 BM25Okapi
+import re
+from typing import Dict, List, Optional
 
-# Configure logging
+import faiss  # noqa: F401 - kept for callers expecting faiss importable here
+import numpy as np
+from rank_bm25 import BM25Okapi, BM25Plus  # noqa: F401
+
+from vectorizer import vectorize_questions
+
 logger = logging.getLogger(__name__)
 
+# Reciprocal Rank Fusion smoothing constant (standard k=60)
+_RRF_K = 60
 
-def retrieve_documents(user_query, index_questions, index_documents, questions, question_to_doc_mapping, documents, vectorizer_params, bm25_model=None):
+# Tokenization regexes: ASCII/Latin/digit words + CJK Unified Ideographs runs
+_LATIN_WORD_RE = re.compile(r"[A-Za-z0-9_]+")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]+")
+
+
+def tokenize_for_bm25(text: str) -> List[str]:
+    """Bilingual tokenizer for BM25 supporting both Chinese/CJK and English.
+
+    Produces lowercased alphanumeric words plus CJK character unigrams and
+    overlapping bigrams so Chinese queries without whitespace match accurately
+    without requiring external dictionary dependencies.
     """
-    检索用户查询相关的问题和文档。
+    if not text:
+        return []
 
-    参数:
-        user_query (str): 用户输入的问题。
-        index_questions (faiss.Index): 问题的 FAISS 索引。
-        index_documents (faiss.Index): 文档的 FAISS 索引。
-        questions (list of str): 所有生成的问题。
-        question_to_doc_mapping (dict): 问题到文档 ID 的映射。
-        documents (list of dict): 所有文档的列表。
-        vectorizer_params (dict): 向量化参数。
-        bm25_model (BM25Okapi, optional): BM25 模型。
+    tokens: List[str] = []
+    # English / numeric tokens
+    for word in _LATIN_WORD_RE.findall(text):
+        tokens.append(word.lower())
 
-    返回:
-        dict: 包含检索到的相关文档块列表。
+    # CJK unigrams + bigrams (handles Chinese proper names & phrases reliably)
+    for run in _CJK_RUN_RE.findall(text):
+        run_len = len(run)
+        for ch in run:
+            tokens.append(ch)
+        if run_len >= 2:
+            for i in range(run_len - 1):
+                tokens.append(run[i:i + 2])
+
+    return tokens
+
+
+def build_bm25_model(documents: List[dict]):
+    """Build a bilingual BM25 model that scores reliably even on tiny (1-2 chunk) corpora.
+
+    Uses ``BM25Plus(..., delta=0.0)`` whose IDF ``log((N + 1) / df)`` remains
+    strictly positive for N=1..2 while keeping non-matching documents at 0.0.
+    """
+    tokenized_corpus = [tokenize_for_bm25(doc.get("text", "")) for doc in documents]
+    return BM25Plus(tokenized_corpus, delta=0.0)
+
+
+def _resolve_mapped_doc_ids(mapped) -> List[str]:
+    """Normalize question_to_doc_mapping value (str or list[str]) to a list of doc_ids."""
+    if not mapped:
+        return []
+    if isinstance(mapped, str):
+        return [mapped]
+    if isinstance(mapped, (list, tuple, set)):
+        return [str(x) for x in mapped if x]
+    return []
+
+
+def retrieve_documents(
+    user_query,
+    index_questions,
+    index_documents,
+    questions,
+    question_to_doc_mapping,
+    documents,
+    vectorizer_params,
+    bm25_model=None,
+    top_k: int = 5,
+    doc_by_id: Optional[Dict[str, dict]] = None,
+):
+    """Retrieve relevant questions and documents using Hybrid Search + RRF.
+
+    Combines up to three complementary retrieval channels:
+      1. Question-to-Question vector similarity (doc2q2q) -> resolved to source chunks
+      2. Document-to-Document vector similarity
+      3. Bilingual BM25 lexical matching (when ``bm25_model`` is provided)
+
+    Results are deduplicated by ``doc_id`` and ranked using Reciprocal Rank
+    Fusion (RRF), preserving per-channel scores and match provenance.
     """
     try:
-        # 向量化用户查询
-        query_vector = vectorize_questions([user_query], **vectorizer_params)
+        top_k = max(1, min(int(top_k or 5), 20))
+        channel_k = max(top_k, 5)
 
-        # 确保向量维度匹配
-        if index_questions is not None:
-            expected_dim = index_questions.d  # 获取 FAISS 索引的维度
-            if query_vector.shape[1] != expected_dim:
-                raise AssertionError(f"查询向量的维度 {query_vector.shape[1]} 不匹配 FAISS 索引的维度 {expected_dim}")
-
-        k = 3  # 设置检索的 top 数量
+        if doc_by_id is None:
+            doc_by_id = {doc["id"]: doc for doc in documents if isinstance(doc, dict) and "id" in doc}
 
         results = {
             "related_questions": [],
-            "related_documents": []
+            "related_documents": [],
         }
 
-        # 执行向量搜索
-        if index_questions is not None and index_documents is not None:
-            # 在问题索引中搜索最相似的 k 个向量
-            D_q, I_q = index_questions.search(query_vector, k)
+        q2q_ranked: List[dict] = []
+        doc_vec_ranked: List[dict] = []
+        bm25_ranked: List[dict] = []
 
-            # 添加日志，显示检索到的相关问题数量
-            num_related_questions = len([idx for idx in I_q[0] if idx >= 0])
-            logger.info(f"L2 向量检索找到的相关问题数量: {num_related_questions}")
+        # --- Vector search channels (Q2Q + Doc2Doc) ---
+        if index_questions is not None or index_documents is not None:
+            query_vector = vectorize_questions([user_query], **vectorizer_params)
 
-            # 处理问题索引的结果
-            for idx, distance in zip(I_q[0], D_q[0]):
-                if 0 <= idx < len(questions):
-                    question = questions[idx]
-                    doc_id = question_to_doc_mapping.get(question)
-                    if doc_id and not doc_id.startswith("processed_"):  # 排除处理文件
-                        results["related_questions"].append({
-                            "question": question,
-                            "doc_id": doc_id,
-                            "distance": float(distance)  # 确保距离是 Python 原生类型
-                        })
-                else:
-                    logger.warning(f"问题索引超出范围: {idx}")
+            if index_questions is not None and index_questions.ntotal > 0:
+                expected_dim = index_questions.d
+                if query_vector.shape[1] != expected_dim:
+                    raise AssertionError(
+                        f"查询向量的维度 {query_vector.shape[1]} 不匹配 FAISS 索引的维度 {expected_dim}"
+                    )
 
-            # 在文档索引中搜索最相似的 k 个向量
-            D_d, I_d = index_documents.search(query_vector, k)
+                k_q = min(channel_k, index_questions.ntotal)
+                D_q, I_q = index_questions.search(query_vector, k_q)
 
-            # 添加日志，显示检索到的相关文档数量
-            num_related_documents = len([idx for idx in I_d[0] if idx >= 0])
-            logger.info(f"L2 向量检索找到的相关文档数量: {num_related_documents}")
+                num_related_questions = sum(1 for idx in I_q[0] if idx >= 0)
+                logger.info("L2 向量检索找到的相关问题数量: %d", num_related_questions)
 
-            # 处理文档索引的结果
-            for idx, distance in zip(I_d[0], D_d[0]):
-                if 0 <= idx < len(documents):
-                    doc = documents[idx]
-                    if not doc["id"].startswith("processed_"):  # 排除处理文件
-                        results["related_documents"].append({
-                            "doc_id": doc["id"],
-                            "text": doc["text"],
-                            "distance": float(distance)  # 确保距离是 Python 原生类型
-                        })
-                else:
-                    logger.warning(f"文档索引超出范围: {idx}")
+                seen_q2q_docs = set()
+                for idx, distance in zip(I_q[0], D_q[0]):
+                    if 0 <= idx < len(questions):
+                        question = questions[idx]
+                        mapped_ids = _resolve_mapped_doc_ids(question_to_doc_mapping.get(question))
+                        for doc_id in mapped_ids:
+                            if doc_id.startswith("processed_"):
+                                continue
+                            results["related_questions"].append({
+                                "question": question,
+                                "doc_id": doc_id,
+                                "distance": float(distance),
+                            })
+                            # Resolve Q2Q hit into an actual candidate document for answer generation!
+                            if doc_id not in seen_q2q_docs:
+                                doc = doc_by_id.get(doc_id)
+                                if doc is not None:
+                                    seen_q2q_docs.add(doc_id)
+                                    q2q_ranked.append({
+                                        "doc_id": doc["id"],
+                                        "text": doc["text"],
+                                        "source": doc.get("source"),
+                                        "question_distance": float(distance),
+                                        "distance": float(distance),
+                                    })
+                    elif idx >= 0:
+                        logger.warning("问题索引超出范围: %s", idx)
+
+            if index_documents is not None and index_documents.ntotal > 0:
+                expected_dim = index_documents.d
+                if query_vector.shape[1] != expected_dim:
+                    raise AssertionError(
+                        f"查询向量的维度 {query_vector.shape[1]} 不匹配文档 FAISS 索引的维度 {expected_dim}"
+                    )
+
+                k_d = min(channel_k, index_documents.ntotal)
+                D_d, I_d = index_documents.search(query_vector, k_d)
+
+                num_related_documents = sum(1 for idx in I_d[0] if idx >= 0)
+                logger.info("L2 向量检索找到的相关文档数量: %d", num_related_documents)
+
+                for idx, distance in zip(I_d[0], D_d[0]):
+                    if 0 <= idx < len(documents):
+                        doc = documents[idx]
+                        if not doc["id"].startswith("processed_"):
+                            doc_vec_ranked.append({
+                                "doc_id": doc["id"],
+                                "text": doc["text"],
+                                "source": doc.get("source"),
+                                "distance": float(distance),
+                            })
+                    elif idx >= 0:
+                        logger.warning("文档索引超出范围: %s", idx)
         else:
             logger.info("未选择向量搜索，跳过向量检索。")
 
-        # 仅当 bm25_model 不为 None 时执行 BM25 检索
-        if bm25_model is not None:
+        # --- BM25 lexical search channel ---
+        if bm25_model is not None and documents:
             logger.info("开始BM25检索...")
-            tokenized_query = user_query.split()
-            bm25_scores = bm25_model.get_scores(tokenized_query)
-            top_n = 3
-            bm25_top_n = bm25_scores.argsort()[-top_n:][::-1]
-            logger.debug(f"BM25检索得到的文档索引: {bm25_top_n}")
+            tokenized_query = tokenize_for_bm25(user_query)
+            if tokenized_query:
+                bm25_scores = np.asarray(bm25_model.get_scores(tokenized_query), dtype="float64")
+                k_b = min(channel_k, len(bm25_scores))
+                top_indices = np.argsort(bm25_scores)[-k_b:][::-1]
 
-            # 收集 BM25 结果
-            bm25_results = []
-            for idx in bm25_top_n:
-                if 0 <= idx < len(documents):
-                    doc = documents[idx]
-                    bm25_results.append({
-                        "doc_id": doc["id"],
-                        "text": doc["text"],
-                        "bm25_score": float(bm25_scores[idx])
-                    })
-                    logger.debug(f"BM25找到相关文档: {doc['id']} (得分: {bm25_scores[idx]})")
+                for idx in top_indices:
+                    score = float(bm25_scores[idx])
+                    # Ignore zero-score non-matches so irrelevant chunks aren't injected.
+                    if score <= 0.0:
+                        continue
+                    if 0 <= idx < len(documents):
+                        doc = documents[idx]
+                        if not doc["id"].startswith("processed_"):
+                            bm25_ranked.append({
+                                "doc_id": doc["id"],
+                                "text": doc["text"],
+                                "source": doc.get("source"),
+                                "bm25_score": score,
+                            })
+                    else:
+                        logger.warning("BM25文档索引超出范围: %s", idx)
+
+        # --- Reciprocal Rank Fusion (RRF) across all active channels ---
+        fused: Dict[str, dict] = {}
+
+        def _accumulate(channel_items: List[dict], channel_name: str, weight: float = 1.0):
+            for rank, item in enumerate(channel_items, start=1):
+                doc_id = item["doc_id"]
+                contribution = weight / (_RRF_K + rank)
+                if doc_id not in fused:
+                    fused[doc_id] = {
+                        "doc_id": doc_id,
+                        "text": item["text"],
+                        "source": item.get("source"),
+                        "rrf_score": contribution,
+                        "matched_via": [channel_name],
+                    }
                 else:
-                    logger.warning(f"BM25文档索引超出范围: {idx}")
-        else:
-            logger.debug("未选择BM25检索或 BM25 模型未加载，跳过BM25检索。")
-            bm25_results = []
+                    fused[doc_id]["rrf_score"] += contribution
+                    if channel_name not in fused[doc_id]["matched_via"]:
+                        fused[doc_id]["matched_via"].append(channel_name)
 
-        # 合并结果并去重
-        all_documents = results["related_documents"] + bm25_results
+                target = fused[doc_id]
+                if "distance" in item:
+                    target["distance"] = min(target.get("distance", float("inf")), item["distance"])
+                if "question_distance" in item:
+                    target["question_distance"] = min(
+                        target.get("question_distance", float("inf")), item["question_distance"]
+                    )
+                if "bm25_score" in item:
+                    target["bm25_score"] = max(target.get("bm25_score", 0.0), item["bm25_score"])
 
-        # 根据 doc_id 去重并合并分数
-        unique_docs = {}
-        for doc in all_documents:
-            doc_id = doc["doc_id"]
-            if doc_id in unique_docs:
-                existing_doc = unique_docs[doc_id]
-                if "distance" in doc:
-                    existing_doc["distance"] = min(existing_doc.get("distance", float('inf')), doc["distance"])
-                if "bm25_score" in doc:
-                    existing_doc["bm25_score"] = max(existing_doc.get("bm25_score", 0), doc["bm25_score"])
-            else:
-                unique_docs[doc_id] = doc
+        _accumulate(q2q_ranked, "question_vector", weight=1.05)
+        _accumulate(doc_vec_ranked, "document_vector", weight=1.0)
+        _accumulate(bm25_ranked, "bm25", weight=1.0)
 
-        # 排序文档
-        def doc_sort_key(doc):
-            # BM25 得分越高越好，距离越小越好
-            bm25_score = doc.get("bm25_score", 0)
-            distance = doc.get("distance", float('inf'))
-            return (-bm25_score, distance)
+        final_documents = sorted(
+            fused.values(),
+            key=lambda d: (-d["rrf_score"], d.get("distance", float("inf"))),
+        )[:top_k]
 
-        final_documents = sorted(unique_docs.values(), key=doc_sort_key)
+        for doc in final_documents:
+            doc["rrf_score"] = round(float(doc["rrf_score"]), 6)
 
-        # 限制为 top 9 个文档
-        final_documents = final_documents[:9]
-
-        # 更新结果
         results["related_documents"] = final_documents
-
-        # 返回结果
         return results
 
     except AssertionError as ae:
-        logger.error(f"AssertionError: {ae}")
+        logger.error("AssertionError: %s", ae)
         raise
     except Exception as e:
-        logger.error(f"检索过程中发生错误: {str(e)}")
-        raise  # Re-raise to let caller handle the error properly
+        logger.error("检索过程中发生错误: %s", e)
+        raise

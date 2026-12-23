@@ -302,5 +302,53 @@ def test_consistency_requires_auth(client):
 def test_consistency_for_new_tenant_reports_missing(client, auth_headers):
     resp = client.get("/api/consistency", headers=auth_headers)
     assert resp.status_code == 200
-    # A freshly-registered tenant has no data files yet.
-    assert any("does not exist" in line for line in resp.json()["core_logic_report"])
+    report = resp.json()["core_logic_report"]
+    # A freshly-registered tenant has no data files yet, and paths must be basenames only.
+    assert any("does not exist" in line for line in report)
+    assert all("/tenant_data/" not in line for line in report)
+
+
+def test_query_rejects_blank_question(client, auth_headers):
+    resp = client.post("/api/query", json={"question": "   "}, headers=auth_headers)
+    assert resp.status_code == 422
+
+
+def test_query_error_increments_error_metric_once(client, auth_headers):
+    from metrics import metrics
+    before = metrics.request_errors.value
+    with patch("api.handle_query_pipeline", return_value={"error": "boom"}):
+        resp = client.post("/api/query", json={"question": "q"}, headers=auth_headers)
+    assert resp.status_code == 500
+    assert metrics.request_errors.value - before == 1
+
+
+def test_corpus_management_and_tenant_users_endpoints(client, auth_headers):
+    stats = client.get("/api/corpus/stats", headers=auth_headers)
+    assert stats.status_code == 200
+    assert stats.json()["ready"] is False
+
+    qs = client.get("/api/questions", headers=auth_headers)
+    assert qs.status_code == 200
+    assert qs.json()["questions"] == []
+
+    users = client.get("/api/tenant/users", headers=auth_headers)
+    assert users.status_code == 200
+    assert len(users.json()["users"]) == 1
+
+    cleared = client.delete("/api/corpus", headers=auth_headers)
+    assert cleared.status_code == 200
+    assert cleared.json()["cleared"] is False
+
+
+def test_web_console_served_at_root(client):
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert "BY_RAG_V2" in resp.text
+
+
+def test_graph_endpoints_sanitize_errors(client, auth_headers):
+    with patch("graph_builder.GraphQuerier.get_stats", side_effect=RuntimeError("bolt://secret-host:7687 auth fail")):
+        resp = client.get("/graph/stats", headers=auth_headers)
+    assert resp.status_code == 500
+    assert "secret-host" not in resp.json()["detail"]
+    assert "Reference:" in resp.json()["detail"]

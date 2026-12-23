@@ -12,8 +12,9 @@ import pytest
 # Make the project root importable.
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-# Fix the signing secret before anything imports `auth`.
-os.environ.setdefault("AUTH_SECRET_KEY", "test-secret-key")
+# Fix the signing secret before anything imports `auth` (32+ bytes for HS256).
+os.environ.setdefault("AUTH_SECRET_KEY", "test-secret-key-with-at-least-32-bytes!!")
+os.environ.setdefault("DISABLE_RATE_LIMIT", "1")
 # Ensure no stray Azure env vars push the default vectorizer onto the Azure path
 # during API default-param tests unless a test sets them explicitly.
 for _k in ("AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_API_KEY"):
@@ -28,6 +29,11 @@ def fresh_db(tmp_path, monkeypatch):
     # Isolate per-tenant data under the test's tmp dir so the real repo
     # tenant_data/ directory is never touched by the API tests.
     monkeypatch.setenv("TENANT_DATA_ROOT", str(tmp_path / "tenant_data"))
+    # Import api first so its module-level load_dotenv() runs before we clear
+    # Azure env vars for deterministic local-default tests.
+    import api  # noqa: F401
+    monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
+    monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
     import auth
     auth.init_db()
     return str(db_path)
