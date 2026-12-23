@@ -1,12 +1,22 @@
 import os
+import re
 import csv
+import socket
+import ipaddress
 import logging
+from typing import Tuple
+from urllib.parse import urlparse
+
 import pypdf
 
 logger = logging.getLogger(__name__)
 
 _ENCODINGS_TO_TRY = ("utf-8-sig", "utf-8", "gb18030", "gbk", "latin-1")
 _SENTENCE_SEPARATORS = ("\n\n", "。", "！", "？", "\n", ". ", "! ", "? ")
+_SECTION_BOUNDARY_RE = re.compile(
+    r"\n(?=\s*(?:#{1,6}\s+|第[一二三四五六七八九十百千0-9]+[章节条款回]|Chapter\s+\d+|Section\s+\d+))",
+    re.IGNORECASE,
+)
 
 
 def _read_text_with_fallback(file_path: str) -> str:
@@ -36,7 +46,6 @@ def load_documents_from_csv(file_path):
     if not reader.fieldnames:
         return documents
 
-    # Normalize header keys once (strip whitespace) while preserving access
     for row_idx, raw_row in enumerate(reader):
         row = {
             (k.strip() if isinstance(k, str) else str(k)): (v.strip() if isinstance(v, str) else "")
@@ -75,6 +84,34 @@ def load_documents_from_pdf(file_path):
     return documents
 
 
+def load_documents_from_docx(file_path):
+    """Load documents from a DOCX file, extracting both paragraphs and tables."""
+    try:
+        from docx import Document as DocxDocument
+    except ImportError as e:
+        raise ValueError("DOCX support requires python-docx (`pip install python-docx`).") from e
+
+    documents = []
+    basename = os.path.basename(file_path)
+    doc = DocxDocument(file_path)
+
+    blocks = []
+    for para in doc.paragraphs:
+        if para.text and para.text.strip():
+            blocks.append(para.text.strip())
+
+    for table in doc.tables:
+        for row in table.rows:
+            cells = [c.text.strip() for c in row.cells if c.text and c.text.strip()]
+            if cells:
+                blocks.append(" | ".join(cells))
+
+    text = "\n\n".join(blocks)
+    if text.strip():
+        documents.append({"id": basename, "text": text, "source": basename})
+    return documents
+
+
 def load_documents_from_txt(file_path):
     """Load documents from a plain text or Markdown file."""
     documents = []
@@ -85,18 +122,97 @@ def load_documents_from_txt(file_path):
     return documents
 
 
-def chunk_text(text, chunk_size=2000, overlap=None):
-    """Split text into sentence-boundary-aware chunks with optional overlap.
+def _validate_public_url(url: str) -> str:
+    """Validate URL scheme and block private/loopback/link-local SSRF targets."""
+    cleaned = (url or "").strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("URL must start with http:// or https:// and include a valid hostname.")
 
-    Args:
-        text (str): Text to split.
-        chunk_size (int): Maximum characters per chunk (must be > 0).
-        overlap (int, optional): Characters of overlap between adjacent chunks.
-            Defaults to ~10% of chunk_size (capped at 200) when chunk_size >= 100.
+    host = parsed.hostname.lower()
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+        raise ValueError("Localhost / private network URLs are not allowed.")
 
-    Returns:
-        list of str: Non-empty text chunks.
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+    except socket.gaierror as e:
+        raise ValueError(f"Unable to resolve host '{host}': {e}") from e
+
+    for _, _, _, _, sockaddr in infos:
+        ip_str = sockaddr[0]
+        ip_obj = ipaddress.ip_address(ip_str)
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            raise ValueError(f"Refusing to fetch non-public IP address ({ip_str}).")
+
+    return cleaned
+
+
+def fetch_url_content(url: str, timeout: float = 15.0, max_bytes: int = 5 * 1024 * 1024) -> Tuple[str, str]:
+    """Fetch a public web page and extract clean article text.
+
+    Returns ``(title, extracted_text)``. Uses ``trafilatura`` when available,
+    falling back to ``BeautifulSoup`` or plain-text response decoding.
     """
+    import httpx
+
+    safe_url = _validate_public_url(url)
+    headers = {"User-Agent": "BY_RAG_V2/2.2 (+KnowledgeBaseFetcher)"}
+
+    with httpx.Client(timeout=timeout, follow_redirects=True, max_redirects=5) as client:
+        resp = client.get(safe_url, headers=headers)
+        resp.raise_for_status()
+        # Re-validate final redirected host against SSRF
+        _validate_public_url(str(resp.url))
+        raw_bytes = resp.content[:max_bytes]
+        content_type = (resp.headers.get("content-type") or "").lower()
+        html = raw_bytes.decode(resp.encoding or "utf-8", errors="replace")
+
+    title = urlparse(safe_url).hostname or "web_page"
+
+    if "text/plain" in content_type or "text/markdown" in content_type:
+        text = html.strip()
+        if not text:
+            raise ValueError("Fetched page contained no readable text.")
+        return title, text
+
+    # Prefer trafilatura for main-content extraction (strips nav/ads)
+    extracted = None
+    try:
+        import trafilatura
+        extracted = trafilatura.extract(html, include_comments=False, include_tables=True)
+        meta = trafilatura.extract_metadata(html)
+        if meta and getattr(meta, "title", None):
+            title = meta.title.strip()
+    except Exception:
+        extracted = None
+
+    if not extracted:
+        try:
+            from bs4 import BeautifulSoup
+            soup = BeautifulSoup(html, "html.parser")
+            if soup.title and soup.title.string:
+                title = soup.title.string.strip()
+            for tag in soup(["script", "style", "noscript", "nav", "footer", "header"]):
+                tag.decompose()
+            extracted = "\n".join(line.strip() for line in soup.get_text("\n").splitlines() if line.strip())
+        except Exception:
+            extracted = re.sub(r"<[^>]+>", " ", html).strip()
+
+    if not extracted or not extracted.strip():
+        raise ValueError("Unable to extract readable text from the provided URL.")
+
+    return title, extracted.strip()
+
+
+def chunk_text(text, chunk_size=2000, overlap=None):
+    """Split text into section- and sentence-boundary-aware chunks with overlap."""
     if chunk_size <= 0:
         raise ValueError("chunk_size must be a positive integer")
     if not text or not text.strip():
@@ -117,16 +233,26 @@ def chunk_text(text, chunk_size=2000, overlap=None):
     while start < text_len:
         end = min(start + chunk_size, text_len)
 
-        # Snap to a natural boundary in the second half of the chunk to avoid
-        # cutting sentences mid-thought.
         if end < text_len:
             window = text[start:end]
             half = chunk_size // 2
-            for sep in _SENTENCE_SEPARATORS:
-                pos = window.rfind(sep)
-                if pos > half:
-                    end = start + pos + len(sep)
+            snapped = False
+
+            # First prefer major section headings (# Heading, 第X章, Chapter N)
+            sec_matches = list(_SECTION_BOUNDARY_RE.finditer(window))
+            for m in reversed(sec_matches):
+                if m.start() > half:
+                    end = start + m.start()
+                    snapped = True
                     break
+
+            # Otherwise fall back to paragraph / sentence boundaries
+            if not snapped:
+                for sep in _SENTENCE_SEPARATORS:
+                    pos = window.rfind(sep)
+                    if pos > half:
+                        end = start + pos + len(sep)
+                        break
 
         chunk = text[start:end].strip()
         if chunk:
@@ -144,7 +270,7 @@ def chunk_text(text, chunk_size=2000, overlap=None):
 def load_documents(directory, chunk_sizes=None, specific_files=None):
     """Load documents from ``directory`` and chunk them across ``chunk_sizes``.
 
-    Supports ``.csv``, ``.pdf``, ``.txt``, and ``.md`` (case-insensitive).
+    Supports ``.csv``, ``.pdf``, ``.docx``, ``.txt``, and ``.md`` (case-insensitive).
     """
     if chunk_sizes is None:
         chunk_sizes = [500]
@@ -170,6 +296,8 @@ def load_documents(directory, chunk_sizes=None, specific_files=None):
             docs = load_documents_from_csv(file_path)
         elif ext == ".pdf":
             docs = load_documents_from_pdf(file_path)
+        elif ext == ".docx":
+            docs = load_documents_from_docx(file_path)
         elif ext in (".txt", ".md"):
             docs = load_documents_from_txt(file_path)
         else:

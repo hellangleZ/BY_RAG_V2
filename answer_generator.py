@@ -8,35 +8,16 @@ import logging
 import os
 from typing import Optional
 
-from azure_client import chat_completion, is_configured
+from azure_client import chat_completion, chat_completion_stream, is_configured
 
 logger = logging.getLogger(__name__)
 
 
-def generate_final_answer(
+def _build_answer_messages(
     context: str,
     user_question: str,
     graph_context: Optional[str] = None,
-) -> str:
-    """Generate a grounded answer based on document and optional graph context.
-
-    Args:
-        context: Concatenated text from relevant documents.
-        user_question: The user's question.
-        graph_context: Optional formatted knowledge graph entities & relations.
-
-    Returns:
-        The generated answer.
-    """
-    if (not context and not graph_context) or not user_question:
-        raise ValueError("Context and user question must be provided")
-
-    if not is_configured():
-        logger.warning("Azure OpenAI not configured, returning placeholder")
-        return "Azure OpenAI is not configured. Please set the required environment variables."
-
-    max_tokens = int(os.getenv("ANSWER_MAX_TOKENS", "1024"))
-
+) -> list:
     sections = [f"用户问题：{user_question}"]
     if graph_context:
         sections.append(f"知识图谱上下文：\n{graph_context}")
@@ -45,7 +26,7 @@ def generate_final_answer(
 
     user_prompt = "\n\n".join(sections) + "\n\n请基于以上资料给出准确、清晰、结构化的回答："
 
-    messages = [
+    return [
         {
             "role": "system",
             "content": (
@@ -58,6 +39,23 @@ def generate_final_answer(
         {"role": "user", "content": user_prompt},
     ]
 
+
+def generate_final_answer(
+    context: str,
+    user_question: str,
+    graph_context: Optional[str] = None,
+) -> str:
+    """Generate a grounded answer based on document and optional graph context."""
+    if (not context and not graph_context) or not user_question:
+        raise ValueError("Context and user question must be provided")
+
+    if not is_configured():
+        logger.warning("Azure OpenAI not configured, returning placeholder")
+        return "Azure OpenAI is not configured. Please set the required environment variables."
+
+    max_tokens = int(os.getenv("ANSWER_MAX_TOKENS", "1024"))
+    messages = _build_answer_messages(context, user_question, graph_context=graph_context)
+
     try:
         answer = chat_completion(messages, max_tokens=max_tokens, temperature=0.3)
         logger.info("Generated answer for question: %s...", user_question[:50])
@@ -65,3 +63,21 @@ def generate_final_answer(
     except Exception as e:
         logger.error("Failed to generate answer: %s", e)
         raise
+
+
+def generate_final_answer_stream(
+    context: str,
+    user_question: str,
+    graph_context: Optional[str] = None,
+):
+    """Yield incremental answer tokens for Server-Sent Events (SSE) streaming."""
+    if (not context and not graph_context) or not user_question:
+        raise ValueError("Context and user question must be provided")
+
+    if not is_configured():
+        yield "Azure OpenAI is not configured. Please set the required environment variables."
+        return
+
+    max_tokens = int(os.getenv("ANSWER_MAX_TOKENS", "1024"))
+    messages = _build_answer_messages(context, user_question, graph_context=graph_context)
+    yield from chat_completion_stream(messages, max_tokens=max_tokens, temperature=0.3)

@@ -33,6 +33,7 @@ from typing import Dict, List, Optional
 from dotenv import load_dotenv
 
 from metrics import metrics, track_time
+from runtime_cache import runtime_cache
 from secure_pickle import secure_pickle_dump, secure_pickle_load
 
 # Load environment variables
@@ -70,10 +71,11 @@ def _get_tenant_lock(tenant_id: str) -> threading.RLock:
 
 
 def invalidate_tenant_cache(tenant_id: str) -> None:
-    """Drop cached in-memory artifacts for a tenant."""
+    """Drop cached in-memory artifacts and bump distributed corpus version for a tenant."""
     paths = get_tenant_paths(tenant_id)
     with _TENANT_CACHE_LOCK:
         _TENANT_CACHE.pop(paths.tenant_dir, None)
+    runtime_cache.bump_corpus_version(tenant_id)
 
 
 def _file_signature(filepath: str) -> Optional[tuple]:
@@ -505,6 +507,120 @@ def _load_tenant_artifacts(paths: TenantPaths, use_bm25: bool) -> dict:
     return entry
 
 
+def _prepare_retrieval_and_graph(
+    tenant_id: str,
+    user_query: str,
+    vectorizer_params: dict,
+    use_bm25: bool = False,
+    use_graph: bool = False,
+    top_k: int = 5,
+) -> dict:
+    """Run vector/BM25 retrieval and optional Neo4j graph context in parallel fan-out."""
+    from retriever import retrieve_documents
+
+    paths = get_tenant_paths(tenant_id)
+    tenant_lock = _get_tenant_lock(tenant_id)
+
+    def _run_retrieval():
+        with tenant_lock:
+            required_files = [
+                paths.index_questions,
+                paths.index_documents,
+                paths.mapping_file,
+                paths.questions_file,
+                paths.documents_file,
+            ]
+            if use_bm25:
+                required_files.append(paths.bm25_model_file)
+
+            missing_files_list = [f for f in required_files if not os.path.exists(f)]
+            if missing_files_list:
+                missing_names = ", ".join(os.path.basename(f) for f in missing_files_list)
+                return {
+                    "error": f"Missing required files: {missing_names}. "
+                             f"Please rebuild the database."
+                }
+
+            try:
+                artifacts = _load_tenant_artifacts(paths, use_bm25=bool(use_bm25))
+            except ValueError as e:
+                return {"error": f"Data integrity check failed: {str(e)}"}
+            except Exception as e:  # noqa: BLE001
+                return {"error": f"Error loading database files: {str(e)}"}
+
+            index_questions = artifacts["index_questions"]
+            index_documents = artifacts["index_documents"]
+            question_to_doc_mapping = artifacts["question_to_doc_mapping"]
+            questions = artifacts["questions"]
+            documents = artifacts["documents"]
+            doc_by_id = artifacts["doc_by_id"]
+            bm25_model = artifacts["bm25_model"] if use_bm25 else None
+
+            if index_questions.ntotal != len(questions):
+                return {"error": "Mismatch between FAISS question index size and questions list length."}
+            if index_documents.ntotal != len(documents):
+                return {"error": "Mismatch between FAISS document index size and documents list length."}
+
+            try:
+                with track_time(metrics.retrieval_duration):
+                    try:
+                        retrieval_results = retrieve_documents(
+                            user_query=user_query,
+                            index_questions=index_questions,
+                            index_documents=index_documents,
+                            questions=questions,
+                            question_to_doc_mapping=question_to_doc_mapping,
+                            documents=documents,
+                            vectorizer_params=vectorizer_params,
+                            bm25_model=bm25_model,
+                            top_k=top_k,
+                            doc_by_id=doc_by_id,
+                        )
+                    except TypeError:
+                        retrieval_results = retrieve_documents(
+                            user_query=user_query,
+                            index_questions=index_questions,
+                            index_documents=index_documents,
+                            questions=questions,
+                            question_to_doc_mapping=question_to_doc_mapping,
+                            documents=documents,
+                            vectorizer_params=vectorizer_params,
+                            bm25_model=bm25_model,
+                        )
+            except Exception as e:  # noqa: BLE001
+                return {"error": f"Error during document retrieval: {str(e)}"}
+
+        if not retrieval_results:
+            return {"error": "Retrieval failed to produce results."}
+        return {"retrieval_results": retrieval_results}
+
+    # Parallel fan-out: execute hybrid retrieval and graph lookup simultaneously!
+    if use_graph:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_ret = pool.submit(_run_retrieval)
+            fut_graph = pool.submit(_get_graph_context, user_query, tenant_id)
+            ret_payload = fut_ret.result()
+            graph_context = fut_graph.result() or None
+    else:
+        ret_payload = _run_retrieval()
+        graph_context = None
+
+    if "error" in ret_payload:
+        return ret_payload
+
+    retrieval_results = ret_payload["retrieval_results"]
+    related_docs = retrieval_results.get("related_documents") or []
+    related_qs = retrieval_results.get("related_questions") or []
+    graph_summary = graph_context.get("summary") if graph_context else None
+
+    return {
+        "related_documents": related_docs,
+        "related_questions": related_qs,
+        "graph_context": graph_context,
+        "graph_summary": graph_summary,
+    }
+
+
 def query_documents(
     tenant_id,
     user_query,
@@ -512,97 +628,40 @@ def query_documents(
     use_bm25=False,
     use_graph=False,
     top_k=5,
+    use_cache=True,
 ):
-    """Queries a tenant's vector database and returns a grounded answer + sources."""
-    from retriever import retrieve_documents
+    """Queries a tenant's vector database with L1/L2 caching and parallel hybrid+graph fan-out."""
     from answer_generator import generate_final_answer
 
-    paths = get_tenant_paths(tenant_id)
-    tenant_lock = _get_tenant_lock(tenant_id)
+    # Check distributed L1/L2 query cache keyed by (tenant, corpus_version, query, flags)
+    cache_key = None
+    if use_cache and os.getenv("DISABLE_QUERY_CACHE", "0") != "1":
+        corpus_ver = runtime_cache.get_corpus_version(tenant_id)
+        model_tag = f"{vectorizer_params.get('model_type')}:{vectorizer_params.get('embedding_model') or vectorizer_params.get('model_name') or ''}"
+        cache_key = runtime_cache.make_query_key(
+            tenant_id, corpus_ver, user_query, bool(use_bm25), bool(use_graph), int(top_k or 5), model_tag
+        )
+        cached = runtime_cache.get_query_result(cache_key)
+        if cached is not None:
+            hit = dict(cached)
+            hit["cache_hit"] = True
+            return hit
 
-    with tenant_lock:
-        required_files = [
-            paths.index_questions,
-            paths.index_documents,
-            paths.mapping_file,
-            paths.questions_file,
-            paths.documents_file,
-        ]
-        if use_bm25:
-            required_files.append(paths.bm25_model_file)
+    prep = _prepare_retrieval_and_graph(
+        tenant_id=tenant_id,
+        user_query=user_query,
+        vectorizer_params=vectorizer_params,
+        use_bm25=use_bm25,
+        use_graph=use_graph,
+        top_k=top_k,
+    )
+    if "error" in prep:
+        return prep
 
-        missing_files_list = [f for f in required_files if not os.path.exists(f)]
-        if missing_files_list:
-            missing_names = ", ".join(os.path.basename(f) for f in missing_files_list)
-            return {
-                "error": f"Missing required files: {missing_names}. "
-                         f"Please rebuild the database."
-            }
-
-        try:
-            artifacts = _load_tenant_artifacts(paths, use_bm25=bool(use_bm25))
-        except ValueError as e:
-            return {"error": f"Data integrity check failed: {str(e)}"}
-        except Exception as e:  # noqa: BLE001
-            return {"error": f"Error loading database files: {str(e)}"}
-
-        index_questions = artifacts["index_questions"]
-        index_documents = artifacts["index_documents"]
-        question_to_doc_mapping = artifacts["question_to_doc_mapping"]
-        questions = artifacts["questions"]
-        documents = artifacts["documents"]
-        doc_by_id = artifacts["doc_by_id"]
-        bm25_model = artifacts["bm25_model"] if use_bm25 else None
-
-        if index_questions.ntotal != len(questions):
-            return {"error": "Mismatch between FAISS question index size and questions list length."}
-        if index_documents.ntotal != len(documents):
-            return {"error": "Mismatch between FAISS document index size and documents list length."}
-
-        try:
-            with track_time(metrics.retrieval_duration):
-                # Support both enhanced retrieve_documents and simpler test stubs.
-                try:
-                    retrieval_results = retrieve_documents(
-                        user_query=user_query,
-                        index_questions=index_questions,
-                        index_documents=index_documents,
-                        questions=questions,
-                        question_to_doc_mapping=question_to_doc_mapping,
-                        documents=documents,
-                        vectorizer_params=vectorizer_params,
-                        bm25_model=bm25_model,
-                        top_k=top_k,
-                        doc_by_id=doc_by_id,
-                    )
-                except TypeError:
-                    retrieval_results = retrieve_documents(
-                        user_query=user_query,
-                        index_questions=index_questions,
-                        index_documents=index_documents,
-                        questions=questions,
-                        question_to_doc_mapping=question_to_doc_mapping,
-                        documents=documents,
-                        vectorizer_params=vectorizer_params,
-                        bm25_model=bm25_model,
-                    )
-        except Exception as e:  # noqa: BLE001
-            return {"error": f"Error during document retrieval: {str(e)}"}
-
-    if not retrieval_results:
-        return {"error": "Retrieval failed to produce results."}
-
-    # Fetch tenant-scoped Knowledge Graph context BEFORE answer generation so it
-    # actually enriches the LLM prompt!
-    graph_context = None
-    graph_summary = None
-    if use_graph:
-        graph_context = _get_graph_context(user_query, tenant_id=tenant_id)
-        if graph_context:
-            graph_summary = graph_context.get("summary")
-
-    related_docs = retrieval_results.get("related_documents") or []
-    related_qs = retrieval_results.get("related_questions") or []
+    related_docs = prep["related_documents"]
+    related_qs = prep["related_questions"]
+    graph_context = prep["graph_context"]
+    graph_summary = prep["graph_summary"]
 
     if not related_docs and not related_qs and not graph_summary:
         return {
@@ -611,6 +670,7 @@ def query_documents(
             "related_questions": [],
             "graph_context": graph_context if graph_context else None,
             "graph_enhanced": False,
+            "cache_hit": False,
         }
 
     try:
@@ -622,7 +682,6 @@ def query_documents(
                     context, user_query, graph_context=graph_summary
                 )
             except TypeError:
-                # Backward compatibility for 2-argument monkeypatched stubs in tests.
                 combined_context = (
                     f"{graph_summary}\n\n{context}" if context else graph_summary
                 )
@@ -634,6 +693,7 @@ def query_documents(
             "answer": final_answer,
             "related_documents": related_docs,
             "related_questions": related_qs,
+            "cache_hit": False,
         }
         if use_graph:
             response["graph_context"] = graph_context if graph_context else None
@@ -644,9 +704,92 @@ def query_documents(
                     len(graph_context.get("entities", [])),
                     len(graph_context.get("relations", [])),
                 )
+
+        if cache_key is not None:
+            ttl = float(os.getenv("QUERY_CACHE_TTL_SECONDS", "300"))
+            runtime_cache.set_query_result(cache_key, response, ttl_seconds=ttl)
+
         return response
     except Exception as e:  # noqa: BLE001
         return {"error": f"Error generating final answer: {str(e)}"}
+
+
+def stream_query_documents(
+    tenant_id: str,
+    user_query: str,
+    vectorizer_params: dict,
+    use_bm25: bool = False,
+    use_graph: bool = False,
+    top_k: int = 5,
+):
+    """Generator yielding structured SSE events (meta -> delta* -> done) for low TTFT."""
+    from answer_generator import generate_final_answer_stream
+
+    if vectorizer_params.get("model_type") == "azure_openai":
+        vectorizer_params = dict(vectorizer_params)
+        vectorizer_params["api_key"] = vectorizer_params.get("api_key") or os.getenv("AZURE_OPENAI_API_KEY")
+        vectorizer_params["api_base"] = vectorizer_params.get("api_base") or os.getenv("AZURE_OPENAI_ENDPOINT")
+        if not all(vectorizer_params.get(k) for k in ["api_key", "api_base", "api_version", "embedding_model"]):
+            yield {"event": "error", "data": {"detail": "Missing Azure OpenAI configuration details."}}
+            return
+
+    prep = _prepare_retrieval_and_graph(
+        tenant_id=tenant_id,
+        user_query=user_query,
+        vectorizer_params=vectorizer_params,
+        use_bm25=use_bm25,
+        use_graph=use_graph,
+        top_k=top_k,
+    )
+    if "error" in prep:
+        yield {"event": "error", "data": {"detail": prep["error"]}}
+        return
+
+    related_docs = prep["related_documents"]
+    related_qs = prep["related_questions"]
+    graph_context = prep["graph_context"]
+    graph_summary = prep["graph_summary"]
+
+    # Emit evidence immediately before LLM starts generating tokens!
+    yield {
+        "event": "meta",
+        "data": {
+            "source_documents": [
+                {
+                    "id": d.get("doc_id") or d.get("id"),
+                    "text": d.get("text", ""),
+                    "source": d.get("source"),
+                    "distance": d.get("distance"),
+                    "question_distance": d.get("question_distance"),
+                    "bm25_score": d.get("bm25_score"),
+                    "rrf_score": d.get("rrf_score"),
+                    "matched_via": d.get("matched_via"),
+                }
+                for d in related_docs
+            ],
+            "related_questions": related_qs,
+            "graph_context": graph_context if use_graph else None,
+            "graph_enhanced": bool(graph_summary) if use_graph else None,
+        },
+    }
+
+    if not related_docs and not related_qs and not graph_summary:
+        msg = "No relevant documents found for your query."
+        yield {"event": "delta", "data": {"content": msg}}
+        yield {"event": "done", "data": {"answer": msg}}
+        return
+
+    relevant_docs_text = [res["text"] for res in related_docs if res.get("text")]
+    context = "\n\n".join(relevant_docs_text)
+    full_chunks = []
+    try:
+        for token in generate_final_answer_stream(context, user_query, graph_context=graph_summary):
+            full_chunks.append(token)
+            yield {"event": "delta", "data": {"content": token}}
+        yield {"event": "done", "data": {"answer": "".join(full_chunks)}}
+    except Exception as e:
+        logger.error("Streaming answer generation failed: %s", e)
+        yield {"event": "error", "data": {"detail": "Answer generation failed."}}
 
 
 def get_previous_questions(tenant_id):
@@ -852,13 +995,18 @@ def handle_query_pipeline(
 
 
 def _get_graph_context(query: str, tenant_id: Optional[str] = None) -> dict:
-    """Extract relevant tenant-scoped knowledge graph context for a query."""
+    """Extract relevant tenant-scoped, ontology-enriched knowledge graph context."""
     try:
-        from graph_builder import GraphQuerier
+        from graph_builder import GraphQuerier, is_neo4j_reachable
 
         neo4j_uri = os.getenv("NEO4J_URI", "bolt://localhost:7687")
         neo4j_user = os.getenv("NEO4J_USER", "neo4j")
         neo4j_password = os.getenv("NEO4J_PASSWORD", "password")
+
+        reachable, err = is_neo4j_reachable(neo4j_uri, timeout_seconds=0.8)
+        if not reachable:
+            logger.debug("Neo4j unreachable (%s); skipping graph context", err)
+            return {}
 
         keywords = _extract_keywords(query)
         if not keywords:
@@ -901,13 +1049,18 @@ def _get_graph_context(query: str, tenant_id: Optional[str] = None) -> dict:
         if unique_entities:
             summary += "相关实体：\n"
             for e in unique_entities[:10]:
+                alias_str = f" [别名: {', '.join(e['aliases'][:4])}]" if e.get("aliases") else ""
+                attrs = e.get("attributes") or {}
+                attr_str = f" ({', '.join(f'{k}={v}' for k, v in list(attrs.items())[:4])})" if attrs else ""
                 desc = f": {e.get('description')}" if e.get("description") else ""
-                summary += f"- {e['name']} ({e.get('type', '未知')}){desc}\n"
+                summary += f"- {e['name']} ({e.get('type', 'Concept')}){alias_str}{attr_str}{desc}\n"
 
         if unique_relations:
             summary += "\n相关关系：\n"
             for r in unique_relations[:15]:
-                summary += f"- {r.get('source')} --[{r.get('relation')}]--> {r.get('target')}\n"
+                conf = r.get("confidence")
+                conf_str = f" [conf={conf:.2f}]" if isinstance(conf, (int, float)) else ""
+                summary += f"- {r.get('source')} --[{r.get('relation')}]--> {r.get('target')}{conf_str}\n"
 
         return {
             "entities": unique_entities[:10],

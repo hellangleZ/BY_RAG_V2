@@ -141,6 +141,46 @@ def chat_completion(
             raise
 
 
+def chat_completion_stream(
+    messages: list,
+    max_tokens: int = 1024,
+    temperature: float = 0.7,
+    deployment: Optional[str] = None,
+):
+    """Yield text deltas incrementally from Azure OpenAI for low-TTFT streaming."""
+    _, _, default_deployment, _ = _get_config()
+    deployment = deployment or default_deployment
+    if not deployment:
+        raise ValueError("DEPLOYMENT_NAME environment variable not set.")
+
+    with track_time(metrics.llm_duration, metrics.llm_calls_total, metrics.llm_errors_total):
+        try:
+            reasoning = is_reasoning_model(deployment)
+            request_kwargs: Dict[str, Any] = {
+                "model": deployment,
+                "messages": messages,
+                "n": 1,
+                "stream": True,
+            }
+            if reasoning:
+                request_kwargs["max_completion_tokens"] = max(max_tokens, 1024)
+            else:
+                request_kwargs["max_tokens"] = max_tokens
+                request_kwargs["temperature"] = temperature
+
+            stream = get_client().chat.completions.create(**request_kwargs)
+            for chunk in stream:
+                if not chunk.choices:
+                    continue
+                delta = getattr(chunk.choices[0], "delta", None)
+                piece = getattr(delta, "content", None) if delta is not None else None
+                if piece:
+                    yield piece
+        except Exception as e:
+            logger.error("Azure OpenAI streaming call failed: %s", e)
+            raise
+
+
 def is_configured() -> bool:
     """Check if Azure OpenAI is properly configured."""
     endpoint, api_key, deployment, _ = _get_config()

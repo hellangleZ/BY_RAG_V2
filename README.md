@@ -1,88 +1,100 @@
-# BY_RAG_V2 — Multi-Tenant Hybrid RAG & Knowledge Graph System
+# BY_RAG_V2 — Unified Hybrid RAG, Ontology & Knowledge Graph Platform
 
-BY_RAG_V2 是一个基于 FastAPI 的多租户混合检索问答（Hybrid RAG）与知识图谱系统，内置零构建依赖的现代 Web 控制台。
+BY_RAG_V2 是融合了 **Hybrid RAG（Q2Q + Vector + 双语 BM25 + RRF）** 与 **Ontology 驱动的知识图谱引擎（Neo4j）** 的多租户高性能问答与知识治理平台，支持**单机零依赖开箱即用**与**多机水平扩展集群部署**，内置零构建依赖的现代 Web 控制台（`/`）。
 
-## 核心特性
+## 架构总览（支持单机 & 多机水平扩展）
 
-- **三路混合检索 + RRF 融合**：
-  1. **Q2Q（Doc2Question2Question）向量检索**：预生成与文档块强关联的潜在问题，召回后解析回对应源文档片段参与答案生成；
-  2. **文档语义向量检索（FAISS）**：支持 Azure OpenAI Embeddings 与本地 `sentence-transformers`（模型实例自动缓存）；
-  3. **中英文双语 BM25 关键词检索**：内置 CJK 单字/二元词 + 英文词元分词器，使用 `BM25Plus(delta=0.0)` 保证小语料与大语料下均稳定打分；
-  4. **Reciprocal Rank Fusion (RRF)**：统一融合三路排序，返回每条证据的来源、RRF 得分与命中通道。
-- **可选知识图谱增强（Neo4j）**：
-  - 单次 LLM 调用按 chunk 并发抽取实体与关系，批量 `UNWIND` 写入 Neo4j；
-  - 查询开启 `use_graph=true` 时，在生成答案前自动检索当前租户图谱上下文并注入 Prompt。
-- **多租户与安全**：
-  - PyJWT HS256 认证 + bcrypt 密码哈希 + SQLite WAL 模式存储；
-  - 文件系统语料（`tenant_data/<tenant_id>/`）与 Neo4j 图谱节点/关系均按 `tenant_id` 严格隔离；
-  - HMAC-SHA256 完整性校验 + 原子写入保护 Pickle 与 FAISS 索引文件；
-  - 可选 `slowapi` 速率限制。
-- **高性能增量构建与缓存**：
-  - 增量上传仅对新增文档并发生成 Q2Q 问题并仅向量化新增部分，直接 `index.add()` 追加写入；
-  - 基于文件 `mtime/size` 校验的按租户内存 LRU 缓存 + 租户级并发锁；
-  - 异步接口后台线程池卸载重计算，不阻塞事件循环。
-- **内置 Web 控制台（`/`）**：
-  - 零构建、零外部 CDN 依赖；支持暗色/亮色主题切换、智能问答（含证据卡片与命中通道）、拖拽上传与语料管理、交互式 SVG 图谱探索、实时指标与租户成员管理。
+```text
+                       ┌─────────────────────────────┐
+                       │  Load Balancer (Caddy/Nginx)│
+                       └──────────────┬──────────────┘
+                    ┌─────────────────┴─────────────────┐
+                    ▼                                   ▼
+         ┌──────────────────────┐            ┌──────────────────────┐
+         │  Stateless API Node  │  × N 扩容   │  Stateless API Node  │
+         │  (FastAPI + SSE + L1)│            │  (FastAPI + SSE + L1)│
+         └──────────┬───────────┘            └──────────┬───────────┘
+                    └───────────┬───────────────────────┘
+                                ▼
+             ┌──────────────────────────────────────┐
+             │  Redis (L2 Query/Embedding Cache +   │
+             │  Corpus Versioning + Job Queue)      │
+             └──────────────────┬───────────────────┘
+               ┌────────────────┴────────────────┐
+               ▼                                 ▼
+    ┌──────────────────────┐          ┌──────────────────────┐
+    │ Ingest/Graph Worker  │ × M 扩容  │ Ingest/Graph Worker  │
+    │  (python worker.py)  │          │  (python worker.py)  │
+    └──────────┬───────────┘          └──────────┬───────────┘
+               └────────────┬────────────────────┘
+                            ▼
+       ┌────────────────────────────────────────────┐
+       │ Shared Storage (FAISS HNSW / BM25 / Ont)   │
+       │ + Neo4j Graph DB (Pooled + Indexed)        │
+       └────────────────────────────────────────────┘
+```
 
-## 快速开始
+## 核心能力
 
-### 1. 安装依赖
+### 1. 高性能混合检索与流式问答
+- **三路召回 + RRF 融合**：Q2Q 问题向量检索（反查源文档）+ 文档语义向量检索 + 中英文双语 `BM25Plus(delta=0.0)` 关键词检索；
+- **检索与图谱并行扇出**：开启 `use_graph=true` 时，混合检索与 Neo4j 本体图谱上下文抽取并发执行；
+- **SSE 流式问答（`POST /api/query/stream`）**：检索完成秒出 `meta`（来源证据与 RRF 通道），随后 Token 级流式输出答案；
+- **L1 内存 LRU + L2 可选 Redis 分布式缓存**：缓存 Query Embedding 与按 `tenant_id + corpus_version` 键控的查询结果，多机跨节点通过递增版本号瞬时失效；
+- **并发 Batch Embedding + 自适应 FAISS HNSW**：多批次并发向量化；语料超过 `FAISS_HNSW_THRESHOLD`（默认 5000）自动升级为 $O(\log N)$ 的 `IndexHNSWFlat`；
+- **全格式与网页入库**：支持 `.txt` / `.md` / `.pdf` / `.docx`（段落+表格）/ `.csv` 与 SSRF 防护的公网 URL 抓取（`POST /api/build-url`），章节与句子边界感知分块，增量构建仅向量化新增内容。
+
+### 2. Ontology（本体）体系与知识图谱治理
+- **租户级持久化本体（`ontology.py`）**：
+  - 定义实体类型（名称、描述、同义别名、属性 Schema、配色）与关系类型（名称、描述、别名、**Domain/Range 源/目标类型约束**、对称性、反向关系）；
+  - 内置 4 套领域预设：**`general`**（通用）、**`enterprise`**（企业/技术架构）、**`literature`**（文学/历史）、**`legal_finance`**（金融/法务）；
+  - **Ontology 引导抽取 + 自动归一化校验**：提取实体 `aliases`、结构化 `attributes` 与关系 `confidence`，自动按别名归一化并检测 Domain/Range 约束违规（支持 `strict_mode`）；
+  - **LLM 智能推荐本体（`POST /graph/ontology/suggest`）** 与 **图谱合规审计（`GET /graph/ontology/audit`）**。
+- **完整图谱治理能力（融合原 `/aml/graph` 核心价值并消除其性能/安全缺陷）**：
+  - 全局 Neo4j 驱动连接池复用 + 自动建 `(tenant_id, name)` / `(tenant_id, type)` 复合索引 + 毫秒级 TCP 探活与离线优雅降级；
+  - 单次聚合全图查询（`GET /graph/data`，支持按来源/实体类型过滤，无 N+1 查询）；
+  - **实体去重合并中心**：字符倒排索引候选扫描 + 精确/别名交集/保守中英文相似度 + LLM 智能复核 + 严格租户隔离的事务级无损合并；
+  - **旧 Graphiti 数据一键迁移（`POST /graph/migrate-legacy`）**：将旧 `/aml/graph` 的 `group_id` + `RELATES_TO` 数据按当前租户 Ontology 平滑导入。
+
+## 快速启动
+
+### 单机模式（零额外依赖）
 
 ```bash
 pip install -r requirements.txt
-```
-
-### 2. 配置环境变量
-
-在项目根目录创建 `.env`：
-
-```ini
-# JWT 签名密钥（生产环境务必配置 >= 32 字节随机串）
-AUTH_SECRET_KEY=replace-with-a-strong-32-byte-secret
-PICKLE_HMAC_SECRET=replace-with-a-strong-hmac-secret
-
-# Azure OpenAI 配置
-AZURE_OPENAI_ENDPOINT=https://<your-resource>.openai.azure.com/
-AZURE_OPENAI_API_KEY=<your-api-key>
-AZURE_OPENAI_API_VERSION=2024-10-21
-DEPLOYMENT_NAME=<your-chat-deployment>
-AZURE_OPENAI_EMBEDDING_MODEL=text-embedding-3-small
-
-# 可选：Neo4j 知识图谱配置
-NEO4J_URI=bolt://localhost:7687
-NEO4J_USER=neo4j
-NEO4J_PASSWORD=password
-```
-
-### 3. 启动服务
-
-```bash
 uvicorn api:app --host 0.0.0.0 --port 8000
 ```
 
-启动后访问：
-- **Web 控制台**：`http://localhost:8000/`
+访问：
+- **一体化 Web 控制台**：`http://localhost:8000/`
 - **OpenAPI / Swagger**：`http://localhost:8000/docs`
 - **Prometheus 指标**：`http://localhost:8000/metrics`
 
+### 多机水平扩展集群模式
+
+配置 `REDIS_URL` 与 `JOB_BACKEND=redis` 后，可跨多台机器独立扩容 API 节点与 Worker 节点：
+
+```bash
+# 示例：使用 Docker Compose 启动 2 个 API 节点 + 3 个独立构建/构图 Worker + Redis + Neo4j
+docker compose -f docker-compose.cluster.yml up -d --scale api=2 --scale worker=3
+
+# 或在独立 GPU/CPU 机器直接运行 Worker：
+JOB_BACKEND=redis REDIS_URL=redis://<redis-host>:6379/0 \
+TENANT_DATA_ROOT=/mnt/shared/tenant_data \
+NEO4J_URI=bolt://<neo4j-host>:7687 \
+python worker.py
+```
+
 ## 主要 API 端点
 
-| 分类 | 方法 & 路径 | 说明 |
-| --- | --- | --- |
-| Web UI | `GET /` | 内置 Web 控制台 |
-| 认证/租户 | `POST /api/auth/register` | 注册新用户并创建独立租户 |
-| 认证/租户 | `POST /api/auth/token` | OAuth2 密码登录获取 JWT |
-| 认证/租户 | `GET /api/me` | 获取当前用户信息 |
-| 认证/租户 | `GET / POST /api/tenant/users` | 查看 / 添加当前租户成员 |
-| 知识库 | `POST /api/build` | 上传 `.txt/.md/.pdf/.csv` 并构建/增量更新向量与 BM25 索引 |
-| 知识库 | `GET /api/corpus/stats` | 查看当前租户语料库文件与分块统计 |
-| 知识库 | `GET /api/questions` | 获取预生成的推荐问题 |
-| 知识库 | `DELETE /api/corpus` | 清空当前租户语料与缓存 |
-| 知识库 | `GET /api/consistency` | 校验当前租户 FAISS / Pickle 数据一致性 |
-| 问答 | `POST /api/query` | 混合检索问答（`use_bm25`, `use_graph`, `top_k`） |
-| 知识图谱 | `POST /graph/build`, `POST /graph/build-file` | 从文本或文件抽取实体关系写入当前租户图谱 |
-| 知识图谱 | `GET /graph/search`, `/graph/entity/{name}/relations`, `/graph/entity/{name}/neighbors`, `/graph/path`, `/graph/stats` | 租户隔离的图谱检索、邻居展开、最短路径与统计 |
-| 监控 | `GET /api/health`, `GET /api/metrics`, `GET /metrics` | 健康检查与 JSON / Prometheus 指标 |
+| 分类 | 端点 |
+| --- | --- |
+| 控制台 & 监控 | `GET /`, `GET /api/health`, `GET /api/metrics`, `GET /metrics`, `GET /api/cluster/status` |
+| 认证 & 租户 | `POST /api/auth/register`, `POST /api/auth/token`, `GET /api/me`, `GET/POST /api/tenant/users` |
+| 混合问答 | `POST /api/query`, `POST /api/query/stream` (SSE) |
+| 知识库 & 任务 | `POST /api/build`, `POST /api/build-url`, `POST /api/jobs/build`, `POST /api/jobs/graph-build`, `GET /api/jobs`, `GET /api/jobs/{id}`, `GET /api/corpus/stats`, `GET /api/questions`, `DELETE /api/corpus`, `GET /api/consistency` |
+| Ontology 本体 | `GET/PUT /graph/ontology`, `GET /graph/ontology/presets`, `POST /graph/ontology/presets/{name}`, `POST /graph/ontology/suggest`, `GET /graph/ontology/audit` |
+| 知识图谱 & 去重 | `GET /graph/health`, `GET /graph/data`, `GET /graph/stats`, `POST /graph/build`, `POST /graph/build-file`, `GET /graph/search`, `GET /graph/entity/{name}/relations`, `GET /graph/entity/{name}/neighbors`, `GET /graph/path`, `GET /graph/documents`, `DELETE /graph/documents/{source}`, `DELETE /graph`, `GET /graph/dedup/candidates`, `POST /graph/dedup/confirm`, `POST /graph/dedup/merge`, `POST /graph/migrate-legacy` |
 
 ## 运行测试
 

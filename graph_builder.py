@@ -1,41 +1,124 @@
-"""Lightweight Knowledge Graph Builder for BY_RAG_V2.
+"""Ontology-powered Knowledge Graph Engine for BY_RAG_V2.
 
-This module provides a simple, fast approach to building knowledge graphs
-from text documents. Unlike Graphiti which makes 5-10 LLM calls per chunk,
-this uses a single LLM call per chunk to extract entities and relations.
-
-Performance comparison (42 chunks):
-- Graphiti: 200-400 LLM calls → 20-60 minutes
-- This module: 42 LLM calls → 2-3 minutes
-
-Usage:
-    from graph_builder import GraphBuilder
-
-    builder = GraphBuilder(neo4j_uri="bolt://localhost:7687")
-    await builder.build_from_text(text, source="document.txt")
+Combines lightweight single-call-per-chunk LLM extraction (5-10x faster than
+Graphiti) with production graph governance capabilities:
+- Shared thread-safe Neo4j driver connection pool + automatic composite indexes
+- Fast TCP reachability probe for graceful degradation when Neo4j is offline
+- Tenant-scoped Ontology guidance (entity/relation normalization, aliases,
+  structured attributes, confidence scores, and Domain/Range constraint checks)
+- Full-graph visualization query with document-source & entity-type filtering
+- Source document management & tenant graph reset
+- High-performance, tenant-isolated Entity Deduplication (inverted-index scan,
+  alias overlap, conservative CJK/English similarity, LLM confirmation, atomic merge)
+- Ontology compliance audit
+- One-click migration from legacy Graphiti (``group_id`` / ``RELATES_TO``) data
 """
+
+from __future__ import annotations
 
 import asyncio
 import json
 import logging
 import os
 import re
+import socket
+import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Optional
+from difflib import SequenceMatcher
+from typing import Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
+
+from ontology import Ontology, load_tenant_ontology
 
 load_dotenv()
 
 logger = logging.getLogger(__name__)
 
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_NORMALIZE_NAME_RE = re.compile(r"[\s·•\-_.,，。!！?？()（）\[\]【】\"'《》]+")
 _MAX_GRAPH_DEPTH = 6
 
 
+# --- Shared Neo4j Connection Pool & Fast Health Probe ---------------------
+
+_POOL_LOCK = threading.Lock()
+_DRIVER_POOL: Dict[Tuple[str, str, str], object] = {}
+_INDEXES_ENSURED: set = set()
+
+
+def get_shared_neo4j_driver(uri: str, user: str, password: str):
+    """Return a pooled Neo4j Driver singleton keyed by connection tuple."""
+    key = (uri, user, password)
+    with _POOL_LOCK:
+        driver = _DRIVER_POOL.get(key)
+        if driver is None:
+            try:
+                from neo4j import GraphDatabase
+            except ImportError as e:
+                raise ImportError("neo4j package required. Install with: pip install neo4j") from e
+            max_pool = int(os.getenv("NEO4J_MAX_CONNECTION_POOL_SIZE", "50"))
+            conn_timeout = float(os.getenv("NEO4J_CONNECTION_TIMEOUT", "5.0"))
+            driver = GraphDatabase.driver(
+                uri,
+                auth=(user, password),
+                max_connection_pool_size=max_pool,
+                connection_timeout=conn_timeout,
+            )
+            _DRIVER_POOL[key] = driver
+            logger.info("Initialized shared Neo4j driver pool for %s (pool=%d)", uri, max_pool)
+
+        if key not in _INDEXES_ENSURED:
+            try:
+                with driver.session() as session:
+                    session.run(
+                        "CREATE INDEX entity_tenant_name_idx IF NOT EXISTS "
+                        "FOR (e:Entity) ON (e.tenant_id, e.name)"
+                    )
+                    session.run(
+                        "CREATE INDEX entity_tenant_type_idx IF NOT EXISTS "
+                        "FOR (e:Entity) ON (e.tenant_id, e.type)"
+                    )
+                _INDEXES_ENSURED.add(key)
+            except Exception as e:
+                logger.debug("Skipping automatic Neo4j index creation: %s", e)
+
+        return driver
+
+
+def close_all_neo4j_drivers() -> None:
+    """Close all pooled Neo4j drivers cleanly on application shutdown."""
+    with _POOL_LOCK:
+        for driver in _DRIVER_POOL.values():
+            try:
+                driver.close()
+            except Exception:
+                pass
+        _DRIVER_POOL.clear()
+        _INDEXES_ENSURED.clear()
+
+
+def is_neo4j_reachable(
+    neo4j_uri: Optional[str] = None,
+    timeout_seconds: float = 1.2,
+) -> Tuple[bool, Optional[str]]:
+    """Fast TCP probe to detect offline Neo4j in milliseconds instead of waiting for driver timeout."""
+    uri = neo4j_uri or os.getenv("NEO4J_URI", "bolt://localhost:7687")
+    parsed = urlparse(uri)
+    host = parsed.hostname or "localhost"
+    port = parsed.port or 7687
+    try:
+        with socket.create_connection((host, port), timeout=timeout_seconds):
+            return True, None
+    except Exception as exc:
+        return False, str(exc)
+
+
+# --- Validation & Utility Helpers -----------------------------------------
+
 def _validate_depth(depth: int, max_allowed: int = _MAX_GRAPH_DEPTH) -> int:
-    """Validate and clamp Cypher variable-length path depth as a safe int."""
     try:
         val = int(depth)
     except (TypeError, ValueError) as e:
@@ -46,7 +129,6 @@ def _validate_depth(depth: int, max_allowed: int = _MAX_GRAPH_DEPTH) -> int:
 
 
 def _parse_json_object(raw: str) -> dict:
-    """Parse JSON object from LLM output, stripping optional markdown fences."""
     cleaned = _CODE_FENCE_RE.sub("", (raw or "").strip()).strip()
     return json.loads(cleaned)
 
@@ -60,50 +142,100 @@ def _infer_tenant_id(source: str, explicit_tenant_id: Optional[str]) -> str:
             return prefix
     return "default"
 
-# Extraction prompt - single call extracts both entities and relations
-EXTRACTION_PROMPT = """从以下文本中提取知识图谱的实体和关系。
 
-文本：
-{text}
+def _normalize_entity_key(name: str) -> str:
+    return _NORMALIZE_NAME_RE.sub("", (name or "").strip()).casefold()
 
-请返回 JSON 格式：
-{{
-  "entities": [
-    {{"name": "实体名称", "type": "类型", "description": "简短描述"}}
-  ],
-  "relations": [
-    {{"source": "源实体名", "target": "目标实体名", "relation": "关系类型", "description": "关系描述"}}
-  ]
-}}
 
-实体类型包括：人物、地点、组织、事件、概念、物品、时间、作品
-关系类型包括：属于、位于、创建、参与、拥有、认识、相关、发生于、导致、包含
+def _parse_attrs_json(raw) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
 
-注意：
-1. 只提取文本中明确提到的实体和关系
-2. 实体名称要规范化（如"小明"和"明明"如果指同一人，统一用一个名称）
-3. 每个实体和关系都要有简短的描述
-4. 最多提取 30 个实体和 50 个关系"""
 
+def compute_entity_similarity(
+    name1: str,
+    name2: str,
+    aliases1: Optional[List[str]] = None,
+    aliases2: Optional[List[str]] = None,
+) -> Tuple[float, str]:
+    """Compute conservative bilingual entity name similarity.
+
+    Returns ``(score, match_type)`` where ``match_type`` is one of
+    ``'exact'``, ``'alias'``, ``'substring'``, or ``'fuzzy'``.
+    """
+    n1 = (name1 or "").strip()
+    n2 = (name2 or "").strip()
+    if not n1 or not n2:
+        return 0.0, "none"
+
+    k1 = _normalize_entity_key(n1)
+    k2 = _normalize_entity_key(n2)
+    if k1 and k1 == k2:
+        return 1.0, "exact"
+
+    # Check ontology-extracted aliases (e.g., "小娥" inside aliases of "田小娥")
+    set1 = {k1} | {_normalize_entity_key(a) for a in (aliases1 or []) if a}
+    set2 = {k2} | {_normalize_entity_key(a) for a in (aliases2 or []) if a}
+    set1.discard("")
+    set2.discard("")
+    if set1.intersection(set2):
+        return 0.98, "alias"
+
+    c1, c2 = set(k1), set(k2)
+    union_len = len(c1 | c2)
+    jaccard = len(c1 & c2) / union_len if union_len else 0.0
+
+    matcher = SequenceMatcher(None, k1, k2)
+    lcs = matcher.find_longest_match(0, len(k1), 0, len(k2)).size
+    min_len = min(len(k1), len(k2))
+    max_len = max(len(k1), len(k2))
+    lcs_ratio = lcs / min_len if min_len else 0.0
+    length_ratio = min_len / max_len if max_len else 0.0
+
+    if min_len >= 2 and (k1 in k2 or k2 in k1) and length_ratio >= 0.65:
+        return round(min(0.94, 0.78 + 0.2 * length_ratio), 4), "substring"
+
+    combined = (jaccard * 0.4 + lcs_ratio * 0.6) * (0.4 + 0.6 * length_ratio)
+    return round(combined, 4), "fuzzy"
+
+
+# --- Data Classes ---------------------------------------------------------
 
 @dataclass
 class Entity:
-    """Extracted entity."""
+    """Extracted entity aligned with tenant Ontology."""
     name: str
     type: str
     description: str = ""
+    aliases: List[str] = field(default_factory=list)
+    attributes: Dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
-        return {"name": self.name, "type": self.type, "description": self.description}
+        return {
+            "name": self.name,
+            "type": self.type,
+            "description": self.description,
+            "aliases": self.aliases,
+            "attributes": self.attributes,
+            "attributes_json": json.dumps(self.attributes, ensure_ascii=False) if self.attributes else "",
+        }
 
 
 @dataclass
 class Relation:
-    """Extracted relation between entities."""
+    """Extracted relation aligned with tenant Ontology."""
     source: str
     target: str
     relation: str
     description: str = ""
+    confidence: float = 0.85
 
     def to_dict(self) -> dict:
         return {
@@ -111,16 +243,18 @@ class Relation:
             "target": self.target,
             "relation": self.relation,
             "description": self.description,
+            "confidence": self.confidence,
         }
 
 
 @dataclass
 class ExtractionResult:
-    """Result of a single extraction."""
-    entities: list[Entity] = field(default_factory=list)
-    relations: list[Relation] = field(default_factory=list)
+    """Result of a single chunk extraction."""
+    entities: List[Entity] = field(default_factory=list)
+    relations: List[Relation] = field(default_factory=list)
     chunk_index: int = 0
     source: str = ""
+    warnings: List[str] = field(default_factory=list)
     error: Optional[str] = None
 
 
@@ -133,11 +267,24 @@ class GraphBuildResult:
     unique_relations: int = 0
     chunks_processed: int = 0
     duration_seconds: float = 0.0
-    errors: list[str] = field(default_factory=list)
+    ontology_name: str = "general"
+    ontology_version: str = "2.0"
+    ontology_warnings: List[str] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
 
+
+@dataclass
+class GraphQueryResult:
+    """Result of a graph query."""
+    entities: List[dict] = field(default_factory=list)
+    relations: List[dict] = field(default_factory=list)
+    paths: List[dict] = field(default_factory=list)
+
+
+# --- Graph Builder --------------------------------------------------------
 
 class GraphBuilder:
-    """Lightweight knowledge graph builder using single LLM call per chunk."""
+    """Ontology-guided, concurrent knowledge graph builder."""
 
     def __init__(
         self,
@@ -147,19 +294,19 @@ class GraphBuilder:
         chunk_size: int = 4000,
         chunk_overlap: int = 200,
         max_concurrency: int = 4,
+        ontology: Optional[Ontology] = None,
     ):
-        """Initialize the graph builder."""
         if chunk_size <= 0:
             raise ValueError("chunk_size must be a positive integer")
         self.neo4j_uri = neo4j_uri
         self.neo4j_user = neo4j_user
         self.neo4j_password = neo4j_password
         self.chunk_size = int(chunk_size)
-        # Clamp overlap strictly below half of chunk_size to prevent infinite loops.
         self.chunk_overlap = max(0, min(int(chunk_overlap), self.chunk_size // 2))
         self.max_concurrency = max(1, int(max_concurrency))
+        self.ontology = ontology
         self._driver = None
-        self._llm_client = None
+        self._owns_driver = False
 
     def __enter__(self):
         return self
@@ -168,66 +315,29 @@ class GraphBuilder:
         self.close()
 
     def _get_neo4j_driver(self):
-        """Get or create Neo4j driver."""
         if self._driver is None:
-            try:
-                from neo4j import GraphDatabase
-                self._driver = GraphDatabase.driver(
-                    self.neo4j_uri,
-                    auth=(self.neo4j_user, self.neo4j_password),
-                )
-            except ImportError:
-                raise ImportError("neo4j package required. Install with: pip install neo4j")
+            self._driver = get_shared_neo4j_driver(
+                self.neo4j_uri, self.neo4j_user, self.neo4j_password
+            )
+            self._owns_driver = False
         return self._driver
 
-    def _get_llm_client(self):
-        """Get LLM client using azure_client module."""
-        if self._llm_client is None:
-            from azure_client import get_client, is_configured
-            if not is_configured():
-                raise ValueError("Azure OpenAI not configured. Set environment variables.")
-            self._llm_client = get_client()
-        return self._llm_client
+    def chunk_text(self, text: str) -> List[str]:
+        """Split text into section/sentence-aware chunks with guaranteed termination."""
+        from data_loader import chunk_text as smart_chunk_text
+        return smart_chunk_text(text, chunk_size=self.chunk_size, overlap=self.chunk_overlap)
 
-    def chunk_text(self, text: str) -> list[str]:
-        """Split text into chunks with bounded overlap (guaranteed to terminate)."""
-        if not text or not text.strip():
-            return []
-        if len(text) <= self.chunk_size:
-            return [text.strip()]
-
-        chunks = []
-        text_len = len(text)
-        start = 0
-
-        while start < text_len:
-            end = min(start + self.chunk_size, text_len)
-
-            if end < text_len:
-                window = text[start:end]
-                for sep in ("。", "！", "？", ".", "!", "?", "\n\n", "\n"):
-                    last_sep = window.rfind(sep)
-                    if last_sep > self.chunk_size // 2:
-                        end = start + last_sep + len(sep)
-                        break
-
-            chunk = text[start:end].strip()
-            if chunk:
-                chunks.append(chunk)
-
-            if end >= text_len:
-                break
-
-            next_start = end - self.chunk_overlap
-            start = next_start if next_start > start else end
-
-        return chunks
-
-    async def extract_from_chunk(self, text: str, chunk_index: int = 0) -> ExtractionResult:
-        """Extract entities and relations from a single chunk without blocking the event loop."""
+    async def extract_from_chunk(
+        self,
+        text: str,
+        chunk_index: int = 0,
+        ontology: Optional[Ontology] = None,
+    ) -> ExtractionResult:
+        """Extract ontology-normalized entities, aliases, attributes and relations."""
         from azure_client import chat_completion
 
-        prompt = EXTRACTION_PROMPT.format(text=text)
+        active_ont = ontology or self.ontology or load_tenant_ontology(None)
+        prompt = active_ont.build_extraction_prompt(text)
 
         try:
             content = await asyncio.to_thread(
@@ -240,40 +350,46 @@ class GraphBuilder:
             )
             data = _parse_json_object(content)
 
+            norm_ents, norm_rels, warnings = active_ont.validate_and_normalize(
+                data.get("entities", []),
+                data.get("relations", []),
+            )
+
             entities = [
                 Entity(
-                    name=str(e.get("name", "")).strip(),
-                    type=str(e.get("type", "未知")).strip() or "未知",
-                    description=str(e.get("description", "")).strip(),
+                    name=e["name"],
+                    type=e["type"],
+                    description=e.get("description", ""),
+                    aliases=e.get("aliases", []),
+                    attributes=e.get("attributes", {}),
                 )
-                for e in data.get("entities", [])
-                if isinstance(e, dict) and str(e.get("name", "")).strip()
+                for e in norm_ents
             ]
-
             relations = [
                 Relation(
-                    source=str(r.get("source", "")).strip(),
-                    target=str(r.get("target", "")).strip(),
-                    relation=str(r.get("relation", "相关")).strip() or "相关",
-                    description=str(r.get("description", "")).strip(),
+                    source=r["source"],
+                    target=r["target"],
+                    relation=r["relation"],
+                    description=r.get("description", ""),
+                    confidence=r.get("confidence", 0.85),
                 )
-                for r in data.get("relations", [])
-                if isinstance(r, dict)
-                and str(r.get("source", "")).strip()
-                and str(r.get("target", "")).strip()
+                for r in norm_rels
             ]
 
             logger.info(
-                "Chunk %d: extracted %d entities, %d relations",
+                "Chunk %d [%s]: extracted %d entities, %d relations (%d ontology warnings)",
                 chunk_index,
+                active_ont.name,
                 len(entities),
                 len(relations),
+                len(warnings),
             )
 
             return ExtractionResult(
                 entities=entities,
                 relations=relations,
                 chunk_index=chunk_index,
+                warnings=warnings,
             )
 
         except json.JSONDecodeError as e:
@@ -290,14 +406,16 @@ class GraphBuilder:
         result: ExtractionResult,
         source: str,
         tenant_id: str = "default",
-    ) -> tuple[int, int]:
-        """Batch-write tenant-scoped entities and relations to Neo4j using UNWIND."""
+        ontology: Optional[Ontology] = None,
+    ) -> Tuple[int, int]:
+        """Batch-write ontology-tagged entities and relations using UNWIND."""
         if not result.entities and not result.relations:
             return 0, 0
 
         driver = self._get_neo4j_driver()
         entity_rows = [e.to_dict() for e in result.entities]
         relation_rows = [r.to_dict() for r in result.relations]
+        ont_tag = f"{ontology.name}:{ontology.version}" if ontology else "general:2.0"
 
         with driver.session() as session:
             if entity_rows:
@@ -308,39 +426,67 @@ class GraphBuilder:
                     ON CREATE SET
                         e.type = ent.type,
                         e.description = ent.description,
+                        e.aliases = ent.aliases,
+                        e.attributes_json = ent.attributes_json,
                         e.source = $source,
+                        e.sources = [$source],
+                        e.ontology = $ont_tag,
                         e.created_at = datetime()
                     ON MATCH SET
-                        e.type = COALESCE(e.type, ent.type),
+                        e.type = COALESCE(ent.type, e.type),
                         e.description = CASE
                             WHEN e.description IS NULL OR e.description = '' THEN ent.description
                             ELSE e.description
-                        END
+                        END,
+                        e.aliases = reduce(acc = COALESCE(e.aliases, []), a IN ent.aliases |
+                            CASE WHEN a IN acc THEN acc ELSE acc + a END
+                        ),
+                        e.attributes_json = CASE
+                            WHEN (e.attributes_json IS NULL OR e.attributes_json = '') AND ent.attributes_json <> ''
+                            THEN ent.attributes_json
+                            ELSE COALESCE(e.attributes_json, '')
+                        END,
+                        e.sources = CASE
+                            WHEN $source IN COALESCE(e.sources, []) THEN COALESCE(e.sources, [$source])
+                            ELSE COALESCE(e.sources, []) + $source
+                        END,
+                        e.ontology = $ont_tag
                     """,
                     entities=entity_rows,
                     tenant_id=tenant_id,
                     source=source,
+                    ont_tag=ont_tag,
                 )
 
             if relation_rows:
-                # MERGE endpoints within the same tenant so relations aren't silently dropped
-                # when the LLM omits an endpoint from the entities array.
                 session.run(
                     """
                     UNWIND $relations AS rel
                     MERGE (a:Entity {tenant_id: $tenant_id, name: rel.source})
-                    ON CREATE SET a.type = '未知', a.description = '', a.source = $source, a.created_at = datetime()
+                    ON CREATE SET a.type = 'Concept', a.description = '', a.aliases = [], a.source = $source, a.sources = [$source], a.ontology = $ont_tag, a.created_at = datetime()
                     MERGE (b:Entity {tenant_id: $tenant_id, name: rel.target})
-                    ON CREATE SET b.type = '未知', b.description = '', b.source = $source, b.created_at = datetime()
+                    ON CREATE SET b.type = 'Concept', b.description = '', b.aliases = [], b.source = $source, b.sources = [$source], b.ontology = $ont_tag, b.created_at = datetime()
                     MERGE (a)-[r:RELATES {tenant_id: $tenant_id, type: rel.relation}]->(b)
                     ON CREATE SET
                         r.description = rel.description,
+                        r.confidence = rel.confidence,
                         r.source = $source,
+                        r.ontology = $ont_tag,
                         r.created_at = datetime()
+                    ON MATCH SET
+                        r.confidence = CASE
+                            WHEN rel.confidence > COALESCE(r.confidence, 0.0) THEN rel.confidence
+                            ELSE COALESCE(r.confidence, rel.confidence)
+                        END,
+                        r.description = CASE
+                            WHEN r.description IS NULL OR r.description = '' THEN rel.description
+                            ELSE r.description
+                        END
                     """,
                     relations=relation_rows,
                     tenant_id=tenant_id,
                     source=source,
+                    ont_tag=ont_tag,
                 )
 
         return len(entity_rows), len(relation_rows)
@@ -352,21 +498,25 @@ class GraphBuilder:
         progress_callback: Optional[Callable] = None,
         tenant_id: Optional[str] = None,
     ) -> GraphBuildResult:
-        """Build a tenant-scoped knowledge graph from text with bounded concurrency."""
+        """Build a tenant-scoped, ontology-validated knowledge graph from text."""
         start_time = time.time()
         resolved_tenant = _infer_tenant_id(source, tenant_id)
+        active_ont = self.ontology or load_tenant_ontology(resolved_tenant)
 
-        result = GraphBuildResult()
+        result = GraphBuildResult(
+            ontology_name=active_ont.name,
+            ontology_version=active_ont.version,
+        )
         chunks = self.chunk_text(text)
-        result.chunks_processed = 0
-
         if not chunks:
             result.duration_seconds = time.time() - start_time
             return result
 
         logger.info(
-            "Building graph for tenant=%s from %d chunks, source=%s",
+            "Building graph for tenant=%s ontology=%s@%s from %d chunks, source=%s",
             resolved_tenant,
+            active_ont.name,
+            active_ont.version,
             len(chunks),
             source,
         )
@@ -376,8 +526,8 @@ class GraphBuilder:
         async def _process_chunk(idx: int, chunk_str: str) -> ExtractionResult:
             async with semaphore:
                 if progress_callback:
-                    progress_callback(idx, len(chunks), f"Processing chunk {idx + 1}/{len(chunks)}")
-                return await self.extract_from_chunk(chunk_str, chunk_index=idx)
+                    progress_callback(idx, len(chunks), f"Extracting chunk {idx + 1}/{len(chunks)}")
+                return await self.extract_from_chunk(chunk_str, chunk_index=idx, ontology=active_ont)
 
         extractions = await asyncio.gather(
             *(_process_chunk(i, chunk) for i, chunk in enumerate(chunks))
@@ -389,112 +539,80 @@ class GraphBuilder:
         for extraction in extractions:
             if extraction.error:
                 result.errors.append(extraction.error)
+            if extraction.warnings:
+                result.ontology_warnings.extend(extraction.warnings[:10])
 
             if extraction.entities or extraction.relations:
                 await asyncio.to_thread(
-                    self._write_to_neo4j, extraction, source, resolved_tenant
+                    self._write_to_neo4j, extraction, source, resolved_tenant, active_ont
                 )
 
             result.total_entities += len(extraction.entities)
             result.total_relations += len(extraction.relations)
-
             for e in extraction.entities:
                 all_entities.add(e.name)
             for r in extraction.relations:
                 all_relations.add((r.source, r.relation, r.target))
-
             result.chunks_processed += 1
 
         result.unique_entities = len(all_entities)
         result.unique_relations = len(all_relations)
-        result.duration_seconds = time.time() - start_time
+        result.ontology_warnings = result.ontology_warnings[:50]
+        result.duration_seconds = round(time.time() - start_time, 3)
 
         logger.info(
-            "Graph build complete for tenant=%s: %d entities, %d relations in %.1fs (%d errors)",
+            "Graph build complete tenant=%s: %d entities, %d relations in %.2fs",
             resolved_tenant,
             result.unique_entities,
             result.unique_relations,
             result.duration_seconds,
-            len(result.errors),
         )
-
         return result
 
     async def build_from_file(
         self,
         file_path: str,
         encoding: str = "utf-8",
-        progress_callback: Optional[callable] = None,
+        progress_callback: Optional[Callable] = None,
+        tenant_id: Optional[str] = None,
     ) -> GraphBuildResult:
-        """Build knowledge graph from a file.
-
-        Args:
-            file_path: Path to text file
-            encoding: File encoding (try 'gbk' for Chinese Windows files)
-            progress_callback: Optional progress callback
-
-        Returns:
-            GraphBuildResult with statistics
-        """
-        import os
-
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"File not found: {file_path}")
-
         with open(file_path, "r", encoding=encoding) as f:
             text = f.read()
-
-        source = os.path.basename(file_path)
-        return await self.build_from_text(text, source=source, progress_callback=progress_callback)
+        return await self.build_from_text(
+            text,
+            source=os.path.basename(file_path),
+            progress_callback=progress_callback,
+            tenant_id=tenant_id,
+        )
 
     def close(self):
-        """Close connections."""
-        if self._driver:
+        if self._driver and self._owns_driver:
             self._driver.close()
-            self._driver = None
+        self._driver = None
 
 
-# Convenience function for quick use
 async def build_graph(
     text: str,
     source: str = "unknown",
     neo4j_uri: str = "bolt://localhost:7687",
     neo4j_user: str = "neo4j",
     neo4j_password: str = "password",
+    tenant_id: Optional[str] = None,
 ) -> GraphBuildResult:
-    """Quick function to build graph from text.
-
-    Args:
-        text: Text to process
-        source: Source identifier
-        neo4j_uri: Neo4j connection URI
-        neo4j_user: Neo4j username
-        neo4j_password: Neo4j password
-
-    Returns:
-        GraphBuildResult
-    """
-    builder = GraphBuilder(
+    with GraphBuilder(
         neo4j_uri=neo4j_uri,
         neo4j_user=neo4j_user,
         neo4j_password=neo4j_password,
-    )
-    try:
-        return await builder.build_from_text(text, source)
-    finally:
-        builder.close()
+    ) as builder:
+        return await builder.build_from_text(text, source, tenant_id=tenant_id)
 
 
-@dataclass
-class GraphQueryResult:
-    """Result of a graph query."""
-    entities: list[dict] = field(default_factory=list)
-    relations: list[dict] = field(default_factory=list)
-    paths: list[list[dict]] = field(default_factory=list)
-
+# --- Graph Querier, Governance, Dedup & Legacy Migration ------------------
 
 class GraphQuerier:
-    """Tenant-scoped knowledge graph querier for Neo4j."""
+    """Tenant-scoped Neo4j querier, deduplicator, ontology auditor, and migrator."""
 
     def __init__(
         self,
@@ -508,6 +626,7 @@ class GraphQuerier:
         self.neo4j_password = neo4j_password
         self.tenant_id = tenant_id
         self._driver = None
+        self._owns_driver = False
 
     def __enter__(self):
         return self
@@ -517,17 +636,16 @@ class GraphQuerier:
 
     def _get_driver(self):
         if self._driver is None:
-            from neo4j import GraphDatabase
-            self._driver = GraphDatabase.driver(
-                self.neo4j_uri,
-                auth=(self.neo4j_user, self.neo4j_password),
+            self._driver = get_shared_neo4j_driver(
+                self.neo4j_uri, self.neo4j_user, self.neo4j_password
             )
+            self._owns_driver = False
         return self._driver
 
-    def _tenant_filter(self, alias: str, tenant_id: Optional[str]) -> tuple[str, dict]:
-        effective_tenant = tenant_id if tenant_id is not None else self.tenant_id
-        if effective_tenant:
-            return f"{alias}.tenant_id = $tenant_id", {"tenant_id": effective_tenant}
+    def _tenant_filter(self, alias: str, tenant_id: Optional[str]) -> Tuple[str, dict]:
+        effective = tenant_id if tenant_id is not None else self.tenant_id
+        if effective:
+            return f"{alias}.tenant_id = $tenant_id", {"tenant_id": effective}
         return "true", {}
 
     def search_entities(
@@ -535,8 +653,8 @@ class GraphQuerier:
         keyword: str,
         limit: int = 20,
         tenant_id: Optional[str] = None,
-    ) -> list[dict]:
-        """Search entities by name or description within the tenant's graph."""
+    ) -> List[dict]:
+        """Search entities by canonical name, aliases, or description within the tenant."""
         safe_limit = max(1, min(int(limit or 20), 200))
         tenant_clause, extra = self._tenant_filter("e", tenant_id)
         driver = self._get_driver()
@@ -548,22 +666,32 @@ class GraphQuerier:
                   AND (
                       toLower(e.name) CONTAINS toLower($keyword)
                       OR toLower(COALESCE(e.description, '')) CONTAINS toLower($keyword)
+                      OR ANY(a IN COALESCE(e.aliases, []) WHERE toLower(a) CONTAINS toLower($keyword))
                   )
-                RETURN e.name AS name, e.type AS type, e.description AS description
+                RETURN e.name AS name,
+                       COALESCE(e.type, 'Concept') AS type,
+                       COALESCE(e.description, '') AS description,
+                       COALESCE(e.aliases, []) AS aliases,
+                       COALESCE(e.attributes_json, '') AS attributes_json
                 LIMIT $limit
                 """,
                 keyword=keyword,
                 limit=safe_limit,
                 **extra,
             )
-            return [dict(record) for record in result]
+            items = []
+            for record in result:
+                rec = dict(record)
+                rec["attributes"] = _parse_attrs_json(rec.pop("attributes_json", ""))
+                items.append(rec)
+            return items
 
     def get_entity_relations(
         self,
         entity_name: str,
         tenant_id: Optional[str] = None,
     ) -> GraphQueryResult:
-        """Get all incoming and outgoing relations for an entity in the tenant's graph."""
+        """Get all incoming and outgoing relations for an entity in the tenant."""
         t_e, extra = self._tenant_filter("e", tenant_id)
         t_other, _ = self._tenant_filter("other", tenant_id)
         driver = self._get_driver()
@@ -573,7 +701,9 @@ class GraphQuerier:
                 MATCH (e:Entity {{name: $name}})-[r:RELATES]->(other:Entity)
                 WHERE ({t_e}) AND ({t_other})
                 RETURN e.name AS source, r.type AS relation, other.name AS target,
-                       r.description AS rel_desc, other.type AS target_type
+                       COALESCE(r.description, '') AS rel_desc,
+                       COALESCE(r.confidence, 0.85) AS confidence,
+                       COALESCE(other.type, 'Concept') AS target_type
                 """,
                 name=entity_name,
                 **extra,
@@ -585,7 +715,9 @@ class GraphQuerier:
                 MATCH (other:Entity)-[r:RELATES]->(e:Entity {{name: $name}})
                 WHERE ({t_e}) AND ({t_other})
                 RETURN other.name AS source, r.type AS relation, e.name AS target,
-                       r.description AS rel_desc, other.type AS source_type
+                       COALESCE(r.description, '') AS rel_desc,
+                       COALESCE(r.confidence, 0.85) AS confidence,
+                       COALESCE(other.type, 'Concept') AS source_type
                 """,
                 name=entity_name,
                 **extra,
@@ -601,7 +733,7 @@ class GraphQuerier:
         max_depth: int = 4,
         tenant_id: Optional[str] = None,
     ) -> GraphQueryResult:
-        """Find shortest path between two entities within the tenant's graph."""
+        """Find shortest path between two entities within the tenant."""
         safe_depth = _validate_depth(max_depth)
         t_a, extra = self._tenant_filter("a", tenant_id)
         t_b, _ = self._tenant_filter("b", tenant_id)
@@ -609,15 +741,14 @@ class GraphQuerier:
 
         driver = self._get_driver()
         with driver.session() as session:
-            # Cypher requires an integer literal for variable-length path bounds (not $depth).
             result = session.run(
                 f"""
                 MATCH (a:Entity {{name: $from_name}}), (b:Entity {{name: $to_name}})
                 WHERE ({t_a}) AND ({t_b})
                 MATCH path = shortestPath((a)-[:RELATES*1..{safe_depth}]-(b))
                 WHERE true {node_guard}
-                RETURN [n IN nodes(path) | {{name: n.name, type: n.type}}] AS nodes,
-                       [r IN relationships(path) | {{type: r.type, desc: r.description}}] AS rels
+                RETURN [n IN nodes(path) | {{name: n.name, type: COALESCE(n.type, 'Concept')}}] AS nodes,
+                       [r IN relationships(path) | {{type: r.type, desc: COALESCE(r.description, ''), confidence: COALESCE(r.confidence, 0.85)}}] AS rels
                 LIMIT 1
                 """,
                 from_name=from_entity,
@@ -637,7 +768,7 @@ class GraphQuerier:
         depth: int = 1,
         tenant_id: Optional[str] = None,
     ) -> GraphQueryResult:
-        """Get entity neighborhood within the tenant's graph (for visualization)."""
+        """Get entity neighborhood within the tenant (for interactive expansion)."""
         safe_depth = _validate_depth(depth, max_allowed=4)
         t_center, extra = self._tenant_filter("center", tenant_id)
         t_neighbor, _ = self._tenant_filter("neighbor", tenant_id)
@@ -657,8 +788,10 @@ class GraphQuerier:
                 RETURN DISTINCT
                     a.name AS source, a.type AS source_type,
                     r.type AS relation, r.description AS description,
+                    COALESCE(r.confidence, 0.85) AS confidence,
                     b.name AS target, b.type AS target_type,
-                    center.name AS center_name, center.type AS center_type
+                    center.name AS center_name, center.type AS center_type,
+                    center.description AS center_desc, COALESCE(center.aliases, []) AS center_aliases
                 """,
                 name=entity_name,
                 **extra,
@@ -671,24 +804,176 @@ class GraphQuerier:
             if rec.get("center_name") and rec["center_name"] not in entities:
                 entities[rec["center_name"]] = {
                     "name": rec["center_name"],
-                    "type": rec.get("center_type") or "未知",
+                    "type": rec.get("center_type") or "Concept",
+                    "description": rec.get("center_desc") or "",
+                    "aliases": rec.get("center_aliases") or [],
                 }
             if rec.get("source") and rec.get("target") and rec.get("relation"):
                 relations.append({
                     "source": rec["source"],
-                    "source_type": rec.get("source_type") or "未知",
+                    "source_type": rec.get("source_type") or "Concept",
                     "relation": rec["relation"],
                     "description": rec.get("description") or "",
+                    "confidence": float(rec.get("confidence") or 0.85),
                     "target": rec["target"],
-                    "target_type": rec.get("target_type") or "未知",
+                    "target_type": rec.get("target_type") or "Concept",
                 })
-                entities[rec["source"]] = {"name": rec["source"], "type": rec.get("source_type") or "未知"}
-                entities[rec["target"]] = {"name": rec["target"], "type": rec.get("target_type") or "未知"}
+                entities.setdefault(rec["source"], {"name": rec["source"], "type": rec.get("source_type") or "Concept"})
+                entities.setdefault(rec["target"], {"name": rec["target"], "type": rec.get("target_type") or "Concept"})
 
-        return GraphQueryResult(
-            entities=list(entities.values()),
-            relations=relations,
-        )
+        return GraphQueryResult(entities=list(entities.values()), relations=relations)
+
+    def get_graph_data(
+        self,
+        limit: int = 120,
+        source: Optional[str] = None,
+        entity_type: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+    ) -> dict:
+        """Fetch full-graph visualization payload (single-pass, zero N+1 queries)."""
+        safe_limit = max(1, min(int(limit or 120), 500))
+        t_e, extra = self._tenant_filter("e", tenant_id)
+        filters = [f"({t_e})"]
+        params = dict(extra)
+        params["limit"] = safe_limit
+
+        if source:
+            filters.append("(e.source = $source OR $source IN COALESCE(e.sources, []))")
+            params["source"] = source
+        if entity_type:
+            filters.append("e.type = $entity_type")
+            params["entity_type"] = entity_type
+
+        where_clause = " AND ".join(filters)
+        driver = self._get_driver()
+
+        with driver.session() as session:
+            node_rows = session.run(
+                f"""
+                MATCH (e:Entity)
+                WHERE {where_clause}
+                OPTIONAL MATCH (e)-[r:RELATES]-(other:Entity)
+                WHERE ({self._tenant_filter("other", tenant_id)[0]})
+                WITH e, count(r) AS degree
+                ORDER BY degree DESC, e.name ASC
+                LIMIT $limit
+                RETURN e.name AS name,
+                       COALESCE(e.type, 'Concept') AS type,
+                       COALESCE(e.description, '') AS description,
+                       COALESCE(e.aliases, []) AS aliases,
+                       COALESCE(e.attributes_json, '') AS attributes_json,
+                       COALESCE(e.source, '') AS source,
+                       degree
+                """,
+                **params,
+            )
+            nodes = []
+            node_names = []
+            for rec in node_rows:
+                item = dict(rec)
+                item["attributes"] = _parse_attrs_json(item.pop("attributes_json", ""))
+                nodes.append(item)
+                node_names.append(item["name"])
+
+            edges = []
+            if node_names:
+                t_a, _ = self._tenant_filter("a", tenant_id)
+                t_b, _ = self._tenant_filter("b", tenant_id)
+                edge_rows = session.run(
+                    f"""
+                    MATCH (a:Entity)-[r:RELATES]->(b:Entity)
+                    WHERE ({t_a}) AND ({t_b})
+                      AND a.name IN $names AND b.name IN $names
+                    RETURN a.name AS source,
+                           b.name AS target,
+                           r.type AS relation,
+                           COALESCE(r.description, '') AS description,
+                           COALESCE(r.confidence, 0.85) AS confidence
+                    LIMIT $edge_limit
+                    """,
+                    names=node_names,
+                    edge_limit=safe_limit * 8,
+                    **extra,
+                )
+                edges = [dict(rec) for rec in edge_rows]
+
+        return {
+            "entities": nodes,
+            "relations": edges,
+            "node_count": len(nodes),
+            "edge_count": len(edges),
+        }
+
+    def list_sources(self, tenant_id: Optional[str] = None) -> List[dict]:
+        """List distinct document sources ingested into the tenant's graph."""
+        t_e, extra = self._tenant_filter("e", tenant_id)
+        driver = self._get_driver()
+        with driver.session() as session:
+            rows = session.run(
+                f"""
+                MATCH (e:Entity)
+                WHERE ({t_e})
+                WITH COALESCE(e.source, 'unknown') AS source, count(e) AS entity_count
+                ORDER BY entity_count DESC, source ASC
+                RETURN source, entity_count
+                """,
+                **extra,
+            )
+            return [dict(r) for r in rows]
+
+    def delete_source(self, source: str, tenant_id: Optional[str] = None) -> dict:
+        """Delete relations & orphan entities belonging exclusively to ``source``."""
+        t_a, extra = self._tenant_filter("a", tenant_id)
+        t_e, _ = self._tenant_filter("e", tenant_id)
+        driver = self._get_driver()
+        with driver.session() as session:
+            rel_res = session.run(
+                f"""
+                MATCH (a:Entity)-[r:RELATES]->(:Entity)
+                WHERE ({t_a}) AND r.source = $source
+                DELETE r
+                RETURN count(r) AS deleted_relations
+                """,
+                source=source,
+                **extra,
+            ).single()
+            deleted_rels = rel_res["deleted_relations"] if rel_res else 0
+
+            ent_res = session.run(
+                f"""
+                MATCH (e:Entity)
+                WHERE ({t_e}) AND e.source = $source
+                  AND NOT EXISTS {{ MATCH (e)-[:RELATES]-() }}
+                DETACH DELETE e
+                RETURN count(e) AS deleted_entities
+                """,
+                source=source,
+                **extra,
+            ).single()
+            deleted_ents = ent_res["deleted_entities"] if ent_res else 0
+
+        return {
+            "source": source,
+            "deleted_entities": deleted_ents,
+            "deleted_relations": deleted_rels,
+        }
+
+    def clear_tenant_graph(self, tenant_id: str) -> dict:
+        """Delete all entities and relations belonging to ``tenant_id``."""
+        driver = self._get_driver()
+        with driver.session() as session:
+            res = session.run(
+                """
+                MATCH (e:Entity {tenant_id: $tenant_id})
+                WITH count(e) AS cnt
+                MATCH (n:Entity {tenant_id: $tenant_id})
+                DETACH DELETE n
+                RETURN cnt AS deleted_entities
+                """,
+                tenant_id=tenant_id,
+            ).single()
+            deleted = res["deleted_entities"] if res else 0
+        return {"tenant_id": tenant_id, "deleted_entities": deleted}
 
     def get_stats(self, tenant_id: Optional[str] = None) -> dict:
         """Get graph statistics scoped to the tenant."""
@@ -706,7 +991,7 @@ class GraphQuerier:
                 **extra,
             ).single()["cnt"]
             type_counts = session.run(
-                f"MATCH (e:Entity) WHERE ({t_e}) RETURN COALESCE(e.type, '未知') AS type, count(*) AS cnt ORDER BY cnt DESC",
+                f"MATCH (e:Entity) WHERE ({t_e}) RETURN COALESCE(e.type, 'Concept') AS type, count(*) AS cnt ORDER BY cnt DESC",
                 **extra,
             )
             types = {r["type"]: r["cnt"] for r in type_counts}
@@ -717,7 +1002,474 @@ class GraphQuerier:
             "entity_types": types,
         }
 
+    # --- Entity Deduplication (Zero N+1, Strictly Tenant-Scoped) ----------
+
+    def scan_duplicate_entities(
+        self,
+        tenant_id: Optional[str] = None,
+        min_similarity: float = 0.78,
+        max_results: int = 50,
+    ) -> List[dict]:
+        """Scan for potential duplicate entities using an inverted character index."""
+        t_e, extra = self._tenant_filter("e", tenant_id)
+        t_other, _ = self._tenant_filter("other", tenant_id)
+        driver = self._get_driver()
+
+        with driver.session() as session:
+            rows = session.run(
+                f"""
+                MATCH (e:Entity)
+                WHERE ({t_e})
+                OPTIONAL MATCH (e)-[r:RELATES]-(other:Entity)
+                WHERE ({t_other})
+                RETURN e.name AS name,
+                       COALESCE(e.type, 'Concept') AS type,
+                       COALESCE(e.description, '') AS description,
+                       COALESCE(e.aliases, []) AS aliases,
+                       count(r) AS rel_count
+                ORDER BY rel_count DESC, e.name ASC
+                """,
+                **extra,
+            )
+            entities = [dict(r) for r in rows]
+
+        if len(entities) < 2:
+            return []
+
+        char_buckets: Dict[str, List[int]] = {}
+        for idx, ent in enumerate(entities):
+            keys = [_normalize_entity_key(ent["name"])] + [
+                _normalize_entity_key(a) for a in (ent.get("aliases") or [])
+            ]
+            seen_chars = set()
+            for k in keys:
+                for ch in k:
+                    if ch not in seen_chars:
+                        seen_chars.add(ch)
+                        char_buckets.setdefault(ch, []).append(idx)
+
+        candidate_pairs = set()
+        for idxs in char_buckets.values():
+            if len(idxs) > 250:
+                continue
+            for pos_a in range(len(idxs)):
+                i = idxs[pos_a]
+                for pos_b in range(pos_a + 1, len(idxs)):
+                    j = idxs[pos_b]
+                    candidate_pairs.add((i, j) if i < j else (j, i))
+
+        results: List[dict] = []
+        for i, j in candidate_pairs:
+            e1, e2 = entities[i], entities[j]
+            score, match_type = compute_entity_similarity(
+                e1["name"], e2["name"], e1.get("aliases"), e2.get("aliases")
+            )
+            if score >= min_similarity:
+                if e2["rel_count"] > e1["rel_count"]:
+                    e1, e2 = e2, e1
+                results.append({
+                    "entity1": e1,
+                    "entity2": e2,
+                    "similarity_score": score,
+                    "match_type": match_type,
+                })
+
+        results.sort(key=lambda item: (-item["similarity_score"], -item["entity1"]["rel_count"]))
+        return results[:max_results]
+
+    @staticmethod
+    def confirm_duplicate_with_llm(entity1: dict, entity2: dict) -> dict:
+        """Ask Azure OpenAI whether two candidate entities refer to the same real-world object."""
+        from azure_client import chat_completion, is_configured
+
+        score, _ = compute_entity_similarity(
+            entity1.get("name", ""),
+            entity2.get("name", ""),
+            entity1.get("aliases"),
+            entity2.get("aliases"),
+        )
+        suggested_default = (
+            entity1.get("name", "")
+            if len(entity1.get("name", "")) >= len(entity2.get("name", ""))
+            else entity2.get("name", "")
+        )
+
+        if not is_configured():
+            return {
+                "are_duplicates": score >= 0.92,
+                "confidence": score,
+                "reasoning": "Azure OpenAI 未配置，基于保守相似度阈值给出判定。",
+                "suggested_name": suggested_default,
+            }
+
+        prompt = f"""你是知识图谱实体对齐专家。请判断以下两个实体是否指向现实/文本中的同一对象。
+
+实体 A：
+- 名称：{entity1.get('name')}
+- 类型：{entity1.get('type', '未知')}
+- 别名：{', '.join(entity1.get('aliases') or []) or '无'}
+- 描述：{entity1.get('description') or '无'}
+- 关联边数：{entity1.get('rel_count', 0)}
+
+实体 B：
+- 名称：{entity2.get('name')}
+- 类型：{entity2.get('type', '未知')}
+- 别名：{', '.join(entity2.get('aliases') or []) or '无'}
+- 描述：{entity2.get('description') or '无'}
+- 关联边数：{entity2.get('rel_count', 0)}
+
+字面相似度：{score:.2f}
+
+请仅返回合法 JSON：
+{{
+  "are_duplicates": true/false,
+  "confidence": 0.0-1.0,
+  "reasoning": "简明判断依据",
+  "suggested_name": "若合并，最规范的保留名称"
+}}"""
+
+        try:
+            raw = chat_completion(
+                [{"role": "user", "content": prompt}],
+                max_tokens=300,
+                temperature=0.1,
+                response_format={"type": "json_object"},
+            )
+            data = _parse_json_object(raw)
+            return {
+                "are_duplicates": bool(data.get("are_duplicates", False)),
+                "confidence": float(data.get("confidence", score)),
+                "reasoning": str(data.get("reasoning") or ""),
+                "suggested_name": str(data.get("suggested_name") or suggested_default),
+            }
+        except Exception as e:
+            logger.warning("LLM dedup confirmation failed: %s", e)
+            return {
+                "are_duplicates": score >= 0.92,
+                "confidence": round(score * 0.85, 3),
+                "reasoning": f"LLM 调用失败，回退至相似度判断 ({score:.2f})",
+                "suggested_name": suggested_default,
+            }
+
+    def merge_entities(
+        self,
+        surviving_name: str,
+        merged_name: str,
+        tenant_id: str,
+        merge_description: bool = True,
+        new_name: Optional[str] = None,
+    ) -> dict:
+        """Atomically merge ``merged_name`` into ``surviving_name`` within ``tenant_id``."""
+        if not surviving_name or not merged_name:
+            raise ValueError("surviving_name and merged_name are required.")
+        if surviving_name == merged_name:
+            raise ValueError("Cannot merge an entity with itself.")
+
+        driver = self._get_driver()
+
+        def _tx_merge(tx):
+            check = tx.run(
+                """
+                MATCH (s:Entity {tenant_id: $tenant_id, name: $survivor})
+                MATCH (m:Entity {tenant_id: $tenant_id, name: $merged})
+                RETURN s.name AS s_name, m.name AS m_name
+                """,
+                tenant_id=tenant_id,
+                survivor=surviving_name,
+                merged=merged_name,
+            ).single()
+            if not check:
+                return None
+
+            out_rec = tx.run(
+                """
+                MATCH (s:Entity {tenant_id: $tenant_id, name: $survivor})
+                MATCH (m:Entity {tenant_id: $tenant_id, name: $merged})-[r:RELATES]->(t:Entity {tenant_id: $tenant_id})
+                WHERE t.name <> $survivor
+                MERGE (s)-[nr:RELATES {tenant_id: $tenant_id, type: r.type}]->(t)
+                ON CREATE SET nr.description = r.description, nr.confidence = r.confidence, nr.source = r.source, nr.created_at = r.created_at
+                DELETE r
+                RETURN count(*) AS cnt
+                """,
+                tenant_id=tenant_id,
+                survivor=surviving_name,
+                merged=merged_name,
+            ).single()
+            out_migrated = out_rec["cnt"] if out_rec else 0
+
+            in_rec = tx.run(
+                """
+                MATCH (s:Entity {tenant_id: $tenant_id, name: $survivor})
+                MATCH (src:Entity {tenant_id: $tenant_id})-[r:RELATES]->(m:Entity {tenant_id: $tenant_id, name: $merged})
+                WHERE src.name <> $survivor
+                MERGE (src)-[nr:RELATES {tenant_id: $tenant_id, type: r.type}]->(s)
+                ON CREATE SET nr.description = r.description, nr.confidence = r.confidence, nr.source = r.source, nr.created_at = r.created_at
+                DELETE r
+                RETURN count(*) AS cnt
+                """,
+                tenant_id=tenant_id,
+                survivor=surviving_name,
+                merged=merged_name,
+            ).single()
+            in_migrated = in_rec["cnt"] if in_rec else 0
+
+            tx.run(
+                """
+                MATCH (s:Entity {tenant_id: $tenant_id, name: $survivor})
+                MATCH (m:Entity {tenant_id: $tenant_id, name: $merged})
+                SET s.aliases = reduce(
+                        acc = COALESCE(s.aliases, []),
+                        a IN (COALESCE(m.aliases, []) + [$merged]) |
+                        CASE WHEN a IN acc OR a = s.name THEN acc ELSE acc + a END
+                    ),
+                    s.description = CASE
+                        WHEN $merge_desc AND COALESCE(m.description, '') <> '' AND NOT COALESCE(s.description, '') CONTAINS m.description
+                        THEN CASE
+                            WHEN COALESCE(s.description, '') = '' THEN m.description
+                            ELSE s.description + '；' + m.description
+                        END
+                        ELSE COALESCE(s.description, '')
+                    END
+                """,
+                tenant_id=tenant_id,
+                survivor=surviving_name,
+                merged=merged_name,
+                merge_desc=bool(merge_description),
+            )
+
+            tx.run(
+                """
+                MATCH (m:Entity {tenant_id: $tenant_id, name: $merged})
+                DETACH DELETE m
+                """,
+                tenant_id=tenant_id,
+                merged=merged_name,
+            )
+
+            final_name = surviving_name
+            if new_name and new_name.strip() and new_name.strip() != surviving_name:
+                target_name = new_name.strip()
+                collision = tx.run(
+                    "MATCH (e:Entity {tenant_id: $tenant_id, name: $name}) RETURN e LIMIT 1",
+                    tenant_id=tenant_id,
+                    name=target_name,
+                ).single()
+                if not collision:
+                    tx.run(
+                        """
+                        MATCH (s:Entity {tenant_id: $tenant_id, name: $old_name})
+                        SET s.aliases = CASE
+                                WHEN $old_name IN COALESCE(s.aliases, []) THEN s.aliases
+                                ELSE COALESCE(s.aliases, []) + $old_name
+                            END,
+                            s.name = $new_name
+                        """,
+                        tenant_id=tenant_id,
+                        old_name=surviving_name,
+                        new_name=target_name,
+                    )
+                    final_name = target_name
+
+            return {
+                "success": True,
+                "surviving_name": final_name,
+                "merged_name": merged_name,
+                "relationships_migrated": out_migrated + in_migrated,
+                "message": f"成功将 '{merged_name}' 合并入 '{final_name}'，迁移了 {out_migrated + in_migrated} 条关系。",
+            }
+
+        with driver.session() as session:
+            result = session.execute_write(_tx_merge)
+
+        if result is None:
+            return {
+                "success": False,
+                "surviving_name": surviving_name,
+                "merged_name": merged_name,
+                "relationships_migrated": 0,
+                "message": "未找到指定实体（或实体不属于当前租户）。",
+            }
+        return result
+
+    # --- Ontology Compliance Audit ----------------------------------------
+
+    def audit_ontology(self, tenant_id: str, ontology: Optional[Ontology] = None) -> dict:
+        """Audit the tenant's Neo4j graph against its active Ontology schema."""
+        active_ont = ontology or load_tenant_ontology(tenant_id)
+        known_entity_types = {e.name for e in active_ont.entity_types}
+        rel_defs = {r.name: r for r in active_ont.relation_types}
+
+        driver = self._get_driver()
+        with driver.session() as session:
+            ent_rows = [
+                dict(r)
+                for r in session.run(
+                    """
+                    MATCH (e:Entity {tenant_id: $tenant_id})
+                    RETURN COALESCE(e.type, 'Unknown') AS type, count(e) AS cnt
+                    """,
+                    tenant_id=tenant_id,
+                )
+            ]
+            rel_rows = [
+                dict(r)
+                for r in session.run(
+                    """
+                    MATCH (a:Entity {tenant_id: $tenant_id})-[r:RELATES]->(b:Entity {tenant_id: $tenant_id})
+                    RETURN a.name AS source, COALESCE(a.type, 'Unknown') AS source_type,
+                           COALESCE(r.type, 'Unknown') AS relation,
+                           b.name AS target, COALESCE(b.type, 'Unknown') AS target_type
+                    """,
+                    tenant_id=tenant_id,
+                )
+            ]
+
+        total_entities = sum(r["cnt"] for r in ent_rows)
+        unmodeled_entity_types = {r["type"]: r["cnt"] for r in ent_rows if r["type"] not in known_entity_types}
+        compliant_entities = total_entities - sum(unmodeled_entity_types.values())
+
+        total_relations = len(rel_rows)
+        unmodeled_relation_types: Dict[str, int] = {}
+        constraint_violations: List[dict] = []
+        compliant_relations = 0
+
+        for r in rel_rows:
+            rdef = rel_defs.get(r["relation"])
+            if rdef is None:
+                unmodeled_relation_types[r["relation"]] = unmodeled_relation_types.get(r["relation"], 0) + 1
+                continue
+            domain_bad = bool(rdef.source_types and r["source_type"] not in rdef.source_types)
+            range_bad = bool(rdef.target_types and r["target_type"] not in rdef.target_types)
+            if domain_bad or range_bad:
+                if len(constraint_violations) < 30:
+                    constraint_violations.append({
+                        "source": r["source"],
+                        "source_type": r["source_type"],
+                        "relation": r["relation"],
+                        "target": r["target"],
+                        "target_type": r["target_type"],
+                        "expected_source_types": rdef.source_types,
+                        "expected_target_types": rdef.target_types,
+                    })
+            else:
+                compliant_relations += 1
+
+        total_items = total_entities + total_relations
+        score = round(((compliant_entities + compliant_relations) / total_items) * 100, 1) if total_items else 100.0
+
+        return {
+            "ontology_name": active_ont.name,
+            "ontology_version": active_ont.version,
+            "compliance_score": score,
+            "total_entities": total_entities,
+            "compliant_entities": compliant_entities,
+            "total_relations": total_relations,
+            "compliant_relations": compliant_relations,
+            "unmodeled_entity_types": unmodeled_entity_types,
+            "unmodeled_relation_types": unmodeled_relation_types,
+            "constraint_violations": constraint_violations,
+        }
+
+    # --- Legacy /aml/graph (Graphiti) One-Click Migration -----------------
+
+    def migrate_legacy_graphiti_data(
+        self,
+        tenant_id: str,
+        from_group_id: str = "",
+        ontology: Optional[Ontology] = None,
+    ) -> dict:
+        """Import legacy Graphiti nodes (``group_id``) & ``RELATES_TO`` edges into BY_RAG_V2."""
+        active_ont = ontology or load_tenant_ontology(tenant_id)
+        driver = self._get_driver()
+
+        with driver.session() as session:
+            legacy_nodes = [
+                dict(r)
+                for r in session.run(
+                    """
+                    MATCH (e:Entity)
+                    WHERE e.tenant_id IS NULL
+                      AND COALESCE(e.group_id, '') = $group_id
+                      AND e.name IS NOT NULL
+                    RETURN e.name AS name,
+                           COALESCE(e.labels, []) AS labels,
+                           COALESCE(e.summary, e.description, '') AS description
+                    """,
+                    group_id=from_group_id,
+                )
+            ]
+            legacy_edges = [
+                dict(r)
+                for r in session.run(
+                    """
+                    MATCH (a:Entity)-[r:RELATES_TO]->(b:Entity)
+                    WHERE a.tenant_id IS NULL AND b.tenant_id IS NULL
+                      AND COALESCE(a.group_id, '') = $group_id
+                      AND COALESCE(b.group_id, '') = $group_id
+                      AND a.name IS NOT NULL AND b.name IS NOT NULL
+                    RETURN a.name AS source,
+                           b.name AS target,
+                           COALESCE(r.name, 'RELATED_TO') AS relation,
+                           COALESCE(r.fact, '') AS description
+                    """,
+                    group_id=from_group_id,
+                )
+            ]
+
+        if not legacy_nodes and not legacy_edges:
+            return {
+                "migrated_entities": 0,
+                "migrated_relations": 0,
+                "from_group_id": from_group_id,
+                "message": f"未在 Neo4j 中发现 group_id='{from_group_id}' 的旧 Graphiti 数据。",
+            }
+
+        raw_entities = []
+        for n in legacy_nodes:
+            non_generic = [lbl for lbl in (n.get("labels") or []) if lbl != "Entity"]
+            raw_type = non_generic[0] if non_generic else "Concept"
+            raw_entities.append({
+                "name": n["name"],
+                "type": raw_type,
+                "description": n.get("description", ""),
+            })
+
+        norm_ents, norm_rels, warnings = active_ont.validate_and_normalize(raw_entities, legacy_edges)
+        extraction = ExtractionResult(
+            entities=[
+                Entity(name=e["name"], type=e["type"], description=e.get("description", ""))
+                for e in norm_ents
+            ],
+            relations=[
+                Relation(
+                    source=r["source"],
+                    target=r["target"],
+                    relation=r["relation"],
+                    description=r.get("description", ""),
+                    confidence=r.get("confidence", 0.85),
+                )
+                for r in norm_rels
+            ],
+        )
+
+        builder = GraphBuilder(self.neo4j_uri, self.neo4j_user, self.neo4j_password, ontology=active_ont)
+        builder._driver = self._get_driver()
+        ent_cnt, rel_cnt = builder._write_to_neo4j(
+            extraction,
+            source=f"legacy_graphiti:{from_group_id or 'default'}",
+            tenant_id=tenant_id,
+            ontology=active_ont,
+        )
+
+        return {
+            "migrated_entities": ent_cnt,
+            "migrated_relations": rel_cnt,
+            "from_group_id": from_group_id,
+            "ontology_warnings": warnings[:20],
+            "message": f"成功从旧 Graphiti (group_id='{from_group_id}') 迁移 {ent_cnt} 个实体、{rel_cnt} 条关系。",
+        }
+
     def close(self):
-        if self._driver:
+        if self._driver and self._owns_driver:
             self._driver.close()
-            self._driver = None
+        self._driver = None

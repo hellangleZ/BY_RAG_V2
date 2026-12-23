@@ -6,6 +6,7 @@ metrics, and an integrated zero-build Web Console served at ``/``.
 """
 
 import asyncio
+import json
 import os
 import shutil
 import tempfile
@@ -13,12 +14,12 @@ import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
-from typing import List, Dict, Optional
+from typing import Any, List, Dict, Optional
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, Form, Query, status, Request
 from fastapi.security import OAuth2PasswordRequestForm
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
@@ -49,8 +50,19 @@ from core_logic import (
     get_tenant_corpus_stats,
     clear_tenant_corpus,
     get_previous_questions,
+    stream_query_documents,
 )
+from job_queue import job_queue, NODE_ID
 from metrics import metrics, track_request_time
+from ontology import (
+    Ontology,
+    load_tenant_ontology,
+    save_tenant_ontology,
+    list_ontology_presets,
+    apply_preset_to_tenant,
+    suggest_ontology_from_text,
+)
+from runtime_cache import runtime_cache
 
 # Configure logging
 logging.basicConfig(
@@ -82,12 +94,17 @@ async def lifespan(app: FastAPI):
     except Exception:
         pass
     yield
+    try:
+        from graph_builder import close_all_neo4j_drivers
+        close_all_neo4j_drivers()
+    except Exception:
+        pass
 
 
 app = FastAPI(
-    title="BY_RAG_V2 — Hybrid RAG & Knowledge Graph API",
-    description="Multi-tenant Hybrid RAG (Q2Q + Vector + Bilingual BM25 + Knowledge Graph) API.",
-    version="2.1.0",
+    title="BY_RAG_V2 — Unified Hybrid RAG, Ontology & Knowledge Graph API",
+    description="Multi-tenant Hybrid RAG (Q2Q + Vector + Bilingual BM25 + RRF) + Ontology-powered Knowledge Graph API.",
+    version="2.2.0",
     lifespan=lifespan,
 )
 
@@ -119,7 +136,7 @@ if allowed_origins:
         CORSMiddleware,
         allow_origins=allowed_origins,
         allow_credentials=True,
-        allow_methods=["GET", "POST", "DELETE"],
+        allow_methods=["GET", "POST", "PUT", "DELETE"],
         allow_headers=["Authorization", "Content-Type"],
     )
     logger.info("CORS enabled for origins: %s", allowed_origins)
@@ -192,8 +209,37 @@ class QueryResponse(BaseModel):
     related_questions: Optional[List[Dict]] = None
     graph_context: Optional[Dict] = None
     graph_enhanced: Optional[bool] = None
+    cache_hit: Optional[bool] = None
     latency_ms: Optional[float] = None
     error: Optional[str] = None
+
+
+class UrlBuildRequest(BaseModel):
+    url: str = Field(..., min_length=8, max_length=2048)
+    chunk_sizes: str = "1000"
+    use_bm25: bool = True
+    also_build_graph: bool = False
+
+
+class OntologySuggestRequest(BaseModel):
+    sample_text: str = Field(..., min_length=20, max_length=20000)
+    domain_hint: str = ""
+
+
+class DedupConfirmRequest(BaseModel):
+    entity1: Dict[str, Any]
+    entity2: Dict[str, Any]
+
+
+class DedupMergeRequest(BaseModel):
+    surviving_name: str = Field(..., min_length=1, max_length=256)
+    merged_name: str = Field(..., min_length=1, max_length=256)
+    merge_description: bool = True
+    new_name: Optional[str] = None
+
+
+class LegacyMigrateRequest(BaseModel):
+    from_group_id: str = ""
 
 
 class BuildResponse(BaseModel):
@@ -461,12 +507,62 @@ def query_endpoint(
             related_questions=result.get("related_questions"),
             graph_context=result.get("graph_context"),
             graph_enhanced=result.get("graph_enhanced"),
+            cache_hit=result.get("cache_hit"),
             latency_ms=latency_ms,
         )
 
 
+@app.post("/api/query/stream")
+@_rate_limit("60/minute")
+def query_stream_endpoint(
+    request: Request,
+    payload: QueryRequest,
+    current_user: UserPublic = Depends(get_current_user),
+):
+    """Low-TTFT Server-Sent Events (SSE) streaming Q&A endpoint.
+
+    Emits ``meta`` (retrieved sources + graph context) immediately after parallel
+    retrieval finishes, followed by incremental ``delta`` tokens and ``done``.
+    """
+    vectorizer_params = resolve_vectorizer_params(payload.vectorizer_params)
+    top_k = payload.top_k if payload.top_k is not None else 5
+
+    def _event_generator():
+        q_start = time.perf_counter()
+        metrics.request_total.inc()
+        metrics.active_requests.inc()
+        try:
+            for item in stream_query_documents(
+                tenant_id=current_user.tenant_id,
+                user_query=payload.question,
+                vectorizer_params=vectorizer_params,
+                use_bm25=bool(payload.use_bm25),
+                use_graph=bool(payload.use_graph),
+                top_k=top_k,
+            ):
+                event_name = item["event"]
+                data = dict(item["data"])
+                if event_name == "done":
+                    data["latency_ms"] = round((time.perf_counter() - q_start) * 1000, 1)
+                yield f"event: {event_name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+        except Exception:
+            metrics.request_errors.inc()
+            err_id = _generate_error_id()
+            logger.exception("[%s] Streaming query failed", err_id)
+            yield f"event: error\ndata: {json.dumps({'detail': f'Streaming failed (Reference: {err_id})'})}\n\n"
+        finally:
+            metrics.request_duration.observe(time.perf_counter() - q_start)
+            metrics.active_requests.dec()
+
+    return StreamingResponse(
+        _event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 # --- Build / ingest (auth + tenant scoped) --------------------------------
-_SUPPORTED_EXTENSIONS = {".csv", ".pdf", ".txt", ".md"}
+_SUPPORTED_EXTENSIONS = {".csv", ".pdf", ".docx", ".txt", ".md"}
 
 
 @app.post("/api/build", response_model=BuildResponse)
@@ -567,6 +663,284 @@ async def build_endpoint(
         return BuildResponse(status=result.get("status", "unknown"), detail=result)
 
 
+@app.post("/api/build-url", response_model=BuildResponse)
+@_rate_limit("15/minute")
+async def build_from_url_endpoint(
+    request: Request,
+    payload: UrlBuildRequest,
+    current_user: UserPublic = Depends(get_current_user),
+):
+    """Fetch a public web page (SSRF-protected) and ingest into corpus (+ optional graph)."""
+    from data_loader import fetch_url_content
+
+    parsed_chunk_sizes = [
+        int(s.strip()) for s in payload.chunk_sizes.split(",")
+        if s.strip().isdigit() and int(s.strip()) > 0
+    ]
+    if not parsed_chunk_sizes:
+        raise HTTPException(status_code=422, detail="No valid chunk_sizes provided.")
+
+    try:
+        title, extracted_text = await asyncio.to_thread(fetch_url_content, payload.url)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
+        error_id = _generate_error_id()
+        logger.exception("[%s] URL fetch failed for %s", error_id, payload.url)
+        raise _safe_error_response(400, error_id, "Failed to fetch or parse URL")
+
+    safe_slug = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in title)[:48].strip("_") or "webpage"
+    tmp_dir = tempfile.mkdtemp(prefix="url_upload_")
+    dest = os.path.join(tmp_dir, f"{safe_slug}.txt")
+    try:
+        with open(dest, "w", encoding="utf-8") as f:
+            f.write(f"# {title}\nSource: {payload.url}\n\n{extracted_text}")
+
+        vectorizer_params = resolve_vectorizer_params(None)
+        result = await asyncio.to_thread(
+            handle_document_processing_pipeline,
+            tenant_id=current_user.tenant_id,
+            uploaded_file_paths_list=[dest],
+            chunk_sizes_list=parsed_chunk_sizes,
+            vectorizer_config=vectorizer_params,
+            build_bm25_flag=payload.use_bm25,
+        )
+        if result.get("error"):
+            raise HTTPException(status_code=400, detail=result["error"])
+
+        detail = dict(result)
+        detail["title"] = title
+        detail["url"] = payload.url
+
+        if payload.also_build_graph:
+            from graph_builder import GraphBuilder
+            uri, user, pwd = _NEO4J_DEFAULTS()
+            with GraphBuilder(uri, user, pwd, chunk_size=4000) as builder:
+                gres = await builder.build_from_text(
+                    text=extracted_text,
+                    source=f"{current_user.tenant_id}:{safe_slug}.txt",
+                    tenant_id=current_user.tenant_id,
+                )
+            detail["graph"] = {
+                "unique_entities": gres.unique_entities,
+                "unique_relations": gres.unique_relations,
+                "ontology": f"{gres.ontology_name}@{gres.ontology_version}",
+            }
+
+        return BuildResponse(status=result.get("status", "ok"), detail=detail)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# --- Distributed Async Jobs & Cluster Status ------------------------------
+@app.post("/api/jobs/build", status_code=202, tags=["jobs"])
+async def submit_async_build_job(
+    files: List[UploadFile] = File(...),
+    chunk_sizes: str = Form("1000"),
+    use_bm25: bool = Form(True),
+    also_build_graph: bool = Form(False),
+    current_user: UserPublic = Depends(get_current_user),
+):
+    """Submit a non-blocking document build (+ optional graph) job to local or Redis workers."""
+    parsed_chunk_sizes = [
+        int(s.strip()) for s in chunk_sizes.split(",")
+        if s.strip().isdigit() and int(s.strip()) > 0
+    ]
+    if not parsed_chunk_sizes:
+        raise HTTPException(status_code=422, detail="No valid chunk_sizes provided.")
+
+    # Store staged uploads under shared TENANT_DATA_ROOT so remote Redis workers can read them!
+    from core_logic import get_tenant_paths
+    staging_root = os.path.join(get_tenant_paths(current_user.tenant_id).tenant_dir, ".job_staging")
+    os.makedirs(staging_root, exist_ok=True)
+    tmp_dir = tempfile.mkdtemp(prefix="job_", dir=staging_root)
+    saved_paths = []
+    seen_names = set()
+    try:
+        for upload in files:
+            ext = os.path.splitext(upload.filename or "")[1].lower()
+            if ext not in _SUPPORTED_EXTENSIONS:
+                raise HTTPException(status_code=422, detail=f"Unsupported file type: {upload.filename}")
+            safe_name = os.path.basename(upload.filename or "")
+            if not safe_name or safe_name in seen_names:
+                raise HTTPException(status_code=422, detail=f"Invalid or duplicate filename: {upload.filename}")
+            seen_names.add(safe_name)
+            dest = os.path.join(tmp_dir, safe_name)
+            file_size = 0
+            with open(dest, "wb") as out:
+                while chunk := await upload.read(65536):
+                    file_size += len(chunk)
+                    if file_size > MAX_FILE_SIZE:
+                        raise HTTPException(status_code=413, detail=f"File {safe_name} exceeds limit")
+                    out.write(chunk)
+            saved_paths.append(dest)
+
+        vectorizer_params = resolve_vectorizer_params(None)
+        record = job_queue.submit(
+            job_type="build_corpus",
+            tenant_id=current_user.tenant_id,
+            payload={
+                "saved_paths": saved_paths,
+                "tmp_dir": tmp_dir,
+                "chunk_sizes": parsed_chunk_sizes,
+                "vectorizer_params": vectorizer_params,
+                "use_bm25": use_bm25,
+                "also_build_graph": also_build_graph,
+            },
+        )
+        return record
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+
+@app.post("/api/jobs/graph-build", status_code=202, tags=["jobs"])
+async def submit_async_graph_job(
+    payload: "GraphBuildRequest",
+    current_user: UserPublic = Depends(get_current_user),
+):
+    """Submit a non-blocking ontology-guided graph extraction job."""
+    return job_queue.submit(
+        job_type="build_graph",
+        tenant_id=current_user.tenant_id,
+        payload={
+            "text": payload.text,
+            "source": payload.source,
+            "chunk_size": payload.chunk_size,
+        },
+    )
+
+
+@app.get("/api/jobs", tags=["jobs"])
+def list_jobs_endpoint(
+    limit: int = Query(default=25, ge=1, le=100),
+    current_user: UserPublic = Depends(get_current_user),
+):
+    """List recent asynchronous build/graph jobs for the caller's tenant."""
+    return {"jobs": job_queue.list_jobs(current_user.tenant_id, limit=limit)}
+
+
+@app.get("/api/jobs/{job_id}", tags=["jobs"])
+def get_job_status_endpoint(
+    job_id: str,
+    current_user: UserPublic = Depends(get_current_user),
+):
+    """Get status, progress, worker_id, and result of a specific job."""
+    job = job_queue.get_job(job_id, current_user.tenant_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return job
+
+
+@app.get("/api/cluster/status", tags=["cluster"])
+async def cluster_status_endpoint(current_user: UserPublic = Depends(get_current_user)):
+    """Inspect runtime performance architecture, cache hit rates, job queue mode & workers."""
+    from graph_builder import is_neo4j_reachable
+    import vectorizer
+
+    uri, _, _ = _NEO4J_DEFAULTS()
+    neo4j_ok, neo4j_err = await asyncio.to_thread(is_neo4j_reachable, uri, 0.8)
+    return {
+        "node_id": NODE_ID,
+        "node_role": os.getenv("NODE_ROLE", "hybrid"),
+        "cache": runtime_cache.stats(),
+        "corpus_version": runtime_cache.get_corpus_version(current_user.tenant_id),
+        "job_queue_backend": job_queue.active_backend,
+        "workers": job_queue.active_workers(),
+        "vector_engine": {
+            "faiss_hnsw_threshold": vectorizer.FAISS_HNSW_THRESHOLD,
+            "embedding_batch_size": vectorizer.EMBEDDING_BATCH_SIZE,
+            "embedding_max_workers": vectorizer.EMBEDDING_MAX_WORKERS,
+        },
+        "neo4j": {
+            "uri": uri,
+            "reachable": neo4j_ok,
+            "error": neo4j_err,
+        },
+    }
+
+
+# --- Ontology Management Endpoints (tenant scoped) ------------------------
+@app.get("/graph/ontology", tags=["ontology"])
+def get_tenant_ontology_endpoint(current_user: UserPublic = Depends(get_current_user)):
+    """Return the active Ontology schema for the caller's tenant."""
+    return load_tenant_ontology(current_user.tenant_id).to_dict()
+
+
+@app.put("/graph/ontology", tags=["ontology"])
+def update_tenant_ontology_endpoint(
+    payload: Dict[str, Any],
+    current_user: UserPublic = Depends(get_current_user),
+):
+    """Validate and persist a custom Ontology schema for the caller's tenant."""
+    try:
+        ont = Ontology.from_dict(payload)
+        save_tenant_ontology(current_user.tenant_id, ont)
+        return ont.to_dict()
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
+@app.get("/graph/ontology/presets", tags=["ontology"])
+def list_ontology_presets_endpoint(current_user: UserPublic = Depends(get_current_user)):
+    """List built-in domain Ontology presets (general, enterprise, literature, legal_finance)."""
+    return {"presets": list_ontology_presets()}
+
+
+@app.post("/graph/ontology/presets/{preset_name}", tags=["ontology"])
+def apply_ontology_preset_endpoint(
+    preset_name: str,
+    current_user: UserPublic = Depends(get_current_user),
+):
+    """Apply a built-in domain Ontology preset to the caller's tenant."""
+    try:
+        ont = apply_preset_to_tenant(current_user.tenant_id, preset_name)
+        return ont.to_dict()
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/graph/ontology/suggest", tags=["ontology"])
+async def suggest_ontology_endpoint(
+    payload: OntologySuggestRequest,
+    current_user: UserPublic = Depends(get_current_user),
+):
+    """Use LLM to propose a domain-tailored Ontology from sample text (preview before saving)."""
+    try:
+        ont = await asyncio.to_thread(
+            suggest_ontology_from_text, payload.sample_text, payload.domain_hint
+        )
+        return ont.to_dict()
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
+        error_id = _generate_error_id()
+        logger.exception("[%s] Ontology suggestion failed", error_id)
+        raise _safe_error_response(500, error_id, "Ontology suggestion failed")
+
+
+@app.get("/graph/ontology/audit", tags=["ontology"])
+async def audit_ontology_endpoint(current_user: UserPublic = Depends(get_current_user)):
+    """Audit the caller's Neo4j knowledge graph against its active Ontology."""
+    from graph_builder import GraphQuerier, is_neo4j_reachable
+
+    uri, user, pwd = _NEO4J_DEFAULTS()
+    reachable, err = await asyncio.to_thread(is_neo4j_reachable, uri, 1.0)
+    if not reachable:
+        raise HTTPException(status_code=503, detail=f"Neo4j is unavailable: {err}")
+
+    try:
+        def _run():
+            with GraphQuerier(uri, user, pwd, tenant_id=current_user.tenant_id) as querier:
+                return querier.audit_ontology(current_user.tenant_id)
+
+        return await asyncio.to_thread(_run)
+    except Exception:
+        error_id = _generate_error_id()
+        logger.exception("[%s] Ontology audit failed", error_id)
+        raise _safe_error_response(500, error_id, "Ontology audit failed")
+
+
 # --- Graph Building & Query Endpoints (auth + tenant scoped) --------------
 
 class GraphBuildRequest(BaseModel):
@@ -585,7 +959,19 @@ class GraphBuildResponse(BaseModel):
     unique_relations: int
     chunks_processed: int
     duration_seconds: float
+    ontology_name: Optional[str] = None
+    ontology_version: Optional[str] = None
+    ontology_warnings: List[str] = []
     errors: List[str] = []
+
+
+@app.get("/graph/health", tags=["graph"])
+async def graph_health_endpoint(current_user: UserPublic = Depends(get_current_user)):
+    """Fast TCP probe for Neo4j availability."""
+    from graph_builder import is_neo4j_reachable
+    uri, _, _ = _NEO4J_DEFAULTS()
+    ok, err = await asyncio.to_thread(is_neo4j_reachable, uri, 1.0)
+    return {"neo4j_available": ok, "uri": uri, "error": err}
 
 
 @app.post("/graph/build", response_model=GraphBuildResponse, tags=["graph"])
@@ -593,7 +979,7 @@ async def build_graph_from_text(
     payload: GraphBuildRequest,
     current_user: UserPublic = Depends(get_current_user),
 ):
-    """Build a tenant-scoped lightweight knowledge graph from text."""
+    """Build a tenant-scoped, ontology-validated knowledge graph from text."""
     try:
         from graph_builder import GraphBuilder
         uri, user, pwd = _NEO4J_DEFAULTS()
@@ -618,6 +1004,9 @@ async def build_graph_from_text(
             unique_relations=result.unique_relations,
             chunks_processed=result.chunks_processed,
             duration_seconds=result.duration_seconds,
+            ontology_name=result.ontology_name,
+            ontology_version=result.ontology_version,
+            ontology_warnings=result.ontology_warnings,
             errors=result.errors,
         )
     except HTTPException:
@@ -636,7 +1025,7 @@ async def build_graph_from_file(
     chunk_size: int = Form(default=4000),
     current_user: UserPublic = Depends(get_current_user),
 ):
-    """Build a tenant-scoped knowledge graph from an uploaded text/markdown/PDF file."""
+    """Build a tenant-scoped knowledge graph from an uploaded txt/md/pdf/docx file."""
     if chunk_size < 100 or chunk_size > 50000:
         raise HTTPException(status_code=422, detail="chunk_size must be between 100 and 50000.")
 
@@ -667,6 +1056,17 @@ async def build_graph_from_file(
                 p.extract_text().strip() for p in reader.pages
                 if p.extract_text() and p.extract_text().strip()
             )
+        elif ext == ".docx":
+            import io
+            from docx import Document as DocxDocument
+            doc = DocxDocument(io.BytesIO(content))
+            blocks = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
+            for table in doc.tables:
+                for row in table.rows:
+                    cells = [c.text.strip() for c in row.cells if c.text and c.text.strip()]
+                    if cells:
+                        blocks.append(" | ".join(cells))
+            text = "\n\n".join(blocks)
         else:
             for encoding in ("utf-8-sig", "utf-8", "gb18030", "gbk", "latin-1"):
                 try:
@@ -699,6 +1099,9 @@ async def build_graph_from_file(
             unique_relations=result.unique_relations,
             chunks_processed=result.chunks_processed,
             duration_seconds=result.duration_seconds,
+            ontology_name=result.ontology_name,
+            ontology_version=result.ontology_version,
+            ontology_warnings=result.ontology_warnings,
             errors=result.errors,
         )
     except HTTPException:
@@ -707,6 +1110,220 @@ async def build_graph_from_file(
         error_id = _generate_error_id()
         logger.exception("[%s] Graph build from file failed", error_id)
         raise _safe_error_response(500, error_id, "Graph build from file failed")
+
+
+@app.get("/graph/data", tags=["graph"])
+async def get_graph_data_endpoint(
+    limit: int = Query(default=120, ge=1, le=500),
+    source: Optional[str] = Query(default=None),
+    entity_type: Optional[str] = Query(default=None),
+    current_user: UserPublic = Depends(get_current_user),
+):
+    """Fetch full tenant graph payload for interactive visualization (graceful Neo4j fallback)."""
+    from graph_builder import GraphQuerier, is_neo4j_reachable
+
+    uri, user, pwd = _NEO4J_DEFAULTS()
+    ont = load_tenant_ontology(current_user.tenant_id)
+    reachable, err = await asyncio.to_thread(is_neo4j_reachable, uri, 0.9)
+    if not reachable:
+        return {
+            "neo4j_available": False,
+            "error": err,
+            "entities": [],
+            "relations": [],
+            "node_count": 0,
+            "edge_count": 0,
+            "color_map": ont.get_entity_color_map(),
+        }
+
+    try:
+        def _run():
+            with GraphQuerier(uri, user, pwd, tenant_id=current_user.tenant_id) as querier:
+                return querier.get_graph_data(
+                    limit=limit,
+                    source=source,
+                    entity_type=entity_type,
+                    tenant_id=current_user.tenant_id,
+                )
+
+        data = await asyncio.to_thread(_run)
+        data["neo4j_available"] = True
+        data["color_map"] = ont.get_entity_color_map()
+        return data
+    except Exception:
+        error_id = _generate_error_id()
+        logger.exception("[%s] Get graph data failed", error_id)
+        raise _safe_error_response(500, error_id, "Failed to retrieve graph data")
+
+
+@app.get("/graph/documents", tags=["graph"])
+async def list_graph_documents_endpoint(current_user: UserPublic = Depends(get_current_user)):
+    """List distinct document sources ingested into the caller's knowledge graph."""
+    from graph_builder import GraphQuerier, is_neo4j_reachable
+
+    uri, user, pwd = _NEO4J_DEFAULTS()
+    reachable, _ = await asyncio.to_thread(is_neo4j_reachable, uri, 0.9)
+    if not reachable:
+        return {"neo4j_available": False, "sources": []}
+
+    try:
+        def _run():
+            with GraphQuerier(uri, user, pwd, tenant_id=current_user.tenant_id) as querier:
+                return querier.list_sources(tenant_id=current_user.tenant_id)
+
+        sources = await asyncio.to_thread(_run)
+        return {"neo4j_available": True, "sources": sources}
+    except Exception:
+        error_id = _generate_error_id()
+        logger.exception("[%s] List graph documents failed", error_id)
+        raise _safe_error_response(500, error_id, "Failed to list graph documents")
+
+
+@app.delete("/graph/documents/{source:path}", tags=["graph"])
+async def delete_graph_document_endpoint(
+    source: str,
+    current_user: UserPublic = Depends(get_current_user),
+):
+    """Remove relations and orphan entities belonging exclusively to ``source``."""
+    from graph_builder import GraphQuerier
+
+    uri, user, pwd = _NEO4J_DEFAULTS()
+    try:
+        def _run():
+            with GraphQuerier(uri, user, pwd, tenant_id=current_user.tenant_id) as querier:
+                return querier.delete_source(source, tenant_id=current_user.tenant_id)
+
+        return await asyncio.to_thread(_run)
+    except Exception:
+        error_id = _generate_error_id()
+        logger.exception("[%s] Delete graph source failed", error_id)
+        raise _safe_error_response(500, error_id, "Failed to delete graph source")
+
+
+@app.delete("/graph", tags=["graph"])
+async def clear_graph_endpoint(current_user: UserPublic = Depends(get_current_user)):
+    """Clear all knowledge graph entities and relations for the caller's tenant."""
+    from graph_builder import GraphQuerier
+
+    uri, user, pwd = _NEO4J_DEFAULTS()
+    try:
+        def _run():
+            with GraphQuerier(uri, user, pwd, tenant_id=current_user.tenant_id) as querier:
+                return querier.clear_tenant_graph(current_user.tenant_id)
+
+        return await asyncio.to_thread(_run)
+    except Exception:
+        error_id = _generate_error_id()
+        logger.exception("[%s] Clear tenant graph failed", error_id)
+        raise _safe_error_response(500, error_id, "Failed to clear tenant graph")
+
+
+# --- Entity Deduplication & Legacy Migration Endpoints --------------------
+@app.get("/graph/dedup/candidates", tags=["deduplication"])
+async def scan_dedup_candidates_endpoint(
+    min_similarity: float = Query(default=0.78, ge=0.5, le=1.0),
+    max_results: int = Query(default=50, ge=1, le=200),
+    current_user: UserPublic = Depends(get_current_user),
+):
+    """Scan the caller's tenant graph for duplicate entity candidates."""
+    from graph_builder import GraphQuerier, is_neo4j_reachable
+
+    uri, user, pwd = _NEO4J_DEFAULTS()
+    reachable, err = await asyncio.to_thread(is_neo4j_reachable, uri, 0.9)
+    if not reachable:
+        return {"neo4j_available": False, "error": err, "candidates": [], "count": 0}
+
+    try:
+        def _run():
+            with GraphQuerier(uri, user, pwd, tenant_id=current_user.tenant_id) as querier:
+                return querier.scan_duplicate_entities(
+                    tenant_id=current_user.tenant_id,
+                    min_similarity=min_similarity,
+                    max_results=max_results,
+                )
+
+        candidates = await asyncio.to_thread(_run)
+        return {"neo4j_available": True, "candidates": candidates, "count": len(candidates)}
+    except Exception:
+        error_id = _generate_error_id()
+        logger.exception("[%s] Dedup scan failed", error_id)
+        raise _safe_error_response(500, error_id, "Duplicate entity scan failed")
+
+
+@app.post("/graph/dedup/confirm", tags=["deduplication"])
+async def confirm_dedup_endpoint(
+    payload: DedupConfirmRequest,
+    current_user: UserPublic = Depends(get_current_user),
+):
+    """Use LLM to confirm whether two candidate entities are duplicates."""
+    from graph_builder import GraphQuerier
+
+    try:
+        return await asyncio.to_thread(
+            GraphQuerier.confirm_duplicate_with_llm, payload.entity1, payload.entity2
+        )
+    except Exception:
+        error_id = _generate_error_id()
+        logger.exception("[%s] Dedup LLM confirmation failed", error_id)
+        raise _safe_error_response(500, error_id, "LLM duplicate confirmation failed")
+
+
+@app.post("/graph/dedup/merge", tags=["deduplication"])
+async def merge_dedup_endpoint(
+    payload: DedupMergeRequest,
+    current_user: UserPublic = Depends(get_current_user),
+):
+    """Atomically merge two entities within the caller's tenant."""
+    from graph_builder import GraphQuerier
+
+    uri, user, pwd = _NEO4J_DEFAULTS()
+    try:
+        def _run():
+            with GraphQuerier(uri, user, pwd, tenant_id=current_user.tenant_id) as querier:
+                return querier.merge_entities(
+                    surviving_name=payload.surviving_name,
+                    merged_name=payload.merged_name,
+                    tenant_id=current_user.tenant_id,
+                    merge_description=payload.merge_description,
+                    new_name=payload.new_name,
+                )
+
+        result = await asyncio.to_thread(_run)
+        if not result.get("success"):
+            raise HTTPException(status_code=404, detail=result.get("message", "Merge failed"))
+        return result
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        error_id = _generate_error_id()
+        logger.exception("[%s] Entity merge failed", error_id)
+        raise _safe_error_response(500, error_id, "Entity merge failed")
+
+
+@app.post("/graph/migrate-legacy", tags=["graph"])
+async def migrate_legacy_graph_endpoint(
+    payload: LegacyMigrateRequest,
+    current_user: UserPublic = Depends(get_current_user),
+):
+    """One-click import of legacy /aml/graph (Graphiti group_id + RELATES_TO) data."""
+    from graph_builder import GraphQuerier
+
+    uri, user, pwd = _NEO4J_DEFAULTS()
+    try:
+        def _run():
+            with GraphQuerier(uri, user, pwd, tenant_id=current_user.tenant_id) as querier:
+                return querier.migrate_legacy_graphiti_data(
+                    tenant_id=current_user.tenant_id,
+                    from_group_id=payload.from_group_id,
+                )
+
+        return await asyncio.to_thread(_run)
+    except Exception:
+        error_id = _generate_error_id()
+        logger.exception("[%s] Legacy Graphiti migration failed", error_id)
+        raise _safe_error_response(500, error_id, "Legacy graph migration failed")
 
 
 class EntitySearchResponse(BaseModel):
