@@ -1398,6 +1398,7 @@ class GraphQuerier:
                       AND COALESCE(e.group_id, '') = $group_id
                       AND e.name IS NOT NULL
                     RETURN e.name AS name,
+                           COALESCE(e.type, '') AS type,
                            COALESCE(e.labels, []) AS labels,
                            COALESCE(e.summary, e.description, '') AS description
                     """,
@@ -1433,7 +1434,7 @@ class GraphQuerier:
         raw_entities = []
         for n in legacy_nodes:
             non_generic = [lbl for lbl in (n.get("labels") or []) if lbl != "Entity"]
-            raw_type = non_generic[0] if non_generic else "Concept"
+            raw_type = (n.get("type") or "").strip() or (non_generic[0] if non_generic else "Concept")
             raw_entities.append({
                 "name": n["name"],
                 "type": raw_type,
