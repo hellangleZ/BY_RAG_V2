@@ -336,6 +336,7 @@
             ${sources.map((s) => {
               const tags = (s.matched_via || []).map((m) => `<span class="badge badge-accent">${channelLabel[m] || m}</span>`).join("");
               const mp = [];
+              if (s.rerank_score != null) mp.push(`Rerank ${s.rerank_score.toFixed(4)}`);
               if (s.rrf_score != null) mp.push(`RRF ${s.rrf_score.toFixed(4)}`);
               if (s.distance != null) mp.push(`L2 ${s.distance.toFixed(3)}`);
               if (s.bm25_score != null) mp.push(`BM25 ${s.bm25_score.toFixed(2)}`);
@@ -380,6 +381,15 @@
   }
 
   function renderAssistantBubble(container, data) {
+    const rd = data.routing_decision;
+    const routeBadge = rd
+      ? `<span class="badge" title="Nemotron Decision (${rd.decision_ms || '?'}ms)">🧭 路由: ${[rd.use_bm25 && "BM25", rd.use_rerank && "Rerank", rd.use_graph && "Graph"].filter(Boolean).join("+") || "Vector"}</span>`
+      : "";
+    const gd = data.groundedness;
+    const groundBadge = gd
+      ? `<span class="badge ${gd.verdict === "grounded" ? "badge-ok" : ""}" title="Nemotron Groundedness (${gd.decision_ms || '?'}ms)">${gd.verdict === "grounded" ? "✓ 忠实度已验证" : `⚠ ${gd.verdict}`} ${(gd.confidence * 100).toFixed(0)}%</span>`
+      : "";
+
     container.innerHTML = `
       <div class="msg-bubble">
         <div class="msg-meta">
@@ -387,6 +397,8 @@
           ${data.latency_ms != null ? `<span class="badge">${data.latency_ms} ms</span>` : ""}
           ${data.cache_hit ? `<span class="badge badge-ok">⚡ Cache Hit</span>` : ""}
           ${data.graph_enhanced ? `<span class="badge badge-ok">✦ 本体图谱增强</span>` : ""}
+          ${routeBadge}
+          ${groundBadge}
           <button type="button" class="btn btn-ghost btn-sm copy-ans-btn" style="margin-left:auto;padding:2px 8px;font-size:11px;">复制答案</button>
         </div>
         <div class="answer-body">${renderMarkdown(data.answer)}</div>
@@ -475,6 +487,7 @@
           renderAssistantBubble(loadingEl, {
             ...metaData,
             answer: payload.answer || answerText,
+            groundedness: payload.groundedness || null,
             latency_ms: payload.latency_ms,
           });
         } else if (evName === "error") {
@@ -493,6 +506,9 @@
       question,
       use_bm25: $("#opt-bm25").checked,
       use_graph: $("#opt-graph").checked,
+      use_rerank: $("#opt-rerank").checked,
+      auto_route: $("#opt-autoroute").checked,
+      check_groundedness: $("#opt-grounded").checked,
       top_k: parseInt($("#opt-topk").value, 10) || 5,
     };
     const useStream = $("#opt-stream").checked;
@@ -1266,13 +1282,14 @@
   async function refreshClusterAndMetrics() {
     try {
       const [c, m] = await Promise.all([apiFetch("/api/cluster/status"), apiFetch("/api/metrics")]);
+      const models = c.models || {};
       const clusterCards = [
-        ["当前节点", c.node_id],
-        ["缓存架构", c.cache?.backend || "l1_memory"],
-        ["查询缓存命中率", `${((c.cache?.query_cache?.hit_rate ?? 0) * 100).toFixed(1)}%`],
-        ["任务队列模式", c.job_queue_backend || "local"],
-        ["FAISS HNSW 阈值", c.vector_engine?.faiss_hnsw_threshold ?? 5000],
-        ["Neo4j 连接池", c.neo4j?.reachable ? "在线" : "离线"],
+        ["LLM 生成模型", `${models.llm?.provider || "-"} · ${(models.llm?.model || "未配置").split("/").pop()}`],
+        ["Embedding 模型", `${models.embedding?.provider || "-"} · ${(models.embedding?.model || "-").split("/").pop()}`],
+        ["Cross-Encoder 精排", models.reranker?.configured ? (models.reranker.model || "已启用").split("/").pop() : "未配置"],
+        ["Decision 决策模型", models.decision?.configured ? "Nemotron-3.5-8B" : "未配置"],
+        ["缓存架构 / 命中率", `${c.cache?.backend || "l1"} · ${((c.cache?.query_cache?.hit_rate ?? 0) * 100).toFixed(1)}%`],
+        ["任务队列 / Neo4j", `${c.job_queue_backend || "local"} · ${c.neo4j?.reachable ? "在线" : "离线"}`],
       ];
       $("#cluster-grid").innerHTML = clusterCards
         .map(([l, v]) => `<div class="kpi-card"><div class="kpi-label">${escapeHtml(l)}</div><div class="kpi-value" style="font-size:17px;">${escapeHtml(v)}</div></div>`)

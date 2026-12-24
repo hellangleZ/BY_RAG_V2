@@ -32,8 +32,17 @@ def fresh_db(tmp_path, monkeypatch):
     # Import api first so its module-level load_dotenv() runs before we clear
     # Azure env vars for deterministic local-default tests.
     import api  # noqa: F401
-    monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
-    monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
+    for _env_key in (
+        "AZURE_OPENAI_ENDPOINT",
+        "AZURE_OPENAI_API_KEY",
+        "EMBEDDING_BASE_URL",
+        "EMBEDDING_API_KEY",
+        "RERANK_BASE_URL",
+        "DECISION_API_URL",
+        "LLM_BASE_URL",
+        "LLM_PROVIDER",
+    ):
+        monkeypatch.delenv(_env_key, raising=False)
     import auth
     auth.init_db()
     return str(db_path)

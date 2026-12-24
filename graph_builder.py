@@ -1079,8 +1079,14 @@ class GraphQuerier:
 
     @staticmethod
     def confirm_duplicate_with_llm(entity1: dict, entity2: dict) -> dict:
-        """Ask Azure OpenAI whether two candidate entities refer to the same real-world object."""
+        """Confirm entity duplicate using Nemotron Decision (~75ms) when configured, else generative LLM."""
         from azure_client import chat_completion, is_configured
+        from decision_client import decide_entity_duplicate
+
+        # Ultra-fast 0-output-token path via NVIDIA Nemotron Decision
+        fast_verdict = decide_entity_duplicate(entity1, entity2)
+        if fast_verdict is not None:
+            return fast_verdict
 
         score, _ = compute_entity_similarity(
             entity1.get("name", ""),

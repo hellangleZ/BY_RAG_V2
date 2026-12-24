@@ -319,3 +319,87 @@ def test_async_build_job_and_cluster_status(client, auth_headers):
     assert cs_json["node_id"]
     assert cs_json["job_queue_backend"] in ("local", "redis")
     assert "query_cache" in cs_json["cache"]
+    assert "models" in cs_json
+
+
+# --- Remote AI Stack: OpenAI Responses API, Jina Rerank, Nemotron Decision -
+
+def test_openai_responses_api_parsing_and_streaming(monkeypatch):
+    import azure_client
+
+    # Verify non-stream payload builder & message extraction (skips reasoning item)
+    payload = azure_client._messages_to_responses_payload(
+        messages=[
+            {"role": "system", "content": "Be concise."},
+            {"role": "user", "content": "Hello"},
+        ],
+        model="meta-models/Muse-Glimmer-1.5-30B",
+        max_tokens=300,
+        temperature=0.3,
+        response_format={"type": "json_object"},
+        stream=False,
+    )
+    assert payload["max_output_tokens"] >= 1024
+    assert "Be concise." in payload["instructions"]
+    assert "JSON" in payload["instructions"]
+
+    extracted = azure_client._extract_responses_text({
+        "output": [
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "thinking..."}]},
+            {"type": "message", "content": [{"type": "output_text", "text": "Final grounded answer."}]},
+        ]
+    })
+    assert extracted == "Final grounded answer."
+
+
+def test_jina_reranker_and_nemotron_decision(monkeypatch):
+    import reranker
+    import decision_client
+
+    class FakeResp:
+        def __init__(self, body):
+            self._body = body
+        def raise_for_status(self): pass
+        def json(self): return self._body
+
+    class FakeRerankClient:
+        def post(self, path, json):
+            assert path == "/rerank"
+            return FakeResp({
+                "results": [
+                    {"index": 1, "relevance_score": 0.96},
+                    {"index": 0, "relevance_score": 0.12},
+                ]
+            })
+
+    monkeypatch.setenv("RERANK_BASE_URL", "http://fake-rerank/v1")
+    monkeypatch.setattr(reranker, "_get_rerank_client", lambda u, k: FakeRerankClient())
+    docs = [{"doc_id": "d0", "text": "irrelevant"}, {"doc_id": "d1", "text": "exact match"}]
+    out = reranker.rerank_documents("exact query", docs, top_n=1)
+    assert len(out) == 1
+    assert out[0]["doc_id"] == "d1"
+    assert out[0]["rerank_score"] == 0.96
+
+    # Nemotron Decision routing & groundedness
+    monkeypatch.setenv("DECISION_API_URL", "http://fake-decision/decide")
+    monkeypatch.setattr(
+        decision_client,
+        "_post_decide",
+        lambda state, questions: {
+            "ms": 62.5,
+            "answers": {
+                "need_graph": {"choice": "yes", "confidence": 0.91},
+                "need_bm25": {"choice": "yes", "confidence": 0.88},
+                "need_rerank": {"choice": "yes", "confidence": 0.95},
+                "groundedness": {"choice": "grounded", "confidence": 0.94},
+            },
+        },
+    )
+    route = decision_client.route_query("白嘉轩和鹿子霖的关系？", True, True, True)
+    assert route["use_graph"] is True
+    assert route["use_bm25"] is True
+    assert route["use_rerank"] is True
+
+    g = decision_client.check_groundedness("q", "evidence", "answer")
+    assert g["verdict"] == "grounded"
+    assert g["confidence"] == 0.94

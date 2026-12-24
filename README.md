@@ -36,11 +36,14 @@ BY_RAG_V2 是融合了 **Hybrid RAG（Q2Q + Vector + 双语 BM25 + RRF）** 与 
 
 ## 核心能力
 
-### 1. 高性能混合检索与流式问答
-- **三路召回 + RRF 融合**：Q2Q 问题向量检索（反查源文档）+ 文档语义向量检索 + 中英文双语 `BM25Plus(delta=0.0)` 关键词检索；
-- **检索与图谱并行扇出**：开启 `use_graph=true` 时，混合检索与 Neo4j 本体图谱上下文抽取并发执行；
-- **SSE 流式问答（`POST /api/query/stream`）**：检索完成秒出 `meta`（来源证据与 RRF 通道），随后 Token 级流式输出答案；
-- **L1 内存 LRU + L2 可选 Redis 分布式缓存**：缓存 Query Embedding 与按 `tenant_id + corpus_version` 键控的查询结果，多机跨节点通过递增版本号瞬时失效；
+### 1. 高性能混合检索、多模型栈与流式问答
+- **四路召回 + RRF + Cross-Encoder 精排**：Q2Q 问题向量检索 + 文档语义向量检索 + 中英文双语 `BM25Plus(delta=0.0)` → RRF 融合 → **Jina Reranker Cross-Encoder 精排（`reranker.py`）**；
+- **零输出 Token 智能路由 & 忠实度守卫（`decision_client.py`）**：接入 **NVIDIA Nemotron-3.5-Decision-8B**，~75ms 自适应决策是否开启 `BM25` / `Rerank` / `Graph`，并在回答后 ~45ms 验证答案忠实度（`grounded / partial / ungrounded`），同时加速实体去重判定；
+- **多协议 LLM & Embedding 适配**：
+  - LLM 支持 **OpenAI Responses API**（原生适配 Muse-Glimmer / SGLang `/v1/responses` 及 SSE `response.output_text.delta` 流式）、**OpenAI-Compatible**（Qwen4 / vLLM / DeepSeek）与 **Azure OpenAI**；
+  - Embedding 支持 **OpenAI-Compatible 远程服务**（如 Jina v5 1024-dim + 查询前缀）、Azure OpenAI 与本地 `sentence-transformers`（详见 `.env.example`）；
+- **检索与图谱并行扇出 & SSE 流式问答（`POST /api/query/stream`）**：混合检索与 Neo4j 本体图谱并发执行，检索结束秒推证据，Token 级流式输出答案；
+- **L1 内存 LRU + L2 可选 Redis 分布式缓存**：缓存 Query Embedding 与按 `tenant_id + corpus_version` 键控的查询结果，多机跨节点瞬时失效；
 - **并发 Batch Embedding + 自适应 FAISS HNSW**：多批次并发向量化；语料超过 `FAISS_HNSW_THRESHOLD`（默认 5000）自动升级为 $O(\log N)$ 的 `IndexHNSWFlat`；
 - **全格式与网页入库**：支持 `.txt` / `.md` / `.pdf` / `.docx`（段落+表格）/ `.csv` 与 SSRF 防护的公网 URL 抓取（`POST /api/build-url`），章节与句子边界感知分块，增量构建仅向量化新增内容。
 

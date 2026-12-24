@@ -179,13 +179,25 @@
               <input type="checkbox" id="opt-bm25" />
               <span>BM25 关键词</span>
             </label>
+            <label class="toggle-pill" title="使用 Jina Cross-Encoder 对粗排候选精排">
+              <input type="checkbox" id="opt-rerank" checked />
+              <span>Jina Rerank</span>
+            </label>
             <label class="toggle-pill">
               <input type="checkbox" id="opt-graph" />
               <span>本体图谱增强</span>
             </label>
+            <label class="toggle-pill" title="Nemotron Decision ~75ms 自动决策开启 BM25/图谱/精排">
+              <input type="checkbox" id="opt-autoroute" checked />
+              <span>Nemotron 路由</span>
+            </label>
+            <label class="toggle-pill" title="回答后用 Nemotron Decision 验证答案是否忠于检索证据">
+              <input type="checkbox" id="opt-grounded" checked />
+              <span>忠实度守卫</span>
+            </label>
             <label class="toggle-pill" title="关闭可使用 L1/L2 分布式查询缓存">
               <input type="checkbox" id="opt-stream" checked />
-              <span>SSE 流式输出</span>
+              <span>SSE 流式</span>
             </label>
             <label class="select-pill">
               <span>Top-K</span>

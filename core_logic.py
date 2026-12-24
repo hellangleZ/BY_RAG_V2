@@ -514,12 +514,40 @@ def _prepare_retrieval_and_graph(
     use_bm25: bool = False,
     use_graph: bool = False,
     top_k: int = 5,
+    use_rerank: Optional[bool] = None,
+    auto_route: bool = False,
 ) -> dict:
-    """Run vector/BM25 retrieval and optional Neo4j graph context in parallel fan-out."""
+    """Run optional Nemotron routing, parallel hybrid+graph fan-out, and Jina Cross-Encoder reranking."""
     from retriever import retrieve_documents
+    from reranker import is_reranker_configured, rerank_documents
+    from decision_client import is_decision_configured, route_query
 
     paths = get_tenant_paths(tenant_id)
     tenant_lock = _get_tenant_lock(tenant_id)
+
+    effective_bm25 = bool(use_bm25)
+    effective_graph = bool(use_graph)
+    effective_rerank = is_reranker_configured() if use_rerank is None else bool(use_rerank)
+    routing_decision = None
+
+    if auto_route and is_decision_configured():
+        from graph_builder import is_neo4j_reachable
+        bm25_avail = os.path.exists(paths.bm25_model_file)
+        graph_avail, _ = is_neo4j_reachable(timeout_seconds=0.5)
+        rerank_avail = is_reranker_configured()
+        routing_decision = route_query(
+            user_query,
+            bm25_available=bm25_avail,
+            graph_available=graph_avail,
+            rerank_available=rerank_avail,
+        )
+        if routing_decision:
+            effective_bm25 = effective_bm25 or routing_decision["use_bm25"]
+            effective_graph = effective_graph or routing_decision["use_graph"]
+            effective_rerank = routing_decision["use_rerank"] if use_rerank is None else bool(use_rerank)
+
+    # Fetch wider first-stage candidate pool when second-stage neural reranking is enabled.
+    candidate_k = max(int(top_k or 5) * 3, 12) if (effective_rerank and is_reranker_configured()) else int(top_k or 5)
 
     def _run_retrieval():
         with tenant_lock:
@@ -530,7 +558,7 @@ def _prepare_retrieval_and_graph(
                 paths.questions_file,
                 paths.documents_file,
             ]
-            if use_bm25:
+            if effective_bm25:
                 required_files.append(paths.bm25_model_file)
 
             missing_files_list = [f for f in required_files if not os.path.exists(f)]
@@ -542,7 +570,7 @@ def _prepare_retrieval_and_graph(
                 }
 
             try:
-                artifacts = _load_tenant_artifacts(paths, use_bm25=bool(use_bm25))
+                artifacts = _load_tenant_artifacts(paths, use_bm25=effective_bm25)
             except ValueError as e:
                 return {"error": f"Data integrity check failed: {str(e)}"}
             except Exception as e:  # noqa: BLE001
@@ -554,7 +582,7 @@ def _prepare_retrieval_and_graph(
             questions = artifacts["questions"]
             documents = artifacts["documents"]
             doc_by_id = artifacts["doc_by_id"]
-            bm25_model = artifacts["bm25_model"] if use_bm25 else None
+            bm25_model = artifacts["bm25_model"] if effective_bm25 else None
 
             if index_questions.ntotal != len(questions):
                 return {"error": "Mismatch between FAISS question index size and questions list length."}
@@ -573,7 +601,7 @@ def _prepare_retrieval_and_graph(
                             documents=documents,
                             vectorizer_params=vectorizer_params,
                             bm25_model=bm25_model,
-                            top_k=top_k,
+                            top_k=candidate_k,
                             doc_by_id=doc_by_id,
                         )
                     except TypeError:
@@ -595,7 +623,7 @@ def _prepare_retrieval_and_graph(
         return {"retrieval_results": retrieval_results}
 
     # Parallel fan-out: execute hybrid retrieval and graph lookup simultaneously!
-    if use_graph:
+    if effective_graph:
         with ThreadPoolExecutor(max_workers=2) as pool:
             fut_ret = pool.submit(_run_retrieval)
             fut_graph = pool.submit(_get_graph_context, user_query, tenant_id)
@@ -613,11 +641,19 @@ def _prepare_retrieval_and_graph(
     related_qs = retrieval_results.get("related_questions") or []
     graph_summary = graph_context.get("summary") if graph_context else None
 
+    # Second-stage Cross-Encoder Reranking (e.g., Jina Reranker v3.5)
+    if effective_rerank and related_docs and is_reranker_configured():
+        related_docs = rerank_documents(user_query, related_docs, top_n=int(top_k or 5))
+    else:
+        related_docs = related_docs[:int(top_k or 5)]
+
     return {
         "related_documents": related_docs,
         "related_questions": related_qs,
         "graph_context": graph_context,
         "graph_summary": graph_summary,
+        "effective_graph": effective_graph,
+        "routing_decision": routing_decision,
     }
 
 
@@ -629,15 +665,22 @@ def query_documents(
     use_graph=False,
     top_k=5,
     use_cache=True,
+    use_rerank=None,
+    auto_route=False,
+    check_groundedness_flag=False,
 ):
-    """Queries a tenant's vector database with L1/L2 caching and parallel hybrid+graph fan-out."""
+    """Queries a tenant's vector database with L1/L2 caching, parallel hybrid+graph fan-out, reranking & decision guard."""
     from answer_generator import generate_final_answer
+    from decision_client import check_groundedness
 
-    # Check distributed L1/L2 query cache keyed by (tenant, corpus_version, query, flags)
     cache_key = None
     if use_cache and os.getenv("DISABLE_QUERY_CACHE", "0") != "1":
         corpus_ver = runtime_cache.get_corpus_version(tenant_id)
-        model_tag = f"{vectorizer_params.get('model_type')}:{vectorizer_params.get('embedding_model') or vectorizer_params.get('model_name') or ''}"
+        model_tag = (
+            f"{vectorizer_params.get('model_type')}:"
+            f"{vectorizer_params.get('embedding_model') or vectorizer_params.get('model_name') or ''}:"
+            f"rr={use_rerank}:ar={auto_route}:cg={check_groundedness_flag}"
+        )
         cache_key = runtime_cache.make_query_key(
             tenant_id, corpus_ver, user_query, bool(use_bm25), bool(use_graph), int(top_k or 5), model_tag
         )
@@ -654,6 +697,8 @@ def query_documents(
         use_bm25=use_bm25,
         use_graph=use_graph,
         top_k=top_k,
+        use_rerank=use_rerank,
+        auto_route=auto_route,
     )
     if "error" in prep:
         return prep
@@ -662,6 +707,8 @@ def query_documents(
     related_qs = prep["related_questions"]
     graph_context = prep["graph_context"]
     graph_summary = prep["graph_summary"]
+    effective_graph = prep["effective_graph"]
+    routing_decision = prep["routing_decision"]
 
     if not related_docs and not related_qs and not graph_summary:
         return {
@@ -670,6 +717,7 @@ def query_documents(
             "related_questions": [],
             "graph_context": graph_context if graph_context else None,
             "graph_enhanced": False,
+            "routing_decision": routing_decision,
             "cache_hit": False,
         }
 
@@ -689,13 +737,22 @@ def query_documents(
         else:
             final_answer = generate_final_answer(context, user_query)
 
+        groundedness = None
+        if check_groundedness_flag:
+            full_evidence = f"{graph_summary}\n\n{context}" if graph_summary else context
+            groundedness = check_groundedness(user_query, full_evidence, final_answer)
+
         response = {
             "answer": final_answer,
             "related_documents": related_docs,
             "related_questions": related_qs,
             "cache_hit": False,
         }
-        if use_graph:
+        if routing_decision is not None:
+            response["routing_decision"] = routing_decision
+        if groundedness is not None:
+            response["groundedness"] = groundedness
+        if effective_graph:
             response["graph_context"] = graph_context if graph_context else None
             response["graph_enhanced"] = bool(graph_summary)
             if graph_summary:
@@ -721,9 +778,13 @@ def stream_query_documents(
     use_bm25: bool = False,
     use_graph: bool = False,
     top_k: int = 5,
+    use_rerank: Optional[bool] = None,
+    auto_route: bool = False,
+    check_groundedness_flag: bool = False,
 ):
     """Generator yielding structured SSE events (meta -> delta* -> done) for low TTFT."""
     from answer_generator import generate_final_answer_stream
+    from decision_client import check_groundedness
 
     if vectorizer_params.get("model_type") == "azure_openai":
         vectorizer_params = dict(vectorizer_params)
@@ -740,6 +801,8 @@ def stream_query_documents(
         use_bm25=use_bm25,
         use_graph=use_graph,
         top_k=top_k,
+        use_rerank=use_rerank,
+        auto_route=auto_route,
     )
     if "error" in prep:
         yield {"event": "error", "data": {"detail": prep["error"]}}
@@ -749,8 +812,9 @@ def stream_query_documents(
     related_qs = prep["related_questions"]
     graph_context = prep["graph_context"]
     graph_summary = prep["graph_summary"]
+    effective_graph = prep["effective_graph"]
+    routing_decision = prep["routing_decision"]
 
-    # Emit evidence immediately before LLM starts generating tokens!
     yield {
         "event": "meta",
         "data": {
@@ -763,13 +827,15 @@ def stream_query_documents(
                     "question_distance": d.get("question_distance"),
                     "bm25_score": d.get("bm25_score"),
                     "rrf_score": d.get("rrf_score"),
+                    "rerank_score": d.get("rerank_score"),
                     "matched_via": d.get("matched_via"),
                 }
                 for d in related_docs
             ],
             "related_questions": related_qs,
-            "graph_context": graph_context if use_graph else None,
-            "graph_enhanced": bool(graph_summary) if use_graph else None,
+            "graph_context": graph_context if effective_graph else None,
+            "graph_enhanced": bool(graph_summary) if effective_graph else None,
+            "routing_decision": routing_decision,
         },
     }
 
@@ -786,7 +852,12 @@ def stream_query_documents(
         for token in generate_final_answer_stream(context, user_query, graph_context=graph_summary):
             full_chunks.append(token)
             yield {"event": "delta", "data": {"content": token}}
-        yield {"event": "done", "data": {"answer": "".join(full_chunks)}}
+        full_answer = "".join(full_chunks)
+        done_payload = {"answer": full_answer}
+        if check_groundedness_flag:
+            full_evidence = f"{graph_summary}\n\n{context}" if graph_summary else context
+            done_payload["groundedness"] = check_groundedness(user_query, full_evidence, full_answer)
+        yield {"event": "done", "data": done_payload}
     except Exception as e:
         logger.error("Streaming answer generation failed: %s", e)
         yield {"event": "error", "data": {"detail": "Answer generation failed."}}
@@ -970,6 +1041,9 @@ def handle_query_pipeline(
     use_bm25_flag,
     use_graph=False,
     top_k=5,
+    use_rerank=None,
+    auto_route=False,
+    check_groundedness_flag=False,
 ):
     """Orchestrates the query pipeline for a tenant."""
     logger.info("[tenant=%s] Query: %s", tenant_id, user_query_text[:100])
@@ -988,6 +1062,9 @@ def handle_query_pipeline(
         use_bm25=use_bm25_flag,
         use_graph=use_graph,
         top_k=top_k,
+        use_rerank=use_rerank,
+        auto_route=auto_route,
+        check_groundedness_flag=check_groundedness_flag,
     )
 
     logger.info("Query result keys: %s", list(result.keys()))

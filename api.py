@@ -181,6 +181,9 @@ class QueryRequest(BaseModel):
     vectorizer_params: Optional[Dict] = None
     use_bm25: Optional[bool] = False
     use_graph: Optional[bool] = False
+    use_rerank: Optional[bool] = None
+    auto_route: Optional[bool] = False
+    check_groundedness: Optional[bool] = False
     top_k: Optional[int] = Field(default=None, ge=1, le=20)
 
     @field_validator("question")
@@ -200,6 +203,7 @@ class DocumentSource(BaseModel):
     question_distance: Optional[float] = None
     bm25_score: Optional[float] = None
     rrf_score: Optional[float] = None
+    rerank_score: Optional[float] = None
     matched_via: Optional[List[str]] = None
 
 
@@ -209,6 +213,8 @@ class QueryResponse(BaseModel):
     related_questions: Optional[List[Dict]] = None
     graph_context: Optional[Dict] = None
     graph_enhanced: Optional[bool] = None
+    routing_decision: Optional[Dict] = None
+    groundedness: Optional[Dict] = None
     cache_hit: Optional[bool] = None
     latency_ms: Optional[float] = None
     error: Optional[str] = None
@@ -296,10 +302,24 @@ def _default_azure_params() -> Dict:
     }
 
 
+def _default_openai_compatible_embedding_params() -> Dict:
+    return {
+        "model_type": "openai_compatible",
+        "api_base": os.getenv("EMBEDDING_BASE_URL"),
+        "api_key": os.getenv("EMBEDDING_API_KEY", ""),
+        "embedding_model": os.getenv("EMBEDDING_MODEL", "jinaai/jina-embeddings-v5-omni-small"),
+        "query_prefix": os.getenv("EMBEDDING_QUERY_PREFIX", ""),
+    }
+
+
 def resolve_vectorizer_params(requested: Optional[Dict]) -> Dict:
     """Returns the vectorizer params to use, applying defaults when omitted."""
     if requested:
         return requested
+
+    # Prefer explicit OpenAI-compatible remote embedding server (e.g., Jina v5)
+    if os.getenv("EMBEDDING_BASE_URL"):
+        return _default_openai_compatible_embedding_params()
 
     if os.getenv("AZURE_OPENAI_ENDPOINT") and os.getenv("AZURE_OPENAI_API_KEY"):
         params = _default_azure_params()
@@ -466,6 +486,12 @@ def query_endpoint(
         }
         if payload.top_k is not None:
             pipeline_kwargs["top_k"] = payload.top_k
+        if payload.use_rerank is not None:
+            pipeline_kwargs["use_rerank"] = payload.use_rerank
+        if payload.auto_route:
+            pipeline_kwargs["auto_route"] = True
+        if payload.check_groundedness:
+            pipeline_kwargs["check_groundedness_flag"] = True
 
         try:
             result = handle_query_pipeline(**pipeline_kwargs)
@@ -494,6 +520,7 @@ def query_endpoint(
                     question_distance=doc_data.get("question_distance"),
                     bm25_score=doc_data.get("bm25_score"),
                     rrf_score=doc_data.get("rrf_score"),
+                    rerank_score=doc_data.get("rerank_score"),
                     matched_via=doc_data.get("matched_via"),
                 )
             )
@@ -507,6 +534,8 @@ def query_endpoint(
             related_questions=result.get("related_questions"),
             graph_context=result.get("graph_context"),
             graph_enhanced=result.get("graph_enhanced"),
+            routing_decision=result.get("routing_decision"),
+            groundedness=result.get("groundedness"),
             cache_hit=result.get("cache_hit"),
             latency_ms=latency_ms,
         )
@@ -519,11 +548,7 @@ def query_stream_endpoint(
     payload: QueryRequest,
     current_user: UserPublic = Depends(get_current_user),
 ):
-    """Low-TTFT Server-Sent Events (SSE) streaming Q&A endpoint.
-
-    Emits ``meta`` (retrieved sources + graph context) immediately after parallel
-    retrieval finishes, followed by incremental ``delta`` tokens and ``done``.
-    """
+    """Low-TTFT Server-Sent Events (SSE) streaming Q&A endpoint."""
     vectorizer_params = resolve_vectorizer_params(payload.vectorizer_params)
     top_k = payload.top_k if payload.top_k is not None else 5
 
@@ -539,6 +564,9 @@ def query_stream_endpoint(
                 use_bm25=bool(payload.use_bm25),
                 use_graph=bool(payload.use_graph),
                 top_k=top_k,
+                use_rerank=payload.use_rerank,
+                auto_route=bool(payload.auto_route),
+                check_groundedness_flag=bool(payload.check_groundedness),
             ):
                 event_name = item["event"]
                 data = dict(item["data"])
@@ -834,15 +862,29 @@ def get_job_status_endpoint(
 
 @app.get("/api/cluster/status", tags=["cluster"])
 async def cluster_status_endpoint(current_user: UserPublic = Depends(get_current_user)):
-    """Inspect runtime performance architecture, cache hit rates, job queue mode & workers."""
+    """Inspect runtime performance architecture, active AI model stack, cache hit rates & workers."""
+    from azure_client import get_llm_info
+    from decision_client import get_decision_info
     from graph_builder import is_neo4j_reachable
+    from reranker import get_reranker_info
     import vectorizer
 
     uri, _, _ = _NEO4J_DEFAULTS()
     neo4j_ok, neo4j_err = await asyncio.to_thread(is_neo4j_reachable, uri, 0.8)
+    vec_defaults = resolve_vectorizer_params(None)
     return {
         "node_id": NODE_ID,
         "node_role": os.getenv("NODE_ROLE", "hybrid"),
+        "models": {
+            "llm": get_llm_info(),
+            "embedding": {
+                "provider": vec_defaults.get("model_type"),
+                "model": vec_defaults.get("embedding_model") or vec_defaults.get("model_name"),
+                "base_url": vec_defaults.get("api_base"),
+            },
+            "reranker": get_reranker_info(),
+            "decision": get_decision_info(),
+        },
         "cache": runtime_cache.stats(),
         "corpus_version": runtime_cache.get_corpus_version(current_user.tenant_id),
         "job_queue_backend": job_queue.active_backend,
