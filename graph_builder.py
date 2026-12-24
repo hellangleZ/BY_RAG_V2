@@ -332,74 +332,79 @@ class GraphBuilder:
         text: str,
         chunk_index: int = 0,
         ontology: Optional[Ontology] = None,
+        max_retries: int = 1,
     ) -> ExtractionResult:
-        """Extract ontology-normalized entities, aliases, attributes and relations."""
+        """Extract ontology-normalized entities, aliases, attributes and relations with retry."""
         from azure_client import chat_completion
 
         active_ont = ontology or self.ontology or load_tenant_ontology(None)
         prompt = active_ont.build_extraction_prompt(text)
+        last_err = None
 
-        try:
-            content = await asyncio.to_thread(
-                chat_completion,
-                [{"role": "user", "content": prompt}],
-                4000,
-                0.2,
-                None,
-                {"type": "json_object"},
-            )
-            data = _parse_json_object(content)
-
-            norm_ents, norm_rels, warnings = active_ont.validate_and_normalize(
-                data.get("entities", []),
-                data.get("relations", []),
-            )
-
-            entities = [
-                Entity(
-                    name=e["name"],
-                    type=e["type"],
-                    description=e.get("description", ""),
-                    aliases=e.get("aliases", []),
-                    attributes=e.get("attributes", {}),
+        for attempt in range(max_retries + 1):
+            try:
+                content = await asyncio.to_thread(
+                    chat_completion,
+                    [{"role": "user", "content": prompt}],
+                    4000,
+                    0.2,
+                    None,
+                    {"type": "json_object"},
                 )
-                for e in norm_ents
-            ]
-            relations = [
-                Relation(
-                    source=r["source"],
-                    target=r["target"],
-                    relation=r["relation"],
-                    description=r.get("description", ""),
-                    confidence=r.get("confidence", 0.85),
+                data = _parse_json_object(content)
+
+                norm_ents, norm_rels, warnings = active_ont.validate_and_normalize(
+                    data.get("entities", []),
+                    data.get("relations", []),
                 )
-                for r in norm_rels
-            ]
 
-            logger.info(
-                "Chunk %d [%s]: extracted %d entities, %d relations (%d ontology warnings)",
-                chunk_index,
-                active_ont.name,
-                len(entities),
-                len(relations),
-                len(warnings),
-            )
+                entities = [
+                    Entity(
+                        name=e["name"],
+                        type=e["type"],
+                        description=e.get("description", ""),
+                        aliases=e.get("aliases", []),
+                        attributes=e.get("attributes", {}),
+                    )
+                    for e in norm_ents
+                ]
+                relations = [
+                    Relation(
+                        source=r["source"],
+                        target=r["target"],
+                        relation=r["relation"],
+                        description=r.get("description", ""),
+                        confidence=r.get("confidence", 0.85),
+                    )
+                    for r in norm_rels
+                ]
 
-            return ExtractionResult(
-                entities=entities,
-                relations=relations,
-                chunk_index=chunk_index,
-                warnings=warnings,
-            )
+                logger.info(
+                    "Chunk %d [%s]: extracted %d entities, %d relations (%d ontology warnings)",
+                    chunk_index,
+                    active_ont.name,
+                    len(entities),
+                    len(relations),
+                    len(warnings),
+                )
 
-        except json.JSONDecodeError as e:
-            msg = f"Chunk {chunk_index}: JSON parse error: {e}"
-            logger.error(msg)
-            return ExtractionResult(chunk_index=chunk_index, error=msg)
-        except Exception as e:
-            msg = f"Chunk {chunk_index}: extraction error: {e}"
-            logger.error(msg)
-            return ExtractionResult(chunk_index=chunk_index, error=msg)
+                return ExtractionResult(
+                    entities=entities,
+                    relations=relations,
+                    chunk_index=chunk_index,
+                    warnings=warnings,
+                )
+
+            except Exception as e:
+                last_err = e
+                if attempt < max_retries:
+                    logger.warning("Chunk %d attempt %d failed (%s); retrying...", chunk_index, attempt + 1, e)
+                    await asyncio.sleep(1.0)
+                    continue
+
+        msg = f"Chunk {chunk_index}: extraction error after retries: {last_err}"
+        logger.error(msg)
+        return ExtractionResult(chunk_index=chunk_index, error=msg)
 
     def _write_to_neo4j(
         self,
@@ -1321,6 +1326,72 @@ class GraphQuerier:
                 "message": "未找到指定实体（或实体不属于当前租户）。",
             }
         return result
+
+    def auto_resolve_duplicates(
+        self,
+        tenant_id: str,
+        min_similarity: float = 0.80,
+        min_confidence: float = 0.85,
+        max_merges: int = 120,
+    ) -> dict:
+        """Automated post-ingestion entity resolution powered by Nemotron Decision.
+
+        Scans duplicate candidates, verifies each pair via ``confirm_duplicate_with_llm``
+        (which automatically routes to ~50ms Nemotron Decision when configured),
+        and atomically merges high-confidence duplicates within ``tenant_id``.
+        """
+        candidates = self.scan_duplicate_entities(
+            tenant_id=tenant_id,
+            min_similarity=min_similarity,
+            max_results=max(max_merges * 2, 100),
+        )
+        merged_log = []
+        skipped = 0
+        already_removed = set()
+
+        for pair in candidates:
+            if len(merged_log) >= max_merges:
+                break
+            e1, e2 = pair["entity1"], pair["entity2"]
+            n1, n2 = e1["name"], e2["name"]
+            if n1 in already_removed or n2 in already_removed or n1 == n2:
+                continue
+            # Never merge entities of clearly incompatible types (e.g., Character vs Place/Event)
+            if e1.get("type") and e2.get("type") and e1["type"] != e2["type"]:
+                skipped += 1
+                continue
+
+            if pair["match_type"] == "exact" and pair["similarity_score"] >= 0.99:
+                verdict = {"are_duplicates": True, "confidence": 1.0, "reasoning": "exact normalized match"}
+            else:
+                verdict = self.confirm_duplicate_with_llm(e1, e2)
+
+            if verdict.get("are_duplicates") and float(verdict.get("confidence", 0.0)) >= min_confidence:
+                # Keep the entity with higher degree (tie-break: longer canonical name)
+                keep, drop = (e1, e2) if (e1["rel_count"], len(n1)) >= (e2["rel_count"], len(n2)) else (e2, e1)
+                res = self.merge_entities(
+                    surviving_name=keep["name"],
+                    merged_name=drop["name"],
+                    tenant_id=tenant_id,
+                    merge_description=True,
+                )
+                if res.get("success"):
+                    already_removed.add(drop["name"])
+                    merged_log.append({
+                        "kept": keep["name"],
+                        "merged": drop["name"],
+                        "confidence": round(float(verdict.get("confidence", 1.0)), 3),
+                        "rels_migrated": res.get("relationships_migrated", 0),
+                    })
+            else:
+                skipped += 1
+
+        return {
+            "scanned_candidates": len(candidates),
+            "merged_count": len(merged_log),
+            "skipped_count": skipped,
+            "merges": merged_log,
+        }
 
     # --- Ontology Compliance Audit ----------------------------------------
 

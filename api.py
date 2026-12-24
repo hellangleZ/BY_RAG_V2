@@ -1344,6 +1344,34 @@ async def merge_dedup_endpoint(
         raise _safe_error_response(500, error_id, "Entity merge failed")
 
 
+@app.post("/graph/dedup/auto-resolve", tags=["deduplication"])
+async def auto_resolve_dedup_endpoint(
+    min_similarity: float = Query(default=0.80, ge=0.6, le=1.0),
+    min_confidence: float = Query(default=0.85, ge=0.5, le=1.0),
+    max_merges: int = Query(default=100, ge=1, le=300),
+    current_user: UserPublic = Depends(get_current_user),
+):
+    """Run automated Nemotron/LLM-verified entity deduplication across the tenant's graph."""
+    from graph_builder import GraphQuerier
+
+    uri, user, pwd = _NEO4J_DEFAULTS()
+    try:
+        def _run():
+            with GraphQuerier(uri, user, pwd, tenant_id=current_user.tenant_id) as querier:
+                return querier.auto_resolve_duplicates(
+                    tenant_id=current_user.tenant_id,
+                    min_similarity=min_similarity,
+                    min_confidence=min_confidence,
+                    max_merges=max_merges,
+                )
+
+        return await asyncio.to_thread(_run)
+    except Exception:
+        error_id = _generate_error_id()
+        logger.exception("[%s] Auto entity resolution failed", error_id)
+        raise _safe_error_response(500, error_id, "Automated entity resolution failed")
+
+
 @app.post("/graph/migrate-legacy", tags=["graph"])
 async def migrate_legacy_graph_endpoint(
     payload: LegacyMigrateRequest,

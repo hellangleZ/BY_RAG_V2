@@ -17,6 +17,10 @@ _SECTION_BOUNDARY_RE = re.compile(
     r"\n(?=\s*(?:#{1,6}\s+|第[一二三四五六七八九十百千0-9]+[章节条款回]|Chapter\s+\d+|Section\s+\d+))",
     re.IGNORECASE,
 )
+_SECTION_HEADING_LINE_RE = re.compile(
+    r"^\s*(?:#{1,6}\s+.+|第[一二三四五六七八九十百千0-9]+[章节条款回][^\n]{0,40}|Chapter\s+\d+[^\n]{0,60}|Section\s+\d+[^\n]{0,60})\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 def _read_text_with_fallback(file_path: str) -> str:
@@ -211,20 +215,42 @@ def fetch_url_content(url: str, timeout: float = 15.0, max_bytes: int = 5 * 1024
     return title, extracted.strip()
 
 
-def chunk_text(text, chunk_size=2000, overlap=None):
-    """Split text into section- and sentence-boundary-aware chunks with overlap."""
-    if chunk_size <= 0:
-        raise ValueError("chunk_size must be a positive integer")
+def split_into_sections(text: str):
+    """Split a long document into ``(section_title, section_body)`` pairs.
+
+    Detects Chinese chapters (``第X章/回/节``), Markdown headings (``# ...``),
+    and English ``Chapter N / Section N`` headings so chunks never bleed across
+    chapter boundaries.
+    """
     if not text or not text.strip():
         return []
 
+    matches = list(_SECTION_HEADING_LINE_RE.finditer(text))
+    if not matches:
+        return [("", text.strip())]
+
+    sections = []
+    # Keep any meaningful preface before the first heading
+    preface = text[:matches[0].start()].strip()
+    if len(preface) >= 40:
+        sections.append(("序言/前言", preface))
+
+    for i, m in enumerate(matches):
+        title = m.group(0).strip().lstrip("#").strip()
+        body_start = m.end()
+        body_end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        body = text[body_start:body_end].strip()
+        if body:
+            sections.append((title, body))
+    return sections or [("", text.strip())]
+
+
+def _chunk_plain_block(text: str, chunk_size: int, overlap: int):
+    if not text or not text.strip():
+        return []
     if len(text) <= chunk_size:
         stripped = text.strip()
         return [stripped] if stripped else []
-
-    if overlap is None:
-        overlap = min(chunk_size // 10, 200) if chunk_size >= 100 else 0
-    overlap = max(0, min(int(overlap), chunk_size // 2))
 
     chunks = []
     text_len = len(text)
@@ -232,27 +258,14 @@ def chunk_text(text, chunk_size=2000, overlap=None):
 
     while start < text_len:
         end = min(start + chunk_size, text_len)
-
         if end < text_len:
             window = text[start:end]
             half = chunk_size // 2
-            snapped = False
-
-            # First prefer major section headings (# Heading, 第X章, Chapter N)
-            sec_matches = list(_SECTION_BOUNDARY_RE.finditer(window))
-            for m in reversed(sec_matches):
-                if m.start() > half:
-                    end = start + m.start()
-                    snapped = True
+            for sep in _SENTENCE_SEPARATORS:
+                pos = window.rfind(sep)
+                if pos > half:
+                    end = start + pos + len(sep)
                     break
-
-            # Otherwise fall back to paragraph / sentence boundaries
-            if not snapped:
-                for sep in _SENTENCE_SEPARATORS:
-                    pos = window.rfind(sep)
-                    if pos > half:
-                        end = start + pos + len(sep)
-                        break
 
         chunk = text[start:end].strip()
         if chunk:
@@ -264,6 +277,40 @@ def chunk_text(text, chunk_size=2000, overlap=None):
         next_start = end - overlap
         start = next_start if next_start > start else end
 
+    return chunks
+
+
+def chunk_text(text, chunk_size=2000, overlap=None, source_name=None):
+    """Split text into section-aware contextual chunks with overlap.
+
+    When chapter/section headings are detected, splits cleanly within each
+    section and prepends a concise contextual header ``[source | section]`` so
+    every chunk retains structural provenance for vector, BM25, and KG extraction.
+    """
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be a positive integer")
+    if not text or not text.strip():
+        return []
+
+    if overlap is None:
+        overlap = min(chunk_size // 10, 200) if chunk_size >= 100 else 0
+    overlap = max(0, min(int(overlap), chunk_size // 2))
+
+    sections = split_into_sections(text)
+    has_sections = len(sections) > 1 or (len(sections) == 1 and bool(sections[0][0]))
+
+    if not has_sections:
+        return _chunk_plain_block(text, chunk_size, overlap)
+
+    chunks = []
+    for sec_title, sec_body in sections:
+        header = ""
+        if sec_title:
+            header = f"[{source_name} | {sec_title}]\n" if source_name else f"[{sec_title}]\n"
+        effective_size = max(80, chunk_size - len(header))
+        effective_overlap = min(overlap, effective_size // 2)
+        for piece in _chunk_plain_block(sec_body, effective_size, effective_overlap):
+            chunks.append(f"{header}{piece}" if header else piece)
     return chunks
 
 
@@ -306,7 +353,7 @@ def load_documents(directory, chunk_sizes=None, specific_files=None):
         for doc in docs:
             source = doc.get("source") or filename
             for chunk_size in chunk_sizes:
-                chunks = chunk_text(doc["text"], chunk_size)
+                chunks = chunk_text(doc["text"], chunk_size, source_name=source)
                 for idx, chunk in enumerate(chunks):
                     documents.append({
                         "id": f"{doc['id']}_size_{chunk_size}_chunk_{idx}",

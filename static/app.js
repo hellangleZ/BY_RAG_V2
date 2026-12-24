@@ -680,16 +680,20 @@
     const kg = ensureKgCanvas();
     try {
       const res = await apiFetch(`/graph/entity/${encodeURIComponent(entityName)}/neighbors?depth=${depth}`);
+      if (!res.entities || !res.entities.length) {
+        toast(`未找到「${entityName}」的图谱节点（可能正在重建中，请稍后刷新）`, "err");
+        return;
+      }
       state.isSubgraph = true;
       $("#back-full-graph-btn").classList.remove("hidden");
       const { colorMap, relLabelMap } = buildOntologyMaps(state.ontology);
-      kg.setData(res.entities || [], res.relations || [], {
+      kg.setData(res.entities, res.relations || [], {
         colorMap,
         relLabelMap,
         centerName: entityName,
       });
-      renderLegend(res.entities || []);
-      toast(`已展开「${entityName}」${depth} 跳邻居（${res.entities?.length || 0} 节点）`);
+      renderLegend(res.entities);
+      toast(`已展开「${entityName}」${depth} 跳邻居（${res.entities.length} 节点）`);
     } catch (err) {
       toast(`展开邻居失败: ${err.message}`, "err");
     }
