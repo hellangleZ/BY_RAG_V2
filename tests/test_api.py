@@ -347,8 +347,18 @@ def test_web_console_served_at_root(client):
 
 
 def test_graph_endpoints_sanitize_errors(client, auth_headers):
-    with patch("graph_builder.GraphQuerier.get_stats", side_effect=RuntimeError("bolt://secret-host:7687 auth fail")):
+    with patch("graph_builder.is_neo4j_reachable", return_value=(True, None)), \
+         patch("graph_builder.GraphQuerier.get_stats", side_effect=RuntimeError("bolt://secret-host:7687 auth fail")):
         resp = client.get("/graph/stats", headers=auth_headers)
     assert resp.status_code == 500
     assert "secret-host" not in resp.json()["detail"]
     assert "Reference:" in resp.json()["detail"]
+
+
+def test_graph_stats_graceful_fallback_when_neo4j_offline(client, auth_headers):
+    with patch("graph_builder.is_neo4j_reachable", return_value=(False, "connection refused")):
+        resp = client.get("/graph/stats", headers=auth_headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["neo4j_available"] is False
+    assert body["total_entities"] == 0

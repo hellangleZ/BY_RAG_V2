@@ -414,7 +414,13 @@
     });
     if (!resp.ok) {
       const txt = await resp.text();
-      throw new Error(txt || resp.statusText);
+      try {
+        const parsed = JSON.parse(txt);
+        throw new Error(parsed.detail || txt || resp.statusText);
+      } catch (parseErr) {
+        if (parseErr instanceof SyntaxError) throw new Error(txt || resp.statusText);
+        throw parseErr;
+      }
     }
 
     const reader = resp.body.getReader();
@@ -702,6 +708,11 @@
   async function refreshGraphStats() {
     try {
       const stats = await apiFetch("/graph/stats");
+      if (stats.neo4j_available === false) {
+        $("#graph-kpi-entities").textContent = "离线";
+        $("#graph-kpi-relations").textContent = "离线";
+        return;
+      }
       $("#graph-kpi-entities").textContent = stats.total_entities;
       $("#graph-kpi-relations").textContent = stats.total_relations;
     } catch {
@@ -853,7 +864,7 @@
       viewport.setAttribute("transform", `translate(${x},${y}) scale(${scale})`);
     };
 
-    // Mouse wheel zoom & drag pan
+    // Mouse wheel zoom & pointer-captured drag pan (no leaked window listeners)
     svg.addEventListener("wheel", (ev) => {
       ev.preventDefault();
       const factor = ev.deltaY < 0 ? 1.12 : 0.89;
@@ -862,19 +873,21 @@
     }, { passive: false });
 
     let dragging = false, startX = 0, startY = 0;
-    svg.addEventListener("mousedown", (ev) => {
+    svg.addEventListener("pointerdown", (ev) => {
       if (ev.target.closest(".graph-node")) return;
       dragging = true;
       startX = ev.clientX - state.graphTransform.x;
       startY = ev.clientY - state.graphTransform.y;
+      try { svg.setPointerCapture(ev.pointerId); } catch { /* ignore */ }
     });
-    window.addEventListener("mousemove", (ev) => {
+    svg.addEventListener("pointermove", (ev) => {
       if (!dragging) return;
       state.graphTransform.x = ev.clientX - startX;
       state.graphTransform.y = ev.clientY - startY;
       applyTransform();
     });
-    window.addEventListener("mouseup", () => { dragging = false; });
+    svg.addEventListener("pointerup", () => { dragging = false; });
+    svg.addEventListener("pointercancel", () => { dragging = false; });
 
     const byName = Object.fromEntries(entities.map((e) => [e.name, e]));
     stage.querySelectorAll(".graph-node").forEach((node) => {

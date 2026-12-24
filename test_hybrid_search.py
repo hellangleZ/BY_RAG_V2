@@ -205,8 +205,8 @@ async def run_comparison_test():
     print("白鹿原 Hybrid Search 对比测试")
     print("=" * 60)
 
-    tenant_id = "test_bailuyuan"
-    doc_path = "/aml/graph/backend/白鹿原.txt"
+    tenant_id = os.getenv("TEST_TENANT_ID", "test_bailuyuan")
+    doc_path = os.getenv("TEST_DOC_PATH", "./sample_doc.txt")
 
     # 1. 加载文档
     print("\n[1/4] 加载文档...")

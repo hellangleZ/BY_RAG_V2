@@ -1307,7 +1307,7 @@ async def migrate_legacy_graph_endpoint(
     payload: LegacyMigrateRequest,
     current_user: UserPublic = Depends(get_current_user),
 ):
-    """One-click import of legacy /aml/graph (Graphiti group_id + RELATES_TO) data."""
+    """One-click import of legacy Graphiti (group_id + RELATES_TO) data."""
     from graph_builder import GraphQuerier
 
     uri, user, pwd = _NEO4J_DEFAULTS()
@@ -1348,6 +1348,7 @@ class GraphStatsResponse(BaseModel):
     total_entities: int
     total_relations: int
     entity_types: Dict[str, int]
+    neo4j_available: bool = True
 
 
 @app.get("/graph/search", response_model=EntitySearchResponse, tags=["graph"])
@@ -1454,17 +1455,26 @@ async def get_neighbors(
 async def get_graph_stats(
     current_user: UserPublic = Depends(get_current_user),
 ):
-    """Get graph statistics for the caller's tenant."""
-    try:
-        from graph_builder import GraphQuerier
-        uri, user, pwd = _NEO4J_DEFAULTS()
+    """Get graph statistics for the caller's tenant (with graceful offline fallback)."""
+    from graph_builder import GraphQuerier, is_neo4j_reachable
 
+    uri, user, pwd = _NEO4J_DEFAULTS()
+    reachable, _ = await asyncio.to_thread(is_neo4j_reachable, uri, 0.9)
+    if not reachable:
+        return GraphStatsResponse(
+            total_entities=0,
+            total_relations=0,
+            entity_types={},
+            neo4j_available=False,
+        )
+
+    try:
         def _run():
             with GraphQuerier(uri, user, pwd, tenant_id=current_user.tenant_id) as querier:
                 return querier.get_stats(tenant_id=current_user.tenant_id)
 
         stats = await asyncio.to_thread(_run)
-        return GraphStatsResponse(**stats)
+        return GraphStatsResponse(**stats, neo4j_available=True)
     except Exception:
         error_id = _generate_error_id()
         logger.exception("[%s] Get graph stats failed", error_id)

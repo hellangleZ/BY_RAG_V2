@@ -50,11 +50,11 @@ BY_RAG_V2 是融合了 **Hybrid RAG（Q2Q + Vector + 双语 BM25 + RRF）** 与 
   - 内置 4 套领域预设：**`general`**（通用）、**`enterprise`**（企业/技术架构）、**`literature`**（文学/历史）、**`legal_finance`**（金融/法务）；
   - **Ontology 引导抽取 + 自动归一化校验**：提取实体 `aliases`、结构化 `attributes` 与关系 `confidence`，自动按别名归一化并检测 Domain/Range 约束违规（支持 `strict_mode`）；
   - **LLM 智能推荐本体（`POST /graph/ontology/suggest`）** 与 **图谱合规审计（`GET /graph/ontology/audit`）**。
-- **完整图谱治理能力（融合原 `/aml/graph` 核心价值并消除其性能/安全缺陷）**：
+- **完整图谱治理能力**：
   - 全局 Neo4j 驱动连接池复用 + 自动建 `(tenant_id, name)` / `(tenant_id, type)` 复合索引 + 毫秒级 TCP 探活与离线优雅降级；
   - 单次聚合全图查询（`GET /graph/data`，支持按来源/实体类型过滤，无 N+1 查询）；
   - **实体去重合并中心**：字符倒排索引候选扫描 + 精确/别名交集/保守中英文相似度 + LLM 智能复核 + 严格租户隔离的事务级无损合并；
-  - **旧 Graphiti 数据一键迁移（`POST /graph/migrate-legacy`）**：将旧 `/aml/graph` 的 `group_id` + `RELATES_TO` 数据按当前租户 Ontology 平滑导入。
+  - **旧 Graphiti 数据一键迁移（`POST /graph/migrate-legacy`）**：将旧版 Graphiti 的 `group_id` + `RELATES_TO` 数据按当前租户 Ontology 平滑导入。
 
 ## 快速启动
 

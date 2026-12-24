@@ -1370,7 +1370,7 @@ class GraphQuerier:
             "constraint_violations": constraint_violations,
         }
 
-    # --- Legacy /aml/graph (Graphiti) One-Click Migration -----------------
+    # --- Legacy Graphiti One-Click Migration ------------------------------
 
     def migrate_legacy_graphiti_data(
         self,
