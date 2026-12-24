@@ -1408,15 +1408,15 @@ class GraphQuerier:
                 dict(r)
                 for r in session.run(
                     """
-                    MATCH (a:Entity)-[r:RELATES_TO]->(b:Entity)
+                    MATCH (a:Entity)-[r:RELATES_TO|RELATES]->(b:Entity)
                     WHERE a.tenant_id IS NULL AND b.tenant_id IS NULL
                       AND COALESCE(a.group_id, '') = $group_id
                       AND COALESCE(b.group_id, '') = $group_id
                       AND a.name IS NOT NULL AND b.name IS NOT NULL
                     RETURN a.name AS source,
                            b.name AS target,
-                           COALESCE(r.name, 'RELATED_TO') AS relation,
-                           COALESCE(r.fact, '') AS description
+                           COALESCE(r.name, r.type, 'RELATED_TO') AS relation,
+                           COALESCE(r.fact, r.description, '') AS description
                     """,
                     group_id=from_group_id,
                 )
