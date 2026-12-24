@@ -403,3 +403,49 @@ def test_jina_reranker_and_nemotron_decision(monkeypatch):
     g = decision_client.check_groundedness("q", "evidence", "answer")
     assert g["verdict"] == "grounded"
     assert g["confidence"] == 0.94
+
+
+def test_contextual_section_chunking_and_qdrant_plugin(monkeypatch):
+    import data_loader
+    import vector_store
+
+    book = "第一章\n\n白嘉轩娶了七房女人。\n\n第二章\n\n鹿子霖与白嘉轩争地。"
+    chunks = data_loader.chunk_text(book, chunk_size=100, source_name="bailuyuan.txt")
+    assert len(chunks) == 2
+    assert chunks[0].startswith("[bailuyuan.txt | 第一章]")
+    assert chunks[1].startswith("[bailuyuan.txt | 第二章]")
+
+    # Verify QdrantVectorStore multi-tenant upsert & query payload shape
+    calls = []
+
+    class FakeResp:
+        def __init__(self, status_code=200, body=None):
+            self.status_code = status_code
+            self._body = body or {}
+        def raise_for_status(self): pass
+        def json(self): return self._body
+
+    class FakeHttp:
+        def get(self, path, **kw):
+            calls.append(("GET", path))
+            return FakeResp(404)
+        def put(self, path, json=None, **kw):
+            calls.append(("PUT", path, json))
+            return FakeResp(200, {"result": True})
+        def post(self, path, json=None, **kw):
+            calls.append(("POST", path, json))
+            return FakeResp(200, {"result": {"points": [
+                {"score": 0.91, "payload": {"doc_id": "d1", "text": "hello", "source": "s.txt"}}
+            ]}})
+        def close(self): pass
+
+    qs = vector_store.QdrantVectorStore(url="http://fake-qdrant:6333", api_key="k")
+    qs._client = FakeHttp()
+    cnt = qs.upsert_documents("t_alpha", [{"id": "d1", "text": "hello", "source": "s.txt"}], np.ones((1, 4), dtype="float32"))
+    assert cnt == 1
+    hits = qs.search_documents("t_alpha", np.ones((1, 4), dtype="float32"), limit=3)
+    assert hits[0]["doc_id"] == "d1"
+    assert abs(hits[0]["distance"] - 0.09) < 1e-5
+    # Ensure tenant_id filter is always enforced
+    post_call = [c for c in calls if c[0] == "POST"][0]
+    assert post_call[2]["filter"]["must"][0] == {"key": "tenant_id", "match": {"value": "t_alpha"}}

@@ -41,12 +41,27 @@ services:
       timeout: 5s
       retries: 15
 
+  qdrant:
+    image: qdrant/qdrant:v1.20.4
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:6333/collections || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
   api:
     build: .
     env_file:
       - .env
     environment:
       - NODE_ROLE=api
+      - VECTOR_BACKEND=qdrant
+      - QDRANT_URL=http://qdrant:6333
       - REDIS_URL=redis://redis:6379/0
       - JOB_BACKEND=redis
       - NEO4J_URI=bolt://neo4j:7687
@@ -60,6 +75,8 @@ services:
     volumes:
       - shared_data:/shared
     depends_on:
+      qdrant:
+        condition: service_healthy
       redis:
         condition: service_healthy
       neo4j:
@@ -72,22 +89,27 @@ services:
       - .env
     environment:
       - NODE_ROLE=worker
+      - VECTOR_BACKEND=qdrant
+      - QDRANT_URL=http://qdrant:6333
       - REDIS_URL=redis://redis:6379/0
       - JOB_BACKEND=redis
       - NEO4J_URI=bolt://neo4j:7687
       - TENANT_DATA_ROOT=/shared/tenant_data
-      - QUESTION_GEN_WORKERS=6
+      - QUESTION_GEN_WORKERS=8
       - EMBEDDING_BATCH_SIZE=64
       - EMBEDDING_MAX_WORKERS=6
     volumes:
       - shared_data:/shared
     depends_on:
+      qdrant:
+        condition: service_healthy
       redis:
         condition: service_healthy
       neo4j:
         condition: service_healthy
 
 volumes:
+  qdrant_data:
   redis_data:
   neo4j_data:
   shared_data:

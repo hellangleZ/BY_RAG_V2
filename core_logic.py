@@ -419,6 +419,22 @@ def build_or_update_database(tenant_id, uploaded_file_paths, chunk_sizes,
         _atomic_write_faiss(indices["questions"], paths.index_questions)
         _atomic_write_faiss(indices["documents"], paths.index_documents)
 
+        # Dual-write to Rust Qdrant when QDRANT_URL / VECTOR_BACKEND=qdrant is active
+        qdrant_synced = False
+        from vector_store import resolve_vector_backend, get_qdrant_store
+        if resolve_vector_backend() == "qdrant":
+            try:
+                qstore = get_qdrant_store()
+                if incremental_used:
+                    qstore.upsert_questions(tenant_id, new_questions, all_question_to_doc_mapping, new_q_vecs)
+                    qstore.upsert_documents(tenant_id, newly_loaded_documents, new_d_vecs)
+                else:
+                    qstore.upsert_questions(tenant_id, all_questions, all_question_to_doc_mapping, question_vectors)
+                    qstore.upsert_documents(tenant_id, all_documents, document_vectors)
+                qdrant_synced = True
+            except Exception as qe:
+                logger.warning("Qdrant sync failed (FAISS backup persisted): %s", qe)
+
         secure_pickle_dump(all_question_to_doc_mapping, paths.mapping_file)
         secure_pickle_dump(all_questions, paths.questions_file)
         secure_pickle_dump(all_documents, paths.documents_file)
@@ -451,6 +467,7 @@ def build_or_update_database(tenant_id, uploaded_file_paths, chunk_sizes,
             "new_files_processed_count": len(new_files_to_process_info),
             "incremental": incremental_used,
             "bm25_enabled": bool(use_bm25),
+            "vector_backend": "qdrant" if qdrant_synced else "faiss",
         }
 
 
@@ -590,6 +607,8 @@ def _prepare_retrieval_and_graph(
                 return {"error": "Mismatch between FAISS document index size and documents list length."}
 
             try:
+                from vector_store import resolve_vector_backend, get_qdrant_store
+                qstore = get_qdrant_store() if resolve_vector_backend() == "qdrant" else None
                 with track_time(metrics.retrieval_duration):
                     try:
                         retrieval_results = retrieve_documents(
@@ -603,6 +622,8 @@ def _prepare_retrieval_and_graph(
                             bm25_model=bm25_model,
                             top_k=candidate_k,
                             doc_by_id=doc_by_id,
+                            qdrant_store=qstore,
+                            tenant_id=tenant_id,
                         )
                     except TypeError:
                         retrieval_results = retrieve_documents(
@@ -939,6 +960,12 @@ def clear_tenant_corpus(tenant_id: str) -> dict:
         if existed:
             shutil.rmtree(paths.tenant_dir, ignore_errors=True)
         invalidate_tenant_cache(tenant_id)
+        try:
+            from vector_store import resolve_vector_backend, get_qdrant_store
+            if resolve_vector_backend() == "qdrant":
+                get_qdrant_store().delete_tenant(tenant_id)
+        except Exception as qe:
+            logger.debug("Qdrant tenant cleanup skipped: %s", qe)
 
     return {
         "status": "Corpus cleared successfully." if existed else "Corpus was already empty.",

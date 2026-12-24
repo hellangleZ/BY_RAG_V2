@@ -29,16 +29,29 @@ BY_RAG_V2 是融合了 **Hybrid RAG（Q2Q + Vector + 双语 BM25 + RRF）** 与 
                └────────────┬────────────────────┘
                             ▼
        ┌────────────────────────────────────────────┐
-       │ Shared Storage (FAISS HNSW / BM25 / Ont)   │
+       │ Vector Engine: Local C++ FAISS (default)   │
+       │             OR Rust Qdrant (QDRANT_URL)    │
        │ + Neo4j Graph DB (Pooled + Indexed)        │
        └────────────────────────────────────────────┘
 ```
 
+### 双态部署与开源架构说明
+
+| 能力维度 | 单机零依赖模式（默认开箱即用） | 高性能多机集群模式（`docker-compose.cluster.yml`） |
+| --- | --- | --- |
+| **向量引擎** | 本地 C++ **FAISS**（小语料精确 `FlatL2`，大语料自动升 `IndexHNSWFlat`） | **Rust Qdrant**（`VECTOR_BACKEND=qdrant` + `QDRANT_URL`，支持多机无锁并发写与租户/文件级过滤） |
+| **关键词检索** | 中英文双语 **`BM25Plus(delta=0.0)`**（支持 CJK 单字/二元词 + 英文词元） | 同上，融合进 Q2Q + Vector + BM25 三路 RRF 召回 |
+| **缓存与失效** | L1 进程内 LRU（Query Embedding + 查询结果） | L1 + **Redis L2 分布式缓存** + 跨节点 `corpus_version` 原子失效 |
+| **异步构建** | 本地多线程池（`JOB_BACKEND=local`） | **Redis 分布式任务队列** + N 台独立 `python worker.py` 水平消费 |
+| **远端模型直连** | 支持 OpenAI Responses API / OpenAI-Compatible / Azure OpenAI | 推荐直接暴露统一 HTTPS/HTTP 推理网关（如 SGLang + Jina Embedding/Rerank + Nemotron Decision 同网关直连，避免 SSH 隧道 RTT 开销） |
+| **语言架构取舍** | Python 负责轻薄 I/O 编排（<1% 总耗时），重计算全部下沉至 **C++ (FAISS) / Rust (Qdrant) / CUDA (SGLang/Jina/Nemotron) / JVM (Neo4j)** | 无需全量重写 Rust，兼具极速开发迭代与生产级低延迟 |
+
 ## 核心能力
 
-### 1. 高性能混合检索、多模型栈与流式问答
-- **四路召回 + RRF + Cross-Encoder 精排**：Q2Q 问题向量检索 + 文档语义向量检索 + 中英文双语 `BM25Plus(delta=0.0)` → RRF 融合 → **Jina Reranker Cross-Encoder 精排（`reranker.py`）**；
-- **零输出 Token 智能路由 & 忠实度守卫（`decision_client.py`）**：接入 **NVIDIA Nemotron-3.5-Decision-8B**，~75ms 自适应决策是否开启 `BM25` / `Rerank` / `Graph`，并在回答后 ~45ms 验证答案忠实度（`grounded / partial / ungrounded`），同时加速实体去重判定；
+### 1. 高性能六阶混合检索、多模型栈与流式问答
+- **章节感知上下文切块（Contextual Chunking）**：自动识别中英文章节/Markdown 标题，绝不跨章硬切，为每个 chunk 注入 `[文档名 | 所属章节]` 语境头，支持多粒度双索引（如 `1000,2500`）；
+- **四路召回 + RRF + Cross-Encoder 精排**：Q2Q 问题向量检索 + 文档语义向量检索（FAISS 或 **Rust Qdrant**） + 中英文双语 `BM25Plus(delta=0.0)` → RRF 融合 → **Jina Reranker Cross-Encoder 精排（`reranker.py`）**；
+- **零输出 Token 智能路由、自动去重与忠实度守卫（`decision_client.py`）**：接入 **NVIDIA Nemotron-3.5-Decision-8B**，~75ms 自适应决策是否开启 `BM25` / `Rerank` / `Graph`，回答后 ~45ms 验证答案忠实度（`grounded / partial / ungrounded`），并驱动全本自动实体去重合并（`POST /graph/dedup/auto-resolve`）；
 - **多协议 LLM & Embedding 适配**：
   - LLM 支持 **OpenAI Responses API**（原生适配 Muse-Glimmer / SGLang `/v1/responses` 及 SSE `response.output_text.delta` 流式）、**OpenAI-Compatible**（Qwen4 / vLLM / DeepSeek）与 **Azure OpenAI**；
   - Embedding 支持 **OpenAI-Compatible 远程服务**（如 Jina v5 1024-dim + 查询前缀）、Azure OpenAI 与本地 `sentence-transformers`（详见 `.env.example`）；

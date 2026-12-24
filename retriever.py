@@ -77,16 +77,16 @@ def retrieve_documents(
     bm25_model=None,
     top_k: int = 5,
     doc_by_id: Optional[Dict[str, dict]] = None,
+    qdrant_store=None,
+    tenant_id: Optional[str] = None,
 ):
     """Retrieve relevant questions and documents using Hybrid Search + RRF.
 
-    Combines up to three complementary retrieval channels:
+    Supports both local C++ FAISS indexes and remote Rust Qdrant collections
+    transparently, fusing up to three channels:
       1. Question-to-Question vector similarity (doc2q2q) -> resolved to source chunks
       2. Document-to-Document vector similarity
       3. Bilingual BM25 lexical matching (when ``bm25_model`` is provided)
-
-    Results are deduplicated by ``doc_id`` and ranked using Reciprocal Rank
-    Fusion (RRF), preserving per-channel scores and match provenance.
     """
     try:
         top_k = max(1, min(int(top_k or 5), 20))
@@ -104,8 +104,38 @@ def retrieve_documents(
         doc_vec_ranked: List[dict] = []
         bm25_ranked: List[dict] = []
 
-        # --- Vector search channels (Q2Q + Doc2Doc) ---
-        if index_questions is not None or index_documents is not None:
+        # --- Vector search channels: Rust Qdrant OR local C++ FAISS ---
+        if qdrant_store is not None and tenant_id:
+            query_vector = vectorize_questions([user_query], **vectorizer_params)
+            seen_q2q_docs = set()
+            for q_hit in qdrant_store.search_questions(tenant_id, query_vector, limit=channel_k):
+                q_text = q_hit["question"]
+                dist = float(q_hit["distance"])
+                for doc_id in _resolve_mapped_doc_ids(q_hit.get("doc_ids")):
+                    if doc_id.startswith("processed_"):
+                        continue
+                    results["related_questions"].append({
+                        "question": q_text,
+                        "doc_id": doc_id,
+                        "distance": dist,
+                    })
+                    if doc_id not in seen_q2q_docs:
+                        doc = doc_by_id.get(doc_id)
+                        if doc is not None:
+                            seen_q2q_docs.add(doc_id)
+                            q2q_ranked.append({
+                                "doc_id": doc["id"],
+                                "text": doc["text"],
+                                "source": doc.get("source"),
+                                "question_distance": dist,
+                                "distance": dist,
+                            })
+
+            for d_hit in qdrant_store.search_documents(tenant_id, query_vector, limit=channel_k):
+                if d_hit.get("doc_id") and not str(d_hit["doc_id"]).startswith("processed_"):
+                    doc_vec_ranked.append(d_hit)
+
+        elif index_questions is not None or index_documents is not None:
             query_vector = vectorize_questions([user_query], **vectorizer_params)
 
             if index_questions is not None and index_questions.ntotal > 0:

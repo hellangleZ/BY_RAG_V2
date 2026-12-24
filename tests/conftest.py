@@ -41,6 +41,9 @@ def fresh_db(tmp_path, monkeypatch):
         "DECISION_API_URL",
         "LLM_BASE_URL",
         "LLM_PROVIDER",
+        "VECTOR_BACKEND",
+        "QDRANT_URL",
+        "QDRANT_API_KEY",
     ):
         monkeypatch.delenv(_env_key, raising=False)
     import auth

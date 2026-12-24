@@ -874,11 +874,13 @@ async def cluster_status_endpoint(current_user: UserPublic = Depends(get_current
     from decision_client import get_decision_info
     from graph_builder import is_neo4j_reachable
     from reranker import get_reranker_info
+    from vector_store import get_vector_store_info
     import vectorizer
 
     uri, _, _ = _NEO4J_DEFAULTS()
     neo4j_ok, neo4j_err = await asyncio.to_thread(is_neo4j_reachable, uri, 0.8)
     vec_defaults = resolve_vectorizer_params(None)
+    vs_info = get_vector_store_info()
     return {
         "node_id": NODE_ID,
         "node_role": os.getenv("NODE_ROLE", "hybrid"),
@@ -897,6 +899,7 @@ async def cluster_status_endpoint(current_user: UserPublic = Depends(get_current
         "job_queue_backend": job_queue.active_backend,
         "workers": job_queue.active_workers(),
         "vector_engine": {
+            **vs_info,
             "faiss_hnsw_threshold": vectorizer.FAISS_HNSW_THRESHOLD,
             "embedding_batch_size": vectorizer.EMBEDDING_BATCH_SIZE,
             "embedding_max_workers": vectorizer.EMBEDDING_MAX_WORKERS,
