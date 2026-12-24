@@ -26,6 +26,12 @@ from core_logic import get_tenant_paths
 logger = logging.getLogger(__name__)
 
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_NOISE_ENTITY_NAMES = {
+    "他", "她", "它", "我", "你", "他们", "她们", "我们", "你们", "自己", "某人", "有人",
+    "众人", "大家", "人们", "男人", "女人", "小女人", "老头", "老人", "孩子", "儿子", "父亲",
+    "母亲", "妻子", "丈夫", "夜晚", "白天", "次日", "第二天", "那天", "当时", "后来", "此时",
+    "这里", "那里", "地方", "he", "she", "it", "they", "someone", "people", "man", "woman",
+}
 
 
 @dataclass
@@ -229,9 +235,10 @@ class Ontology:
 
 规则：
 1. 只抽取文本明确支持的事实，不得臆造；
-2. 同一实体的不同称呼（如"小娥"与"田小娥"）统一到最完整名称，将其他称呼放入 `aliases`；
-3. 关系的 `source` 与 `target` 应符合对应关系的 Domain/Range 类型约束；
-4. 单个文本块最多抽取 30 个核心实体和 50 条关系。"""
+2. 同一实体的不同称呼（如"小娥"与"田小娥"、"秉德老汉"与"白秉德"）统一到最完整规范名称，将其他称呼放入 `aliases`；
+3. **严禁抽取**代词（如"他/她/自己"）、泛指称呼（如"小女人/老人/众人/儿子"）或无具体所指的时间词（如"夜晚/次日/当时"）；
+4. 关系的 `source` 与 `target` 必须符合对应关系的 Domain/Range 类型约束；
+5. 单个文本块聚焦最核心的 12~20 个重要实体和 15~30 条高价值关系，宁缺毋滥。"""
 
     def validate_and_normalize(
         self,
@@ -250,7 +257,7 @@ class Ontology:
             if not isinstance(raw, dict):
                 continue
             name = str(raw.get("name") or "").strip()
-            if not name:
+            if not name or name.casefold() in _NOISE_ENTITY_NAMES or len(name) == 1:
                 continue
 
             canon_type, matched = self.normalize_entity_type(str(raw.get("type") or ""))
@@ -265,7 +272,13 @@ class Ontology:
             if isinstance(raw_aliases, list):
                 for a in raw_aliases:
                     a_str = str(a).strip()
-                    if a_str and a_str != name and a_str not in aliases:
+                    if (
+                        a_str
+                        and len(a_str) >= 2
+                        and a_str != name
+                        and a_str.casefold() not in _NOISE_ENTITY_NAMES
+                        and a_str not in aliases
+                    ):
                         aliases.append(a_str)
 
             raw_attrs = raw.get("attributes") or {}
@@ -310,7 +323,13 @@ class Ontology:
             # Resolve aliases in relation endpoints to canonical entity names
             src = alias_to_canonical.get(src.casefold(), src)
             tgt = alias_to_canonical.get(tgt.casefold(), tgt)
-            if src == tgt:
+            if (
+                src == tgt
+                or src.casefold() in _NOISE_ENTITY_NAMES
+                or tgt.casefold() in _NOISE_ENTITY_NAMES
+                or len(src) == 1
+                or len(tgt) == 1
+            ):
                 continue
 
             canon_rel, rel_def = self.normalize_relation_type(str(raw.get("relation") or ""))

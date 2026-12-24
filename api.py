@@ -248,6 +248,13 @@ class LegacyMigrateRequest(BaseModel):
     from_group_id: str = ""
 
 
+class GraphBuildRequest(BaseModel):
+    """Request to build knowledge graph from text."""
+    text: str = Field(..., min_length=1)
+    source: str = "unknown"
+    chunk_size: int = Field(default=4000, ge=100, le=50000)
+
+
 class BuildResponse(BaseModel):
     status: str
     detail: Optional[Dict] = None
@@ -824,7 +831,7 @@ async def submit_async_build_job(
 
 @app.post("/api/jobs/graph-build", status_code=202, tags=["jobs"])
 async def submit_async_graph_job(
-    payload: "GraphBuildRequest",
+    payload: GraphBuildRequest,
     current_user: UserPublic = Depends(get_current_user),
 ):
     """Submit a non-blocking ontology-guided graph extraction job."""
@@ -984,13 +991,6 @@ async def audit_ontology_endpoint(current_user: UserPublic = Depends(get_current
 
 
 # --- Graph Building & Query Endpoints (auth + tenant scoped) --------------
-
-class GraphBuildRequest(BaseModel):
-    """Request to build knowledge graph from text."""
-    text: str = Field(..., min_length=1)
-    source: str = "unknown"
-    chunk_size: int = Field(default=4000, ge=100, le=50000)
-
 
 class GraphBuildResponse(BaseModel):
     """Response from graph building."""

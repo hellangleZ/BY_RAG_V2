@@ -668,6 +668,15 @@ class GraphQuerier:
                       OR toLower(COALESCE(e.description, '')) CONTAINS toLower($keyword)
                       OR ANY(a IN COALESCE(e.aliases, []) WHERE toLower(a) CONTAINS toLower($keyword))
                   )
+                WITH e,
+                     CASE
+                         WHEN toLower(e.name) = toLower($keyword) THEN 0
+                         WHEN toLower(e.name) STARTS WITH toLower($keyword) THEN 1
+                         WHEN toLower(e.name) CONTAINS toLower($keyword) THEN 2
+                         WHEN ANY(a IN COALESCE(e.aliases, []) WHERE toLower(a) CONTAINS toLower($keyword)) THEN 3
+                         ELSE 4
+                     END AS match_rank
+                ORDER BY match_rank ASC, size(e.name) ASC, e.name ASC
                 RETURN e.name AS name,
                        COALESCE(e.type, 'Concept') AS type,
                        COALESCE(e.description, '') AS description,
@@ -743,8 +752,11 @@ class GraphQuerier:
         with driver.session() as session:
             result = session.run(
                 f"""
-                MATCH (a:Entity {{name: $from_name}}), (b:Entity {{name: $to_name}})
-                WHERE ({t_a}) AND ({t_b})
+                MATCH (a:Entity {{name: $from_name}})
+                WHERE ({t_a})
+                WITH a
+                MATCH (b:Entity {{name: $to_name}})
+                WHERE ({t_b})
                 MATCH path = shortestPath((a)-[:RELATES*1..{safe_depth}]-(b))
                 WHERE true {node_guard}
                 RETURN [n IN nodes(path) | {{name: n.name, type: COALESCE(n.type, 'Concept')}}] AS nodes,
@@ -782,46 +794,59 @@ class GraphQuerier:
                 OPTIONAL MATCH (center)-[:RELATES*1..{safe_depth}]-(neighbor:Entity)
                 WHERE ({t_neighbor})
                 WITH center, collect(DISTINCT neighbor) AS neighbors
-                WITH [center] + [n IN neighbors WHERE n IS NOT NULL] AS scope_nodes
+                WITH center, [center] + [n IN neighbors WHERE n IS NOT NULL] AS scope_nodes
+                UNWIND scope_nodes AS nd
+                WITH center, scope_nodes,
+                     collect(DISTINCT {{
+                         name: nd.name,
+                         type: COALESCE(nd.type, 'Concept'),
+                         description: COALESCE(nd.description, ''),
+                         aliases: COALESCE(nd.aliases, []),
+                         attributes_json: COALESCE(nd.attributes_json, ''),
+                         source: COALESCE(nd.source, '')
+                     }}) AS node_infos
                 OPTIONAL MATCH (a:Entity)-[r:RELATES]->(b:Entity)
                 WHERE a IN scope_nodes AND b IN scope_nodes
-                RETURN DISTINCT
-                    a.name AS source, a.type AS source_type,
-                    r.type AS relation, r.description AS description,
-                    COALESCE(r.confidence, 0.85) AS confidence,
-                    b.name AS target, b.type AS target_type,
-                    center.name AS center_name, center.type AS center_type,
-                    center.description AS center_desc, COALESCE(center.aliases, []) AS center_aliases
+                RETURN node_infos,
+                       collect(DISTINCT CASE WHEN a IS NOT NULL AND b IS NOT NULL AND r IS NOT NULL THEN {{
+                           source: a.name,
+                           source_type: COALESCE(a.type, 'Concept'),
+                           relation: r.type,
+                           description: COALESCE(r.description, ''),
+                           confidence: COALESCE(r.confidence, 0.85),
+                           target: b.name,
+                           target_type: COALESCE(b.type, 'Concept')
+                       }} END) AS raw_rels
                 """,
                 name=entity_name,
                 **extra,
             )
-            records = [dict(r) for r in result]
+            record = result.single()
 
-        relations = []
-        entities = {}
-        for rec in records:
-            if rec.get("center_name") and rec["center_name"] not in entities:
-                entities[rec["center_name"]] = {
-                    "name": rec["center_name"],
-                    "type": rec.get("center_type") or "Concept",
-                    "description": rec.get("center_desc") or "",
-                    "aliases": rec.get("center_aliases") or [],
-                }
-            if rec.get("source") and rec.get("target") and rec.get("relation"):
-                relations.append({
-                    "source": rec["source"],
-                    "source_type": rec.get("source_type") or "Concept",
-                    "relation": rec["relation"],
-                    "description": rec.get("description") or "",
-                    "confidence": float(rec.get("confidence") or 0.85),
-                    "target": rec["target"],
-                    "target_type": rec.get("target_type") or "Concept",
-                })
-                entities.setdefault(rec["source"], {"name": rec["source"], "type": rec.get("source_type") or "Concept"})
-                entities.setdefault(rec["target"], {"name": rec["target"], "type": rec.get("target_type") or "Concept"})
+        if not record:
+            return GraphQueryResult()
 
-        return GraphQueryResult(entities=list(entities.values()), relations=relations)
+        relations = [r for r in (record.get("raw_rels") or []) if r is not None]
+        deg_map: Dict[str, int] = {}
+        for rel in relations:
+            deg_map[rel["source"]] = deg_map.get(rel["source"], 0) + 1
+            deg_map[rel["target"]] = deg_map.get(rel["target"], 0) + 1
+
+        entities = []
+        for nd in (record.get("node_infos") or []):
+            if not nd or not nd.get("name"):
+                continue
+            entities.append({
+                "name": nd["name"],
+                "type": nd.get("type") or "Concept",
+                "description": nd.get("description") or "",
+                "aliases": nd.get("aliases") or [],
+                "attributes": _parse_attrs_json(nd.get("attributes_json", "")),
+                "source": nd.get("source") or "",
+                "degree": deg_map.get(nd["name"], 0),
+            })
+
+        return GraphQueryResult(entities=entities, relations=relations)
 
     def get_graph_data(
         self,

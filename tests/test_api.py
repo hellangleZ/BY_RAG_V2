@@ -345,6 +345,11 @@ def test_web_console_served_at_root(client):
     assert resp.status_code == 200
     assert "BY_RAG_V2" in resp.text
 
+    # OpenAPI schema must build cleanly (guards against broken ForwardRef annotations)
+    openapi = client.get("/openapi.json")
+    assert openapi.status_code == 200
+    assert "/api/query" in openapi.json()["paths"]
+
 
 def test_graph_endpoints_sanitize_errors(client, auth_headers):
     with patch("graph_builder.is_neo4j_reachable", return_value=(True, None)), \
