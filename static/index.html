@@ -1,0 +1,587 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BY_RAG_V2 · Hybrid RAG, Ontology & Knowledge Graph Studio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <!-- Auth Screen -->
+  <div id="auth-screen" class="auth-screen hidden">
+    <div class="auth-bg-glow"></div>
+    <div class="auth-card">
+      <div class="brand-header">
+        <div class="brand-mark">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="5" r="2.5"></circle>
+            <circle cx="5" cy="18" r="2.5"></circle>
+            <circle cx="19" cy="18" r="2.5"></circle>
+            <path d="M10.5 7.2L6.3 15.6M13.5 7.2l4.2 8.4M7.5 18h9"></path>
+          </svg>
+        </div>
+        <div>
+          <h1>BY_RAG_V2</h1>
+          <p class="subtitle">Hybrid RAG · Ontology · Knowledge Graph · Cluster</p>
+        </div>
+      </div>
+
+      <div class="auth-tabs" role="tablist">
+        <button class="auth-tab active" data-auth-mode="login" type="button">登录</button>
+        <button class="auth-tab" data-auth-mode="register" type="button">注册新租户</button>
+      </div>
+
+      <form id="auth-form" class="auth-form" autocomplete="on">
+        <div class="field">
+          <label for="auth-username">用户名</label>
+          <input id="auth-username" type="text" placeholder="3-64 位字母/数字/._@+-" required minlength="3" maxlength="64" />
+        </div>
+        <div class="field">
+          <label for="auth-password">密码</label>
+          <input id="auth-password" type="password" placeholder="至少8位，含大小写字母与数字" required />
+          <div id="password-rules" class="password-rules hidden">
+            <span data-rule="len">≥8 字符</span>
+            <span data-rule="upper">大写字母</span>
+            <span data-rule="lower">小写字母</span>
+            <span data-rule="digit">数字</span>
+          </div>
+        </div>
+        <div id="tenant-name-field" class="field hidden">
+          <label for="auth-tenant-name">租户/工作空间名称 <span class="muted">(可选)</span></label>
+          <input id="auth-tenant-name" type="text" placeholder="例如：研发知识库" maxlength="64" />
+        </div>
+        <div id="auth-error" class="inline-error hidden"></div>
+        <button id="auth-submit" class="btn btn-primary btn-full" type="submit">
+          <span class="btn-label">进入工作台</span>
+        </button>
+      </form>
+
+      <div class="auth-footer">
+        <a href="/docs" target="_blank" rel="noopener">OpenAPI /docs</a>
+        <span>·</span>
+        <a href="/metrics" target="_blank" rel="noopener">Prometheus /metrics</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- Main Workspace Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-top">
+        <div class="brand-compact">
+          <div class="brand-mark sm">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="5" r="2.5"></circle>
+              <circle cx="5" cy="18" r="2.5"></circle>
+              <circle cx="19" cy="18" r="2.5"></circle>
+              <path d="M10.5 7.2L6.3 15.6M13.5 7.2l4.2 8.4M7.5 18h9"></path>
+            </svg>
+          </div>
+          <div>
+            <div class="brand-title">BY_RAG_V2</div>
+            <div class="brand-ver">Unified GraphRAG v2.2</div>
+          </div>
+        </div>
+
+        <nav class="nav-list" aria-label="主导航">
+          <button class="nav-item active" data-view="chat" type="button">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+            </svg>
+            <span>智能问答</span>
+          </button>
+          <button class="nav-item" data-view="corpus" type="button">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
+              <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
+            </svg>
+            <span>知识库 & URL</span>
+            <span id="nav-corpus-badge" class="nav-badge">0</span>
+          </button>
+          <button class="nav-item" data-view="graph" type="button">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="18" cy="5" r="3"></circle>
+              <circle cx="6" cy="12" r="3"></circle>
+              <circle cx="18" cy="19" r="3"></circle>
+              <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"></line>
+              <line x1="15.41" y1="6.51" x2="8.59" y2="10.49"></line>
+            </svg>
+            <span>图谱 & 本体</span>
+          </button>
+          <button class="nav-item" data-view="system" type="button">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+            </svg>
+            <span>集群 & 监控</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="sidebar-bottom">
+        <div class="corpus-mini-card">
+          <div class="corpus-mini-row">
+            <span class="dot" id="corpus-status-dot"></span>
+            <span id="corpus-status-text">检查知识库状态...</span>
+          </div>
+          <div class="corpus-mini-meta" id="corpus-mini-meta">--</div>
+        </div>
+
+        <div class="user-card">
+          <div class="user-avatar" id="user-avatar">U</div>
+          <div class="user-info">
+            <div class="user-name" id="user-name">--</div>
+            <button class="tenant-pill" id="copy-tenant-btn" title="点击复制 Tenant ID" type="button">
+              <span id="user-tenant">--</span>
+            </button>
+          </div>
+          <div class="user-actions">
+            <button id="theme-toggle" class="icon-btn" title="切换明/暗主题" type="button">◐</button>
+            <button id="logout-btn" class="icon-btn" title="退出登录" type="button">⎋</button>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <!-- VIEW 1: Q&A WORKBENCH (Streaming + Parallel Hybrid Fan-out) -->
+      <section id="view-chat" class="view active">
+        <header class="view-header">
+          <div>
+            <h2>智能问答工作台</h2>
+            <p class="muted">Q2Q + 向量 + 双语 BM25 + RRF 融合 · 检索与本体图谱并行扇出 · 支持 SSE 流式首字加速</p>
+          </div>
+          <div class="header-actions">
+            <button id="clear-chat-btn" class="btn btn-ghost btn-sm" type="button">清空对话</button>
+            <a href="/docs" target="_blank" rel="noopener" class="btn btn-ghost btn-sm">API 文档</a>
+          </div>
+        </header>
+
+        <div id="chat-messages" class="chat-messages">
+          <div id="chat-empty-state" class="empty-state">
+            <div class="empty-icon">✦</div>
+            <h3>向你的知识库与本体图谱提问</h3>
+            <p class="muted">检索与知识图谱查询并行执行；流式模式下秒出证据片段与 RRF 通道标签，随后实时输出答案。</p>
+            <div id="suggested-questions" class="suggested-chips"></div>
+            <div id="empty-upload-cta" class="hidden" style="margin-top: 16px;">
+              <button class="btn btn-primary" data-goto-view="corpus" type="button">前往上传文档或抓取网页</button>
+            </div>
+          </div>
+        </div>
+
+        <form id="query-form" class="composer">
+          <div class="composer-controls">
+            <div class="mode-segment" role="radiogroup" aria-label="检索模式">
+              <button type="button" class="mode-btn active" data-qmode="auto" title="AI 自动根据问题决定最佳检索策略（推荐，无需手动配置）">✨ 智能</button>
+              <button type="button" class="mode-btn" data-qmode="fast" title="跳过图谱与精排，优先响应速度与缓存命中">⚡ 极速</button>
+              <button type="button" class="mode-btn" data-qmode="deep" title="全通道开启：混合检索 + 精排 + 知识图谱 + 忠实度验证">🔬 深度</button>
+            </div>
+            <span id="mode-summary-text" class="muted">AI 自动调度检索通道、精排与事实核验</span>
+            <button type="button" id="toggle-advanced-btn" class="btn btn-ghost btn-sm" style="margin-left:auto;padding:4px 10px;font-size:12px;">⚙ 高级</button>
+          </div>
+
+          <div id="composer-advanced" class="composer-advanced hidden">
+            <span class="pill pill-fixed" title="问题向量 + 文档向量始终启用">
+              <span class="dot dot-ok"></span> Q2Q + Vector
+            </span>
+            <label class="toggle-pill">
+              <input type="checkbox" id="opt-bm25" />
+              <span>BM25 关键词</span>
+            </label>
+            <label class="toggle-pill" title="使用 Jina Cross-Encoder 对粗排候选精排">
+              <input type="checkbox" id="opt-rerank" checked />
+              <span>Jina Rerank</span>
+            </label>
+            <label class="toggle-pill">
+              <input type="checkbox" id="opt-graph" />
+              <span>本体图谱增强</span>
+            </label>
+            <label class="toggle-pill" title="Nemotron Decision ~75ms 自动决策开启 BM25/图谱/精排">
+              <input type="checkbox" id="opt-autoroute" checked />
+              <span>Nemotron 路由</span>
+            </label>
+            <label class="toggle-pill" title="回答后用 Nemotron Decision 验证答案是否忠于检索证据">
+              <input type="checkbox" id="opt-grounded" checked />
+              <span>忠实度守卫</span>
+            </label>
+            <label class="toggle-pill" title="关闭可使用 L1/L2 分布式查询缓存">
+              <input type="checkbox" id="opt-stream" checked />
+              <span>SSE 流式</span>
+            </label>
+            <label class="select-pill">
+              <span>Top-K</span>
+              <select id="opt-topk">
+                <option value="3">3</option>
+                <option value="5" selected>5</option>
+                <option value="8">8</option>
+                <option value="12">12</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="composer-row">
+            <textarea id="query-input" rows="2" placeholder="直接输入你的问题（Enter 发送 · Shift+Enter 换行）" required></textarea>
+            <button id="query-send-btn" class="btn btn-primary send-btn" type="submit">
+              <span>发送</span>
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <!-- VIEW 2: KNOWLEDGE BASE & URL INGESTION -->
+      <section id="view-corpus" class="view">
+        <header class="view-header">
+          <div>
+            <h2>知识库 & 网页入库</h2>
+            <p class="muted">支持 .txt / .md / .pdf / .docx / .csv 与公网 URL 抓取 · 支持增量向量化与异步分布式任务</p>
+          </div>
+          <div class="header-actions">
+            <button id="refresh-corpus-btn" class="btn btn-ghost btn-sm" type="button">刷新状态</button>
+            <button id="clear-corpus-btn" class="btn btn-danger btn-sm" type="button">清空知识库</button>
+          </div>
+        </header>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">已索引文件</div>
+            <div class="kpi-value" id="kpi-files">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">文档分块 (Chunks)</div>
+            <div class="kpi-value" id="kpi-chunks">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Q2Q 预生成问题</div>
+            <div class="kpi-value" id="kpi-questions">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">BM25 索引</div>
+            <div class="kpi-value" id="kpi-bm25">未启用</div>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="panel">
+            <h3>上传文档构建索引</h3>
+            <div id="dropzone" class="dropzone" tabindex="0">
+              <input id="file-input" type="file" multiple accept=".txt,.md,.pdf,.docx,.csv" hidden />
+              <div class="dropzone-icon">⇧</div>
+              <div class="dropzone-title">拖拽文件到此处，或点击选择</div>
+              <div class="muted">支持 .txt · .md · .pdf · .docx · .csv（单文件 ≤ 30MB）</div>
+            </div>
+
+            <div id="selected-files-list" class="file-queue"></div>
+
+            <div class="form-grid">
+              <div class="field">
+                <label for="build-chunk-sizes">分块大小 Chunk Sizes</label>
+                <div class="chunk-presets">
+                  <button type="button" class="chip-btn" data-chunk="500">500</button>
+                  <button type="button" class="chip-btn" data-chunk="1000">1000</button>
+                  <button type="button" class="chip-btn" data-chunk="2000">2000</button>
+                  <button type="button" class="chip-btn" data-chunk="500,1500">多粒度 500,1500</button>
+                </div>
+                <input id="build-chunk-sizes" type="text" value="1000" />
+              </div>
+
+              <div class="checkbox-stack">
+                <label class="checkbox-row">
+                  <input type="checkbox" id="build-use-bm25" checked />
+                  <span>同时构建双语 BM25 索引（推荐）</span>
+                </label>
+                <label class="checkbox-row">
+                  <input type="checkbox" id="build-also-graph" />
+                  <span>同步按当前租户 Ontology 抽取知识图谱到 Neo4j</span>
+                </label>
+                <label class="checkbox-row">
+                  <input type="checkbox" id="build-async-mode" checked />
+                  <span>异步后台任务提交（不阻塞页面，多机模式由 Worker 集群消费）</span>
+                </label>
+              </div>
+            </div>
+
+            <button id="build-submit-btn" class="btn btn-primary btn-full" type="button" disabled>
+              开始构建 / 增量更新索引
+            </button>
+            <div id="build-result" class="result-box hidden"></div>
+
+            <hr class="divider" />
+
+            <h3>网页 URL 一键抓取入库</h3>
+            <form id="url-build-form" class="stack-form">
+              <input id="url-input" type="text" placeholder="https://example.com/article" required />
+              <label class="checkbox-row">
+                <input type="checkbox" id="url-also-graph" />
+                <span>同时按 Ontology 抽取网页知识图谱</span>
+              </label>
+              <button id="url-submit-btn" class="btn btn-ghost btn-sm" type="submit">抓取并入库</button>
+            </form>
+            <div id="url-result" class="result-box hidden"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h3>已索引文件列表</h3>
+              <button id="run-consistency-btn" class="btn btn-ghost btn-sm" type="button">一致性校验</button>
+            </div>
+            <div id="indexed-files-list" class="indexed-list">
+              <div class="muted">暂无已索引文件</div>
+            </div>
+            <div id="corpus-consistency-box" class="result-box hidden" style="margin-top: 14px;"></div>
+
+            <hr class="divider" />
+            <div class="panel-header">
+              <h3>最近后台任务</h3>
+              <button id="refresh-jobs-btn" class="btn btn-ghost btn-sm" type="button">刷新任务</button>
+            </div>
+            <div id="corpus-jobs-list" class="indexed-list">
+              <div class="muted">暂无后台任务</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: UNIFIED KNOWLEDGE GRAPH & ONTOLOGY STUDIO -->
+      <section id="view-graph" class="view">
+        <header class="view-header">
+          <div>
+            <h2>知识图谱 & Ontology 本体中心</h2>
+            <p class="muted">租户隔离全图探索 · 可定制领域本体与 Domain/Range 约束 · 实体智能去重合并 · 旧 Graphiti 数据迁移</p>
+          </div>
+          <div class="header-actions">
+            <span id="neo4j-badge" class="badge">Neo4j 检测中...</span>
+            <button id="refresh-graph-all-btn" class="btn btn-ghost btn-sm" type="button">刷新图谱</button>
+          </div>
+        </header>
+
+        <div class="sub-tabs" role="tablist">
+          <button class="sub-tab active" data-gtab="explore" type="button">全图探索</button>
+          <button class="sub-tab" data-gtab="ontology" type="button">Ontology 本体管理</button>
+          <button class="sub-tab" data-gtab="dedup" type="button">实体去重合并</button>
+          <button class="sub-tab" data-gtab="sources" type="button">来源管理 & 迁移</button>
+        </div>
+
+        <!-- Sub-pane A: Full Graph Exploration -->
+        <div id="gtab-explore" class="sub-pane active">
+          <div class="kpi-grid kpi-3">
+            <div class="kpi-card">
+              <div class="kpi-label">实体总数</div>
+              <div class="kpi-value" id="graph-kpi-entities">--</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">关系总数</div>
+              <div class="kpi-value" id="graph-kpi-relations">--</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">当前激活本体</div>
+              <div class="kpi-types" id="graph-kpi-types">--</div>
+            </div>
+          </div>
+
+          <div class="graph-workspace">
+            <div class="panel graph-controls-panel">
+              <h3>全图筛选</h3>
+              <div class="stack-form">
+                <select id="graph-filter-source">
+                  <option value="">全部文档来源</option>
+                </select>
+                <select id="graph-filter-type">
+                  <option value="">全部实体类型</option>
+                </select>
+                <div class="inline-form">
+                  <button id="load-full-graph-btn" class="btn btn-primary btn-sm" style="flex:1;" type="button">加载全图</button>
+                  <button id="reset-zoom-btn" class="btn btn-ghost btn-sm" type="button">重置视图</button>
+                </div>
+              </div>
+
+              <hr class="divider" />
+
+              <h3>实体检索（含别名）</h3>
+              <form id="graph-search-form" class="inline-form">
+                <input id="graph-search-input" type="text" placeholder="实体名 / 别名 / 描述..." required />
+                <button class="btn btn-primary btn-sm" type="submit">搜索</button>
+              </form>
+              <div id="graph-search-results" class="entity-results"></div>
+
+              <hr class="divider" />
+
+              <h3>最短路径</h3>
+              <form id="graph-path-form" class="stack-form">
+                <input id="path-from" type="text" placeholder="起始实体名" required />
+                <input id="path-to" type="text" placeholder="目标实体名" required />
+                <div class="inline-form">
+                  <select id="path-depth">
+                    <option value="2">2 跳</option>
+                    <option value="4" selected>4 跳</option>
+                    <option value="6">6 跳</option>
+                  </select>
+                  <button class="btn btn-primary btn-sm" type="submit">查找路径</button>
+                </div>
+              </form>
+              <div id="graph-path-result" class="result-box hidden"></div>
+
+              <hr class="divider" />
+
+              <h3>快速文本构图（Ontology 引导）</h3>
+              <form id="graph-build-text-form" class="stack-form">
+                <input id="graph-text-source" type="text" placeholder="来源标识" value="manual_note" />
+                <textarea id="graph-text-input" rows="3" placeholder="粘贴文本，按当前租户 Ontology 抽取实体、别名、属性与关系..." required></textarea>
+                <button id="graph-build-text-btn" class="btn btn-ghost btn-sm" type="submit">抽取并写入图谱</button>
+              </form>
+            </div>
+
+            <div class="panel graph-canvas-panel">
+              <div class="panel-header">
+                <h3 id="graph-canvas-title">交互式全图画布（滚轮缩放 · 拖拽平移 · 点击节点展开）</h3>
+                <div class="inline-controls">
+                  <label class="select-pill sm">
+                    <span>展开深度</span>
+                    <select id="graph-depth-select">
+                      <option value="1" selected>1 跳</option>
+                      <option value="2">2 跳</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+              <div class="svg-stage pannable" id="graph-svg-stage">
+                <div class="muted center-placeholder">点击「加载全图」或搜索实体以渲染交互式知识图谱</div>
+              </div>
+              <div id="graph-inspector" class="graph-inspector hidden"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sub-pane B: Ontology Manager -->
+        <div id="gtab-ontology" class="sub-pane">
+          <div class="panel" style="margin-bottom: 16px;">
+            <div class="panel-header">
+              <h3>领域 Ontology 预设模板（点击一键切换当前租户本体）</h3>
+              <button id="audit-ontology-btn" class="btn btn-primary btn-sm" type="button">运行图谱合规审计</button>
+            </div>
+            <div id="ontology-presets-grid" class="preset-grid"></div>
+            <div id="ontology-audit-box" class="result-box hidden"></div>
+          </div>
+
+          <div class="two-col">
+            <div class="panel">
+              <div class="panel-header">
+                <h3>当前本体 Schema 编辑器</h3>
+                <button id="save-ontology-btn" class="btn btn-primary btn-sm" type="button">校验并保存本体</button>
+              </div>
+              <div id="ontology-visual-summary"></div>
+              <textarea id="ontology-json-editor" class="json-editor"></textarea>
+            </div>
+
+            <div class="panel">
+              <h3>LLM 智能推荐领域本体</h3>
+              <p class="muted" style="margin-bottom: 10px;">粘贴一段你的业务样本文字，系统自动设计包含实体类型、属性、关系与 Domain/Range 约束的定制 Ontology，预览满意后直接点左侧保存即可生效。</p>
+              <form id="ontology-suggest-form" class="stack-form">
+                <input id="ontology-domain-hint" type="text" placeholder="领域提示（可选，如：医疗临床试验 / 供应链风控）" />
+                <textarea id="ontology-sample-text" rows="10" placeholder="粘贴 100~5000 字领域样本文本..." required minlength="20"></textarea>
+                <button id="ontology-suggest-btn" class="btn btn-primary btn-sm" type="submit">AI 生成推荐 Ontology</button>
+              </form>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sub-pane C: Entity Deduplication Center -->
+        <div id="gtab-dedup" class="sub-pane">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h3>实体去重与合并中心（零 N+1 · 严格租户隔离）</h3>
+                <p class="muted">综合精确归一化、Ontology 别名交集与保守中英文字符相似度，支持 LLM 复核与事务级无损合并</p>
+              </div>
+              <div class="inline-controls">
+                <label class="select-pill">
+                  <span>最低相似度</span>
+                  <select id="dedup-threshold">
+                    <option value="0.70">0.70（宽松）</option>
+                    <option value="0.78" selected>0.78（推荐）</option>
+                    <option value="0.88">0.88（严格）</option>
+                  </select>
+                </label>
+                <button id="dedup-scan-btn" class="btn btn-primary btn-sm" type="button">扫描重复候选</button>
+              </div>
+            </div>
+            <div id="dedup-results-list" style="margin-top: 12px;">
+              <div class="muted">点击右上角「扫描重复候选」开始检测当前租户图谱中的重复实体。</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sub-pane D: Graph Sources & Legacy Migration -->
+        <div id="gtab-sources" class="sub-pane">
+          <div class="two-col">
+            <div class="panel">
+              <div class="panel-header">
+                <h3>图谱文档来源管理</h3>
+                <button id="clear-graph-btn" class="btn btn-danger btn-sm" type="button">清空租户图谱</button>
+              </div>
+              <div id="graph-sources-list" class="indexed-list">
+                <div class="muted">加载中...</div>
+              </div>
+            </div>
+
+            <div class="panel">
+              <h3>旧版 Graphiti 数据一键迁移</h3>
+              <p class="muted" style="margin-bottom: 12px;">如果你之前使用 Graphiti 在 Neo4j 中建过图谱（<code>group_id</code> + <code>RELATES_TO</code>），可在此无损导入并按当前租户 Ontology 自动归一化。</p>
+              <form id="migrate-legacy-form" class="stack-form">
+                <input id="legacy-group-id" type="text" placeholder="旧 Graphiti group_id（默认留空字符串）" value="" />
+                <button id="migrate-legacy-btn" class="btn btn-primary btn-sm" type="submit">一键导入旧图谱数据</button>
+              </form>
+              <div id="migrate-legacy-result" class="result-box hidden"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: CLUSTER, PERFORMANCE METRICS & TENANT MEMBERS -->
+      <section id="view-system" class="view">
+        <header class="view-header">
+          <div>
+            <h2>集群拓扑、性能监控与租户成员</h2>
+            <p class="muted">多机水平扩展状态（L1/L2 缓存、Redis Worker 集群、FAISS HNSW）、实时指标与成员管理</p>
+          </div>
+          <div class="header-actions">
+            <button id="refresh-metrics-btn" class="btn btn-primary btn-sm" type="button">刷新全部状态</button>
+            <a href="/metrics" target="_blank" rel="noopener" class="btn btn-ghost btn-sm">Prometheus</a>
+          </div>
+        </header>
+
+        <div id="cluster-grid" class="kpi-grid"></div>
+        <div id="metrics-grid" class="kpi-grid"></div>
+
+        <div class="two-col" style="margin-top: 16px;">
+          <div class="panel">
+            <h3>租户成员管理</h3>
+            <p class="muted" id="tenant-header-meta">当前租户成员列表</p>
+            <div id="tenant-users-list" class="indexed-list" style="margin: 12px 0;"></div>
+            <hr class="divider" />
+            <h4 style="margin-bottom: 10px;">添加同租户成员</h4>
+            <form id="add-member-form" class="stack-form">
+              <input id="member-username" type="text" placeholder="新成员用户名 (3-64字符)" required minlength="3" />
+              <input id="member-password" type="password" placeholder="初始密码 (≥8位含大小写与数字)" required />
+              <button class="btn btn-primary btn-sm" type="submit">添加成员</button>
+            </form>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h3>数据一致性体检 & Worker 节点</h3>
+              <button id="sys-consistency-btn" class="btn btn-ghost btn-sm" type="button">运行一致性检测</button>
+            </div>
+            <div id="workers-list" class="indexed-list" style="margin-bottom: 12px;"></div>
+            <div id="sys-consistency-output" class="result-box">
+              点击「运行一致性检测」查看当前租户 FAISS 与 Pickle 校验报告。
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,93 @@
+# Multi-Node High-Performance Cluster Deployment for BY_RAG_V2
+#
+# Architecture:
+#   Client -> API Nodes (N stateless replicas, scale via --scale api=N)
+#          -> Redis (Shared L2 Query/Embedding Cache + Corpus Versioning + Job Queue)
+#          -> Worker Nodes (M dedicated Ingest/Q2Q/Graph workers, scale via --scale worker=M)
+#          -> Shared Storage Volume (or NFS/EFS across machines) + Neo4j Graph DB
+#
+# Usage:
+#   docker compose -f docker-compose.cluster.yml up -d --scale api=2 --scale worker=3
+
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "2gb", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  neo4j:
+    image: neo4j:5.26-community
+    ports:
+      - "7474:7474"
+      - "7687:7687"
+    environment:
+      - NEO4J_AUTH=${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:-password123}
+      - NEO4J_server_memory_heap_initial__size=1G
+      - NEO4J_server_memory_heap_max__size=4G
+      - NEO4J_server_memory_pagecache_size=2G
+    volumes:
+      - neo4j_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:7474 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+
+  api:
+    build: .
+    env_file:
+      - .env
+    environment:
+      - NODE_ROLE=api
+      - REDIS_URL=redis://redis:6379/0
+      - JOB_BACKEND=redis
+      - NEO4J_URI=bolt://neo4j:7687
+      - TENANT_DATA_ROOT=/shared/tenant_data
+      - AUTH_DB_PATH=/shared/auth/auth.db
+      - EMBEDDING_BATCH_SIZE=64
+      - EMBEDDING_MAX_WORKERS=4
+      - FAISS_HNSW_THRESHOLD=5000
+    ports:
+      - "8000-8009:8000"
+    volumes:
+      - shared_data:/shared
+    depends_on:
+      redis:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+
+  worker:
+    build: .
+    command: ["python", "worker.py"]
+    env_file:
+      - .env
+    environment:
+      - NODE_ROLE=worker
+      - REDIS_URL=redis://redis:6379/0
+      - JOB_BACKEND=redis
+      - NEO4J_URI=bolt://neo4j:7687
+      - TENANT_DATA_ROOT=/shared/tenant_data
+      - QUESTION_GEN_WORKERS=6
+      - EMBEDDING_BATCH_SIZE=64
+      - EMBEDDING_MAX_WORKERS=6
+    volumes:
+      - shared_data:/shared
+    depends_on:
+      redis:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+
+volumes:
+  redis_data:
+  neo4j_data:
+  shared_data:
