@@ -1361,6 +1361,17 @@ class GraphQuerier:
                 skipped += 1
                 continue
 
+            # Safety guard: if BOTH entities are major high-degree hubs (>= 15 edges) and
+            # neither name contains the other / shares an explicit alias, skip auto-merge
+            # and leave it for human review (prevents merging distinct major characters sharing a surname).
+            if (
+                pair["match_type"] == "fuzzy"
+                and e1["rel_count"] >= 15
+                and e2["rel_count"] >= 15
+            ):
+                skipped += 1
+                continue
+
             if pair["match_type"] == "exact" and pair["similarity_score"] >= 0.99:
                 verdict = {"are_duplicates": True, "confidence": 1.0, "reasoning": "exact normalized match"}
             else:

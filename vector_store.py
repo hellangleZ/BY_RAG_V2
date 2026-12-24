@@ -71,6 +71,7 @@ class QdrantVectorStore:
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["api-key"] = self.api_key
+            headers["Authorization"] = f"Bearer {self.api_key}"
         self._client = httpx.Client(base_url=self.url, headers=headers, timeout=timeout, trust_env=False)
         self._ensured: Dict[str, int] = {}
         self._lock = threading.Lock()

@@ -128,10 +128,11 @@ def check_groundedness(question: str, context: str, answer: str) -> Optional[dic
     if not is_decision_configured() or not answer or not context:
         return None
 
+    # Keep payload comfortably under Nemotron's 8192-token / 64KB request limit
     state = (
-        f"Question: {question[:600]}\n\n"
-        f"Retrieved Evidence:\n{context[:5000]}\n\n"
-        f"Generated Answer:\n{answer[:1500]}"
+        f"Question: {question[:500]}\n\n"
+        f"Retrieved Evidence:\n{context[:5500]}\n\n"
+        f"Generated Answer:\n{answer[:1600]}"
     )
     questions = {
         "groundedness": {
