@@ -632,6 +632,42 @@ input:focus, textarea:focus, select:focus {
 }
 .shortcut-hint { margin-left: auto; font-size: 11.5px; color: var(--muted); }
 
+.mode-segment {
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg-panel-2);
+  border: 1px solid var(--border);
+}
+.mode-btn {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 5px 12px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: 0.15s;
+}
+.mode-btn:hover { color: var(--text-strong); }
+.mode-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.composer-advanced {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 10px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  background: var(--bg-panel-2);
+  border: 1px solid var(--border);
+}
+
 .composer-row { display: flex; gap: 10px; align-items: flex-end; }
 .composer-row textarea { resize: none; min-height: 46px; max-height: 160px; }
 .send-btn { height: 46px; padding: 0 22px; flex-shrink: 0; }

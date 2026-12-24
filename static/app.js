@@ -7,6 +7,7 @@
     token: localStorage.getItem(TOKEN_KEY) || "",
     user: null,
     authMode: "login",
+    queryMode: "auto", // auto | fast | deep | custom
     corpusStats: null,
     selectedFiles: [],
     ontology: null,
@@ -233,8 +234,7 @@
         : "上传文档或抓取网页以启用检索";
 
       const bm25Input = $("#opt-bm25");
-      if (stats.bm25_available && !bm25Input.dataset.touched) bm25Input.checked = true;
-      else if (!stats.bm25_available) bm25Input.checked = false;
+      if (!stats.bm25_available) bm25Input.checked = false;
 
       $("#empty-upload-cta").classList.toggle("hidden", stats.ready);
 
@@ -497,16 +497,54 @@
     }
   }
 
+  function applyQueryMode(mode) {
+    state.queryMode = mode;
+    $$(".mode-btn").forEach((b) => b.classList.toggle("active", b.dataset.qmode === mode));
+    const summaryEl = $("#mode-summary-text");
+    if (mode === "auto") {
+      // Let Nemotron Decision truly decide BM25 / Rerank / Graph dynamically
+      $("#opt-bm25").checked = false;
+      $("#opt-graph").checked = false;
+      $("#opt-rerank").checked = true;
+      $("#opt-autoroute").checked = true;
+      $("#opt-grounded").checked = true;
+      $("#opt-stream").checked = true;
+      $("#opt-topk").value = "5";
+      summaryEl.textContent = "AI 自动调度检索通道、精排与事实核验（无需手动配置）";
+    } else if (mode === "fast") {
+      $("#opt-bm25").checked = false;
+      $("#opt-graph").checked = false;
+      $("#opt-rerank").checked = false;
+      $("#opt-autoroute").checked = false;
+      $("#opt-grounded").checked = false;
+      $("#opt-stream").checked = false;
+      $("#opt-topk").value = "3";
+      summaryEl.textContent = "优先响应速度与两级缓存命中，适合快速查询";
+    } else if (mode === "deep") {
+      $("#opt-bm25").checked = Boolean(state.corpusStats?.bm25_available);
+      $("#opt-graph").checked = true;
+      $("#opt-rerank").checked = true;
+      $("#opt-autoroute").checked = false;
+      $("#opt-grounded").checked = true;
+      $("#opt-stream").checked = true;
+      $("#opt-topk").value = "8";
+      summaryEl.textContent = "全通道最高精度：Q2Q + 向量 + BM25 + 精排 + 本体图谱 + 忠实度核验";
+    } else {
+      summaryEl.textContent = "自定义高级参数模式";
+    }
+  }
+
   async function submitQuery() {
     const input = $("#query-input");
     const question = input.value.trim();
     if (!question) return;
 
+    const isAuto = state.queryMode === "auto";
     const bodyObj = {
       question,
-      use_bm25: $("#opt-bm25").checked,
-      use_graph: $("#opt-graph").checked,
-      use_rerank: $("#opt-rerank").checked,
+      use_bm25: isAuto ? false : $("#opt-bm25").checked,
+      use_graph: isAuto ? false : $("#opt-graph").checked,
+      use_rerank: isAuto ? null : $("#opt-rerank").checked,
       auto_route: $("#opt-autoroute").checked,
       check_groundedness: $("#opt-grounded").checked,
       top_k: parseInt($("#opt-topk").value, 10) || 5,
@@ -539,7 +577,22 @@
   }
 
   function bindChat() {
-    $("#opt-bm25").addEventListener("change", (e) => { e.target.dataset.touched = "1"; });
+    applyQueryMode("auto");
+    $$(".mode-btn").forEach((btn) => {
+      btn.addEventListener("click", () => applyQueryMode(btn.dataset.qmode));
+    });
+    $("#toggle-advanced-btn").addEventListener("click", () => {
+      const panel = $("#composer-advanced");
+      const opening = panel.classList.toggle("hidden") === false;
+      $("#toggle-advanced-btn").textContent = opening ? "⚙ 收起高级" : "⚙ 高级";
+    });
+    ["#opt-bm25", "#opt-rerank", "#opt-graph", "#opt-autoroute", "#opt-grounded", "#opt-stream", "#opt-topk"].forEach((sel) => {
+      $(sel)?.addEventListener("change", () => {
+        state.queryMode = "custom";
+        $$(".mode-btn").forEach((b) => b.classList.remove("active"));
+        $("#mode-summary-text").textContent = "自定义高级参数模式";
+      });
+    });
     $("#query-form").addEventListener("submit", (e) => { e.preventDefault(); submitQuery(); });
     $("#query-input").addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submitQuery(); }

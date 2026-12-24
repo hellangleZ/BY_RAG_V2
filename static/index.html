@@ -172,6 +172,16 @@
 
         <form id="query-form" class="composer">
           <div class="composer-controls">
+            <div class="mode-segment" role="radiogroup" aria-label="检索模式">
+              <button type="button" class="mode-btn active" data-qmode="auto" title="AI 自动根据问题决定最佳检索策略（推荐，无需手动配置）">✨ 智能</button>
+              <button type="button" class="mode-btn" data-qmode="fast" title="跳过图谱与精排，优先响应速度与缓存命中">⚡ 极速</button>
+              <button type="button" class="mode-btn" data-qmode="deep" title="全通道开启：混合检索 + 精排 + 知识图谱 + 忠实度验证">🔬 深度</button>
+            </div>
+            <span id="mode-summary-text" class="muted">AI 自动调度检索通道、精排与事实核验</span>
+            <button type="button" id="toggle-advanced-btn" class="btn btn-ghost btn-sm" style="margin-left:auto;padding:4px 10px;font-size:12px;">⚙ 高级</button>
+          </div>
+
+          <div id="composer-advanced" class="composer-advanced hidden">
             <span class="pill pill-fixed" title="问题向量 + 文档向量始终启用">
               <span class="dot dot-ok"></span> Q2Q + Vector
             </span>
@@ -208,10 +218,10 @@
                 <option value="12">12</option>
               </select>
             </label>
-            <span class="shortcut-hint">Enter 发送 · Shift+Enter 换行</span>
           </div>
+
           <div class="composer-row">
-            <textarea id="query-input" rows="2" placeholder="输入你想查询的问题..." required></textarea>
+            <textarea id="query-input" rows="2" placeholder="直接输入你的问题（Enter 发送 · Shift+Enter 换行）" required></textarea>
             <button id="query-send-btn" class="btn btn-primary send-btn" type="submit">
               <span>发送</span>
             </button>
