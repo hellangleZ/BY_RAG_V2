@@ -163,11 +163,12 @@ def decide_entity_duplicate(entity1: dict, entity2: dict) -> Optional[dict]:
     if not is_decision_configured():
         return None
 
+    # Intentionally omit raw aliases so polluted aliases do not bias the decision
     state = (
         f"Entity A: name={entity1.get('name')}, type={entity1.get('type')}, "
-        f"aliases={entity1.get('aliases')}, desc={entity1.get('description')}\n"
+        f"desc={entity1.get('description')}\n"
         f"Entity B: name={entity2.get('name')}, type={entity2.get('type')}, "
-        f"aliases={entity2.get('aliases')}, desc={entity2.get('description')}"
+        f"desc={entity2.get('description')}"
     )
     questions = {
         "same_entity": {
@@ -189,9 +190,11 @@ def decide_entity_duplicate(entity1: dict, entity2: dict) -> Optional[dict]:
         if len(str(entity1.get("name", ""))) >= len(str(entity2.get("name", "")))
         else entity2.get("name", "")
     )
+    conf = round(float(d.get("confidence", 0.0)), 4)
+    # Nemotron confidence is the probability margin |p(yes)-p(no)|; require clear margin (>=0.55)
     return {
-        "are_duplicates": d.get("choice") == "yes",
-        "confidence": round(float(d.get("confidence", 0.0)), 4),
+        "are_duplicates": d.get("choice") == "yes" and conf >= 0.55,
+        "confidence": conf,
         "reasoning": f"NVIDIA Nemotron-3.5-Decision-8B 快速判定 ({data.get('ms', 0)}ms)",
         "suggested_name": suggested,
     }

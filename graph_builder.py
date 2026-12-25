@@ -1123,14 +1123,10 @@ class GraphQuerier:
 
     @staticmethod
     def confirm_duplicate_with_llm(entity1: dict, entity2: dict) -> dict:
-        """Confirm entity duplicate using Nemotron Decision (~75ms) when configured, else generative LLM."""
+        """Confirm entity duplicate using the primary generative LLM (accurate Chinese/domain semantics),
+        with fallback to Nemotron Decision or conservative lexical similarity when LLM is unavailable."""
         from azure_client import chat_completion, is_configured
         from decision_client import decide_entity_duplicate
-
-        # Ultra-fast 0-output-token path via NVIDIA Nemotron Decision
-        fast_verdict = decide_entity_duplicate(entity1, entity2)
-        if fast_verdict is not None:
-            return fast_verdict
 
         score, _ = compute_entity_similarity(
             entity1.get("name", ""),
@@ -1138,68 +1134,175 @@ class GraphQuerier:
             entity1.get("aliases"),
             entity2.get("aliases"),
         )
-        suggested_default = (
-            entity1.get("name", "")
-            if len(entity1.get("name", "")) >= len(entity2.get("name", ""))
-            else entity2.get("name", "")
-        )
+        c1, c2 = int(entity1.get("rel_count", 0)), int(entity2.get("rel_count", 0))
+        n1, n2 = str(entity1.get("name", "")), str(entity2.get("name", ""))
+        suggested_default = n1 if (c1, len(n1)) >= (c2, len(n2)) else n2
 
-        if not is_configured():
-            return {
-                "are_duplicates": score >= 0.92,
-                "confidence": score,
-                "reasoning": "Azure OpenAI 未配置，基于保守相似度阈值给出判定。",
-                "suggested_name": suggested_default,
-            }
-
-        prompt = f"""你是知识图谱实体对齐专家。请判断以下两个实体是否指向现实/文本中的同一对象。
+        if is_configured():
+            # Omit raw aliases so polluted aliases never cause circular confirmation
+            prompt = f"""你是知识图谱实体消歧专家。请严格根据【名称】和【描述】判断以下两个实体是否指代完全同一个真实个体/地点/事件/组织。
 
 实体 A：
-- 名称：{entity1.get('name')}
+- 名称：{n1}
 - 类型：{entity1.get('type', '未知')}
-- 别名：{', '.join(entity1.get('aliases') or []) or '无'}
-- 描述：{entity1.get('description') or '无'}
-- 关联边数：{entity1.get('rel_count', 0)}
+- 描述：{(entity1.get('description') or '无')[:240]}
+- 关联边数：{c1}
 
 实体 B：
-- 名称：{entity2.get('name')}
+- 名称：{n2}
 - 类型：{entity2.get('type', '未知')}
-- 别名：{', '.join(entity2.get('aliases') or []) or '无'}
-- 描述：{entity2.get('description') or '无'}
-- 关联边数：{entity2.get('rel_count', 0)}
+- 描述：{(entity2.get('description') or '无')[:240]}
+- 关联边数：{c2}
 
-字面相似度：{score:.2f}
+判定规则：
+1. 只有明确指代同一人/同一地点/同一事物（学名与乳名、绰号与本名、OCR错别字、同一实体的简称与全称）时，are_duplicates=true。
+2. 以下情况必须判为 false：不同人物（父子、婆媳、兄弟、夫妻、师徒、上下级）、相近但不同地名（村庄 vs 附近小镇、行政县 vs 河川）、母组织与下属分支（政党 vs 游击队、团 vs 营）、或描述矛盾/证据不足的泛称。
+3. 若为 true，suggested_name 优先保留更正式、无错别字且边数更高的名称。
 
 请仅返回合法 JSON：
 {{
   "are_duplicates": true/false,
   "confidence": 0.0-1.0,
-  "reasoning": "简明判断依据",
-  "suggested_name": "若合并，最规范的保留名称"
+  "reasoning": "简明中文判断依据",
+  "suggested_name": "{suggested_default}"
 }}"""
+            try:
+                raw = chat_completion(
+                    [{"role": "user", "content": prompt}],
+                    max_tokens=300,
+                    temperature=0.05,
+                    response_format={"type": "json_object"},
+                )
+                data = _parse_json_object(raw)
+                return {
+                    "are_duplicates": bool(data.get("are_duplicates", False)),
+                    "confidence": round(max(0.0, min(1.0, float(data.get("confidence", score)))), 4),
+                    "reasoning": str(data.get("reasoning") or ""),
+                    "suggested_name": str(data.get("suggested_name") or suggested_default),
+                }
+            except Exception as e:
+                logger.warning("LLM dedup confirmation failed, falling back: %s", e)
 
-        try:
-            raw = chat_completion(
-                [{"role": "user", "content": prompt}],
-                max_tokens=300,
-                temperature=0.1,
-                response_format={"type": "json_object"},
+        fast_verdict = decide_entity_duplicate(entity1, entity2)
+        if fast_verdict is not None:
+            return fast_verdict
+
+        return {
+            "are_duplicates": score >= 0.92,
+            "confidence": round(score, 4),
+            "reasoning": "LLM 未配置，基于保守相似度阈值给出判定。",
+            "suggested_name": suggested_default,
+        }
+
+    @classmethod
+    def confirm_duplicates_batch_with_llm(cls, pairs: List[dict], batch_size: int = 20) -> List[dict]:
+        """Batch-disambiguate candidate entity pairs in a single LLM call per batch for speed & accuracy."""
+        from azure_client import chat_completion, is_configured
+
+        if not pairs:
+            return []
+        if not is_configured():
+            return [cls.confirm_duplicate_with_llm(p["entity1"], p["entity2"]) for p in pairs]
+
+        verdicts: List[Optional[dict]] = [None] * len(pairs)
+        for start in range(0, len(pairs), batch_size):
+            chunk = pairs[start : start + batch_size]
+            items = []
+            for local_idx, pair in enumerate(chunk, 1):
+                e1, e2 = pair["entity1"], pair["entity2"]
+                items.append({
+                    "id": local_idx,
+                    "type": e1.get("type") or e2.get("type") or "Entity",
+                    "a": {
+                        "name": e1.get("name", ""),
+                        "rel_count": int(e1.get("rel_count", 0)),
+                        "desc": (e1.get("description") or "")[:180],
+                    },
+                    "b": {
+                        "name": e2.get("name", ""),
+                        "rel_count": int(e2.get("rel_count", 0)),
+                        "desc": (e2.get("description") or "")[:180],
+                    },
+                })
+
+            prompt = (
+                "你是知识图谱实体消歧专家。下面给出若干组同类型候选实体对。"
+                "请严格根据实体的【名称】和【描述】判断它们是否指代【完全同一个真实个体/地点/事件/组织】。\n"
+                "规则：\n"
+                "1. 只有明确指代同一人/同一地点/同一事物（学名与乳名、绰号与本名、OCR错别字、简称与全称）时，are_duplicates=true。\n"
+                "2. 以下必须判为 false：不同人物（父子、婆媳、兄弟、夫妻、师徒、上下级）、相近但不同地名（村庄 vs 附近小镇、行政县 vs 河川）、母组织与下属分支（政党 vs 游击队、团 vs 营）、描述矛盾或证据不足的泛称。\n"
+                "3. 若为 true，suggested_name 选最正式、无错别字且 rel_count 更高的规范名。\n"
+                '严格输出 JSON 数组，每个元素格式：{"id": 1, "are_duplicates": true/false, "confidence": 0.0~1.0, "suggested_name": "...", "reasoning": "简短中文理由"}\n\n'
+                f"候选列表：\n{json.dumps(items, ensure_ascii=False)}"
             )
-            data = _parse_json_object(raw)
-            return {
-                "are_duplicates": bool(data.get("are_duplicates", False)),
-                "confidence": float(data.get("confidence", score)),
-                "reasoning": str(data.get("reasoning") or ""),
-                "suggested_name": str(data.get("suggested_name") or suggested_default),
-            }
-        except Exception as e:
-            logger.warning("LLM dedup confirmation failed: %s", e)
-            return {
-                "are_duplicates": score >= 0.92,
-                "confidence": round(score * 0.85, 3),
-                "reasoning": f"LLM 调用失败，回退至相似度判断 ({score:.2f})",
-                "suggested_name": suggested_default,
-            }
+            parsed_map: Dict[int, dict] = {}
+            try:
+                raw = chat_completion(
+                    [
+                        {"role": "system", "content": "只输出合法 JSON 数组，不要输出 markdown 代码块或额外解释。"},
+                        {"role": "user", "content": prompt},
+                    ],
+                    max_tokens=max(1200, len(chunk) * 110),
+                    temperature=0.05,
+                )
+                text = (raw or "").strip()
+                if text.startswith("```"):
+                    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE | re.DOTALL).strip()
+                m = re.search(r"\[.*\]", text, flags=re.DOTALL)
+                arr = json.loads(m.group(0) if m else text)
+                if isinstance(arr, list):
+                    for item in arr:
+                        if isinstance(item, dict) and "id" in item:
+                            try:
+                                idx_key = int(item["id"])
+                            except (TypeError, ValueError):
+                                continue
+                            parsed_map[idx_key] = {
+                                "are_duplicates": bool(item.get("are_duplicates", False)),
+                                "confidence": round(max(0.0, min(1.0, float(item.get("confidence", 0.0)))), 4),
+                                "reasoning": str(item.get("reasoning") or item.get("reason") or ""),
+                                "suggested_name": str(item.get("suggested_name") or ""),
+                            }
+            except Exception as e:
+                logger.warning("Batch LLM dedup confirmation failed for slice %d..%d: %s", start, start + len(chunk), e)
+
+            for local_idx, pair in enumerate(chunk, 1):
+                global_idx = start + local_idx - 1
+                if local_idx in parsed_map:
+                    verdicts[global_idx] = parsed_map[local_idx]
+                else:
+                    verdicts[global_idx] = cls.confirm_duplicate_with_llm(pair["entity1"], pair["entity2"])
+
+        return [v for v in verdicts if v is not None]
+
+    def dismiss_false_alias(self, tenant_id: str, entity1_name: str, entity2_name: str) -> dict:
+        """Remove mutual false-positive alias entries between two distinct entities within a tenant."""
+        driver = self._get_driver()
+        with driver.session() as session:
+            rec = session.run(
+                """
+                OPTIONAL MATCH (a:Entity {tenant_id: $tid, name: $n1})
+                WITH a
+                FOREACH (_ IN CASE WHEN a IS NOT NULL AND $n2 IN COALESCE(a.aliases, []) THEN [1] ELSE [] END |
+                    SET a.aliases = [x IN COALESCE(a.aliases, []) WHERE x <> $n2]
+                )
+                WITH a
+                OPTIONAL MATCH (b:Entity {tenant_id: $tid, name: $n2})
+                FOREACH (_ IN CASE WHEN b IS NOT NULL AND $n1 IN COALESCE(b.aliases, []) THEN [1] ELSE [] END |
+                    SET b.aliases = [x IN COALESCE(b.aliases, []) WHERE x <> $n1]
+                )
+                RETURN a IS NOT NULL AS found_a, b IS NOT NULL AS found_b
+                """,
+                tid=tenant_id,
+                n1=entity1_name,
+                n2=entity2_name,
+            ).single()
+        return {
+            "success": bool(rec and (rec["found_a"] or rec["found_b"])),
+            "entity1": entity1_name,
+            "entity2": entity2_name,
+            "message": f"已确认「{entity1_name}」与「{entity2_name}」为不同实体，并清理相互误关联的别名。",
+        }
 
     def merge_entities(
         self,
@@ -1348,51 +1451,57 @@ class GraphQuerier:
         min_confidence: float = 0.85,
         max_merges: int = 120,
     ) -> dict:
-        """Automated post-ingestion entity resolution powered by Nemotron Decision.
-
-        Scans duplicate candidates, verifies each pair via ``confirm_duplicate_with_llm``
-        (which automatically routes to ~50ms Nemotron Decision when configured),
-        and atomically merges high-confidence duplicates within ``tenant_id``.
-        """
+        """Automated post-ingestion entity resolution with batch LLM semantic disambiguation
+        and automatic self-healing of confirmed false-positive aliases."""
         candidates = self.scan_duplicate_entities(
             tenant_id=tenant_id,
             min_similarity=min_similarity,
             max_results=max(max_merges * 2, 100),
         )
         merged_log = []
+        cleaned_aliases = []
         skipped = 0
         already_removed = set()
 
-        for pair in candidates:
+        llm_queue = []
+        pre_verdicts: Dict[int, dict] = {}
+        for idx, pair in enumerate(candidates):
+            e1, e2 = pair["entity1"], pair["entity2"]
+            n1, n2 = e1["name"], e2["name"]
+            if n1 == n2 or (e1.get("type") and e2.get("type") and e1["type"] != e2["type"]):
+                pre_verdicts[idx] = {"skip": True}
+                continue
+            if pair["match_type"] == "fuzzy" and e1["rel_count"] >= 15 and e2["rel_count"] >= 15:
+                pre_verdicts[idx] = {"skip": True}
+                continue
+            if pair["match_type"] == "exact" and pair["similarity_score"] >= 0.99:
+                pre_verdicts[idx] = {"are_duplicates": True, "confidence": 1.0, "reasoning": "exact normalized match"}
+            else:
+                llm_queue.append((idx, pair))
+
+        if llm_queue:
+            batch_verdicts = self.confirm_duplicates_batch_with_llm([p for _, p in llm_queue], batch_size=20)
+            for (idx, _), verdict in zip(llm_queue, batch_verdicts):
+                pre_verdicts[idx] = verdict
+
+        for idx, pair in enumerate(candidates):
             if len(merged_log) >= max_merges:
                 break
             e1, e2 = pair["entity1"], pair["entity2"]
             n1, n2 = e1["name"], e2["name"]
-            if n1 in already_removed or n2 in already_removed or n1 == n2:
+            if n1 in already_removed or n2 in already_removed:
                 continue
-            # Never merge entities of clearly incompatible types (e.g., Character vs Place/Event)
-            if e1.get("type") and e2.get("type") and e1["type"] != e2["type"]:
+
+            verdict = pre_verdicts.get(idx) or {"skip": True}
+            if verdict.get("skip"):
                 skipped += 1
                 continue
 
-            # Safety guard: if BOTH entities are major high-degree hubs (>= 15 edges) and
-            # neither name contains the other / shares an explicit alias, skip auto-merge
-            # and leave it for human review (prevents merging distinct major characters sharing a surname).
-            if (
-                pair["match_type"] == "fuzzy"
-                and e1["rel_count"] >= 15
-                and e2["rel_count"] >= 15
-            ):
-                skipped += 1
-                continue
-
-            if pair["match_type"] == "exact" and pair["similarity_score"] >= 0.99:
-                verdict = {"are_duplicates": True, "confidence": 1.0, "reasoning": "exact normalized match"}
-            else:
-                verdict = self.confirm_duplicate_with_llm(e1, e2)
-
-            if verdict.get("are_duplicates") and float(verdict.get("confidence", 0.0)) >= min_confidence:
-                # Keep the entity with higher degree (tie-break: longer canonical name)
+            conf = float(verdict.get("confidence", 0.0))
+            if verdict.get("are_duplicates") and conf >= min_confidence:
+                if e1["rel_count"] >= 20 and e2["rel_count"] >= 20 and conf < 0.95:
+                    skipped += 1
+                    continue
                 keep, drop = (e1, e2) if (e1["rel_count"], len(n1)) >= (e2["rel_count"], len(n2)) else (e2, e1)
                 res = self.merge_entities(
                     surviving_name=keep["name"],
@@ -1405,17 +1514,31 @@ class GraphQuerier:
                     merged_log.append({
                         "kept": keep["name"],
                         "merged": drop["name"],
-                        "confidence": round(float(verdict.get("confidence", 1.0)), 3),
+                        "confidence": round(conf, 3),
                         "rels_migrated": res.get("relationships_migrated", 0),
+                        "reasoning": str(verdict.get("reasoning") or ""),
                     })
             else:
+                if pair.get("match_type") == "alias" and not verdict.get("are_duplicates") and conf >= 0.85:
+                    try:
+                        self.dismiss_false_alias(tenant_id, n1, n2)
+                        cleaned_aliases.append({
+                            "entity1": n1,
+                            "entity2": n2,
+                            "confidence": round(conf, 3),
+                            "reasoning": str(verdict.get("reasoning") or ""),
+                        })
+                    except Exception as e:
+                        logger.warning("Failed to self-heal false alias %s <-> %s: %s", n1, n2, e)
                 skipped += 1
 
         return {
             "scanned_candidates": len(candidates),
             "merged_count": len(merged_log),
+            "cleaned_aliases_count": len(cleaned_aliases),
             "skipped_count": skipped,
             "merges": merged_log,
+            "cleaned_aliases": cleaned_aliases,
         }
 
     # --- Ontology Compliance Audit ----------------------------------------

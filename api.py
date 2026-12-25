@@ -244,6 +244,11 @@ class DedupMergeRequest(BaseModel):
     new_name: Optional[str] = None
 
 
+class DedupDismissRequest(BaseModel):
+    entity1_name: str = Field(..., min_length=1, max_length=256)
+    entity2_name: str = Field(..., min_length=1, max_length=256)
+
+
 class LegacyMigrateRequest(BaseModel):
     from_group_id: str = ""
 
@@ -1345,6 +1350,31 @@ async def merge_dedup_endpoint(
         error_id = _generate_error_id()
         logger.exception("[%s] Entity merge failed", error_id)
         raise _safe_error_response(500, error_id, "Entity merge failed")
+
+
+@app.post("/graph/dedup/dismiss", tags=["deduplication"])
+async def dismiss_dedup_alias_endpoint(
+    payload: DedupDismissRequest,
+    current_user: UserPublic = Depends(get_current_user),
+):
+    """Dismiss a false-positive duplicate candidate by removing polluted mutual aliases."""
+    from graph_builder import GraphQuerier
+
+    uri, user, pwd = _NEO4J_DEFAULTS()
+    try:
+        def _run():
+            with GraphQuerier(uri, user, pwd, tenant_id=current_user.tenant_id) as querier:
+                return querier.dismiss_false_alias(
+                    tenant_id=current_user.tenant_id,
+                    entity1_name=payload.entity1_name,
+                    entity2_name=payload.entity2_name,
+                )
+
+        return await asyncio.to_thread(_run)
+    except Exception:
+        error_id = _generate_error_id()
+        logger.exception("[%s] Dismiss false alias failed", error_id)
+        raise _safe_error_response(500, error_id, "Dismiss false alias failed")
 
 
 @app.post("/graph/dedup/auto-resolve", tags=["deduplication"])

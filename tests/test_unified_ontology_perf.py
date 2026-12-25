@@ -456,3 +456,77 @@ def test_contextual_section_chunking_and_qdrant_plugin(monkeypatch):
     # Ensure tenant_id filter is always enforced
     post_call = [c for c in calls if c[0] == "POST"][0]
     assert post_call[2]["filter"]["must"][0] == {"key": "tenant_id", "match": {"value": "t_alpha"}}
+
+
+def test_batch_llm_dedup_and_false_alias_self_healing(monkeypatch):
+    """Verify batch LLM disambiguation merges true duplicates (keeping higher-degree entity)
+    and auto-cleans confirmed false-positive aliases."""
+    import json
+    import azure_client
+    from graph_builder import GraphQuerier
+
+    monkeypatch.setattr(azure_client, "is_configured", lambda: True)
+
+    def fake_chat(messages, **kwargs):
+        return json.dumps([
+            {"id": 1, "are_duplicates": True, "confidence": 0.94, "suggested_name": "朱先生", "reasoning": "OCR错别字"},
+            {"id": 2, "are_duplicates": False, "confidence": 0.97, "suggested_name": "", "reasoning": "村庄与小镇不是同一地点"},
+        ], ensure_ascii=False)
+
+    monkeypatch.setattr(azure_client, "chat_completion", fake_chat)
+
+    gq = GraphQuerier.__new__(GraphQuerier)
+    candidates = [
+        {
+            "entity1": {"name": "朱先生", "type": "Character", "rel_count": 114, "description": "举人"},
+            "entity2": {"name": "朱失生", "type": "Character", "rel_count": 8, "description": "被称为朱先生"},
+            "similarity_score": 0.98,
+            "match_type": "alias",
+        },
+        {
+            "entity1": {"name": "白鹿村", "type": "Place", "rel_count": 150, "description": "村庄"},
+            "entity2": {"name": "白鹿镇", "type": "Place", "rel_count": 28, "description": "位于白鹿村西边的小镇"},
+            "similarity_score": 0.98,
+            "match_type": "alias",
+        },
+    ]
+    merged_calls = []
+    dismissed_calls = []
+
+    monkeypatch.setattr(gq, "scan_duplicate_entities", lambda **kw: candidates)
+    monkeypatch.setattr(
+        gq,
+        "merge_entities",
+        lambda surviving_name, merged_name, tenant_id, merge_description=True: (
+            merged_calls.append((surviving_name, merged_name)) or {"success": True, "relationships_migrated": 8}
+        ),
+    )
+    monkeypatch.setattr(
+        gq,
+        "dismiss_false_alias",
+        lambda tenant_id, n1, n2: dismissed_calls.append((n1, n2)) or {"success": True},
+    )
+
+    res = gq.auto_resolve_duplicates("tenant_test", min_similarity=0.78, min_confidence=0.85)
+    assert res["merged_count"] == 1
+    assert res["cleaned_aliases_count"] == 1
+    assert merged_calls == [("朱先生", "朱失生")]
+    assert dismissed_calls == [("白鹿村", "白鹿镇")]
+
+
+def test_decision_client_requires_clear_margin(monkeypatch):
+    """Low-margin Nemotron predictions (coin flips) must not return are_duplicates=True."""
+    import decision_client
+
+    monkeypatch.setattr(decision_client, "is_decision_configured", lambda: True)
+    monkeypatch.setattr(
+        decision_client,
+        "_post_decide",
+        lambda **kw: {"answers": {"same_entity": {"choice": "yes", "confidence": 0.27}}, "ms": 40},
+    )
+    v = decision_client.decide_entity_duplicate(
+        {"name": "白鹿村", "type": "Place", "description": "村庄"},
+        {"name": "白鹿镇", "type": "Place", "description": "小镇"},
+    )
+    assert v is not None
+    assert v["are_duplicates"] is False

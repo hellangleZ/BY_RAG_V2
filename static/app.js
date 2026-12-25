@@ -837,7 +837,8 @@
                 <span class="badge badge-ok mono">${(c.similarity_score * 100).toFixed(1)}%</span>
               </div>
               <div class="inline-form">
-                <button type="button" class="btn btn-ghost btn-sm" data-confirm-idx="${idx}">Nemotron 复核</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-confirm-idx="${idx}">AI 复核</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-dismiss-idx="${idx}" title="确认非同一实体并清理误关联的别名">非同一实体</button>
                 <button type="button" class="btn btn-primary btn-sm" data-merge-idx="${idx}">合并入「${escapeHtml(c.entity1.name)}」</button>
               </div>
             </div>
@@ -889,6 +890,26 @@
               out.classList.remove("hidden");
             } catch (err) { toast(err.message, "err"); }
             finally { btn.disabled = false; }
+          });
+        });
+
+        listEl.querySelectorAll("[data-dismiss-idx]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const i = Number(btn.dataset.dismissIdx);
+            const pair = candidates[i];
+            btn.disabled = true;
+            try {
+              const resD = await apiFetch("/graph/dedup/dismiss", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  entity1_name: pair.entity1.name,
+                  entity2_name: pair.entity2.name,
+                }),
+              });
+              toast(resD.message || "已标记为非同一实体并清理误报别名");
+              btn.closest(".dedup-card")?.remove();
+            } catch (err) { toast(err.message, "err"); btn.disabled = false; }
           });
         });
 
@@ -1095,27 +1116,28 @@
 
     $("#dedup-auto-btn").addEventListener("click", async () => {
       const threshold = $("#dedup-threshold").value || "0.78";
-      if (!confirm(`确定启动一键智能自动合并？\n系统将扫描相似度 ≥ ${threshold} 的同类型候选，经 Nemotron Decision 逐对复核（置信度 ≥ 85% 且非双高核心主角）后自动无损合并并迁边。`)) {
+      if (!confirm(`确定启动一键智能自动合并？\n系统将扫描相似度 ≥ ${threshold} 的同类型候选，由大模型批量深度语义仲裁：\n• 置信度 ≥ 85% 的真重复实体：自动无损合并并迁移全部出入边\n• 置信度 ≥ 85% 的误报别名对：自动清理污染别名，防止再次弹窗`)) {
         return;
       }
       const btn = $("#dedup-auto-btn");
       const summaryBox = $("#dedup-auto-summary");
       btn.disabled = true;
-      btn.textContent = "Nemotron 复核合并中...";
+      btn.textContent = "大模型批量仲裁中...";
       try {
         const res = await apiFetch(`/graph/dedup/auto-resolve?min_similarity=${threshold}&min_confidence=0.85&max_merges=100`, {
           method: "POST",
         });
         const merges = res.merges || [];
+        const cleaned = res.cleaned_aliases_count || 0;
         summaryBox.innerHTML = `
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-            <strong style="color:var(--text-strong);">自动去重完成：扫描 ${res.scanned_candidates} 对 · 已安全合并 ${res.merged_count} 对 · 保留/跳过 ${res.skipped_count} 对</strong>
-            <span class="badge badge-ok">Nemotron Verified</span>
+            <strong style="color:var(--text-strong);">自动去重完成：扫描 ${res.scanned_candidates} 对 · 安全合并 ${res.merged_count} 对 · 自愈清理误报别名 ${cleaned} 处 · 保留人工复核 ${Math.max(0, res.skipped_count - cleaned)} 对</strong>
+            <span class="badge badge-ok">LLM Semantic Verified</span>
           </div>
-          ${merges.length ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;">${merges.slice(0, 30).map((m) => `<span class="badge">${escapeHtml(m.kept)} ← ${escapeHtml(m.merged)} (${Math.round(m.confidence * 100)}%, +${m.rels_migrated}边)</span>`).join("")}</div>` : `<div class="muted" style="margin-top:6px;">当前图谱没有达到自动合并置信度（≥85%）的重复实体，非常干净。</div>`}
+          ${merges.length ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;">${merges.slice(0, 30).map((m) => `<span class="badge" title="${escapeHtml(m.reasoning || '')}">${escapeHtml(m.kept)} ← ${escapeHtml(m.merged)} (${Math.round(m.confidence * 100)}%, +${m.rels_migrated}边)</span>`).join("")}</div>` : `<div class="muted" style="margin-top:6px;">当前图谱没有达到自动合并置信度（≥85%）的重复实体，非常干净。</div>`}
         `;
         summaryBox.classList.remove("hidden");
-        toast(`一键自动合并完成：共合并 ${res.merged_count} 对重复实体`);
+        toast(`一键自动合并完成：合并 ${res.merged_count} 对，清理 ${cleaned} 处误报别名`);
         refreshGraphStats();
         await scanDedupCandidates();
       } catch (err) {
