@@ -1093,6 +1093,39 @@
 
     $("#dedup-scan-btn").addEventListener("click", scanDedupCandidates);
 
+    $("#dedup-auto-btn").addEventListener("click", async () => {
+      const threshold = $("#dedup-threshold").value || "0.78";
+      if (!confirm(`确定启动一键智能自动合并？\n系统将扫描相似度 ≥ ${threshold} 的同类型候选，经 Nemotron Decision 逐对复核（置信度 ≥ 85% 且非双高核心主角）后自动无损合并并迁边。`)) {
+        return;
+      }
+      const btn = $("#dedup-auto-btn");
+      const summaryBox = $("#dedup-auto-summary");
+      btn.disabled = true;
+      btn.textContent = "Nemotron 复核合并中...";
+      try {
+        const res = await apiFetch(`/graph/dedup/auto-resolve?min_similarity=${threshold}&min_confidence=0.85&max_merges=100`, {
+          method: "POST",
+        });
+        const merges = res.merges || [];
+        summaryBox.innerHTML = `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <strong style="color:var(--text-strong);">自动去重完成：扫描 ${res.scanned_candidates} 对 · 已安全合并 ${res.merged_count} 对 · 保留/跳过 ${res.skipped_count} 对</strong>
+            <span class="badge badge-ok">Nemotron Verified</span>
+          </div>
+          ${merges.length ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;">${merges.slice(0, 30).map((m) => `<span class="badge">${escapeHtml(m.kept)} ← ${escapeHtml(m.merged)} (${Math.round(m.confidence * 100)}%, +${m.rels_migrated}边)</span>`).join("")}</div>` : `<div class="muted" style="margin-top:6px;">当前图谱没有达到自动合并置信度（≥85%）的重复实体，非常干净。</div>`}
+        `;
+        summaryBox.classList.remove("hidden");
+        toast(`一键自动合并完成：共合并 ${res.merged_count} 对重复实体`);
+        refreshGraphStats();
+        await scanDedupCandidates();
+      } catch (err) {
+        toast(`自动合并失败: ${err.message}`, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "一键智能自动合并";
+      }
+    });
+
     $("#clear-graph-btn").addEventListener("click", async () => {
       if (!confirm("确定清空当前租户的全部图谱数据？")) return;
       try {

@@ -165,6 +165,13 @@ def test_entity_similarity_and_dedup_scan():
     assert kind_alias == "alias"
     assert score_alias >= 0.95
 
+    # Unrelated people who share generic role aliases ("老汉"/"阿公"/"俺爸") MUST NOT collide!
+    score_generic, kind_generic = compute_entity_similarity(
+        "白嘉轩", "朱先生", aliases1=["阿公", "老汉", "嘉轩"], aliases2=["阿公", "姐夫", "先生"]
+    )
+    assert kind_generic != "alias"
+    assert score_generic < 0.5
+
     # Conservative scoring avoids false positive on "国民" vs "国民革命"
     score_fp, _ = compute_entity_similarity("国民", "国民革命")
     assert score_fp < 0.78

@@ -31,7 +31,7 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
-from ontology import Ontology, load_tenant_ontology
+from ontology import Ontology, load_tenant_ontology, _GENERIC_ROLE_ALIASES
 
 load_dotenv()
 
@@ -180,12 +180,23 @@ def compute_entity_similarity(
     if k1 and k1 == k2:
         return 1.0, "exact"
 
-    # Check ontology-extracted aliases (e.g., "小娥" inside aliases of "田小娥")
-    set1 = {k1} | {_normalize_entity_key(a) for a in (aliases1 or []) if a}
-    set2 = {k2} | {_normalize_entity_key(a) for a in (aliases2 or []) if a}
-    set1.discard("")
-    set2.discard("")
-    if set1.intersection(set2):
+    # Direct canonical-name-in-alias check ONLY (never transitive alias-to-alias overlap,
+    # which falsely links unrelated people who both have generic role aliases like "老汉"/"阿公").
+    clean_aliases1 = {
+        _normalize_entity_key(a)
+        for a in (aliases1 or [])
+        if a and a.strip().casefold() not in _GENERIC_ROLE_ALIASES
+    }
+    clean_aliases2 = {
+        _normalize_entity_key(a)
+        for a in (aliases2 or [])
+        if a and a.strip().casefold() not in _GENERIC_ROLE_ALIASES
+    }
+    clean_aliases1.discard("")
+    clean_aliases2.discard("")
+    if (k1 not in _GENERIC_ROLE_ALIASES and k1 in clean_aliases2) or (
+        k2 not in _GENERIC_ROLE_ALIASES and k2 in clean_aliases1
+    ):
         return 0.98, "alias"
 
     c1, c2 = set(k1), set(k2)
@@ -1091,6 +1102,9 @@ class GraphQuerier:
         results: List[dict] = []
         for i, j in candidate_pairs:
             e1, e2 = entities[i], entities[j]
+            # Skip pairs of incompatible entity types (e.g. Character vs Place/Event)
+            if e1.get("type") and e2.get("type") and e1["type"] != e2["type"]:
+                continue
             score, match_type = compute_entity_similarity(
                 e1["name"], e2["name"], e1.get("aliases"), e2.get("aliases")
             )

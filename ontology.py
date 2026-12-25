@@ -33,6 +33,17 @@ _NOISE_ENTITY_NAMES = {
     "这里", "那里", "地方", "he", "she", "it", "they", "someone", "people", "man", "woman",
 }
 
+# Generic kinship / role / honorific terms that must NEVER be stored as entity aliases
+# (otherwise unrelated people sharing "老汉" / "阿公" / "俺爸" falsely collide in dedup).
+_GENERIC_ROLE_ALIASES = _NOISE_ENTITY_NAMES | {
+    "老汉", "阿公", "俺爸", "你爸", "我爸", "咱爸", "父亲", "家父", "先父", "令尊", "老子",
+    "母亲", "俺妈", "他妈", "老伴", "婆婆", "阿婆", "爷爷", "你爷", "奶奶", "媳妇", "女儿",
+    "姐夫", "大姐夫", "姑父", "姑夫", "大姑父", "大伯", "大哥", "二哥", "三哥", "老三", "小弟",
+    "兄弟", "大叔", "老叔", "侄儿", "侄子", "族长", "老族长", "先生", "老先生", "恩师",
+    "掌柜", "老掌柜", "东家", "主儿家", "长工", "村长", "保长", "县长", "团长", "营长",
+    "同志", "老板", "经理", "主任", "领导", "老师", "医生", "大夫", "掌门", "师傅", "徒弟",
+}
+
 
 @dataclass
 class EntityTypeDef:
@@ -235,8 +246,8 @@ class Ontology:
 
 规则：
 1. 只抽取文本明确支持的事实，不得臆造；
-2. 同一实体的不同称呼（如"小娥"与"田小娥"、"秉德老汉"与"白秉德"）统一到最完整规范名称，将其他称呼放入 `aliases`；
-3. **严禁抽取**代词（如"他/她/自己"）、泛指称呼（如"小女人/老人/众人/儿子"）或无具体所指的时间词（如"夜晚/次日/当时"）；
+2. 同一实体的不同专名（如"小娥"与"田小娥"、"鹿兆谦"与"黑娃"）统一到最完整规范名称，仅将**专属别称/学名/乳名/绰号**放入 `aliases`；
+3. **严禁**将代词（"他/她"）、泛指称呼或通用头衔/亲属称谓（如"老汉/阿公/俺爸/姐夫/先生/族长/掌柜/大哥/长工/小女人/夜晚"）作为实体名或 `aliases`；
 4. 关系的 `source` 与 `target` 必须符合对应关系的 Domain/Range 类型约束；
 5. 单个文本块聚焦最核心的 12~20 个重要实体和 15~30 条高价值关系，宁缺毋滥。"""
 
@@ -276,7 +287,7 @@ class Ontology:
                         a_str
                         and len(a_str) >= 2
                         and a_str != name
-                        and a_str.casefold() not in _NOISE_ENTITY_NAMES
+                        and a_str.casefold() not in _GENERIC_ROLE_ALIASES
                         and a_str not in aliases
                     ):
                         aliases.append(a_str)
