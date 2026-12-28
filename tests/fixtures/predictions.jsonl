@@ -1,0 +1,3 @@
+{"id":"one","answer":"上海 [1]。","source_documents":[{"id":"event#0"}],"refused":false,"latency_ms":50,"cost_usd":0.001,"total_tokens":100}
+{"id":"two","answer":"需要预约 [2]。门票免费 [1]。","source_documents":[{"id":"event#0"},{"id":"booking#0"}],"refused":false,"latency_ms":130,"cost_usd":0.003,"total_tokens":300}
+{"id":"unknown","answer":"资料不足。","source_documents":[],"refused":true,"latency_ms":40}

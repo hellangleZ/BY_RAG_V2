@@ -143,7 +143,6 @@ def test_query_success_passes_tenant(client, auth_headers):
     with patch("api.handle_query_pipeline", return_value=mock_resp) as mock_pipe:
         payload = {
             "question": "What is a test?",
-            "vectorizer_params": {"model_type": "local", "model_name": "m", "device": "cpu"},
             "use_bm25": False,
         }
         resp = client.post("/api/query", json=payload, headers=auth_headers)
@@ -156,7 +155,7 @@ def test_query_success_passes_tenant(client, auth_headers):
     mock_pipe.assert_called_once_with(
         tenant_id=tenant_id,
         user_query_text="What is a test?",
-        vectorizer_config=payload["vectorizer_params"],
+        vectorizer_config={"model_type": "local", "model_name": "", "device": "cpu"},
         use_bm25_flag=False,
         use_graph=False,
     )

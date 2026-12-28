@@ -12,9 +12,9 @@
 services:
   redis:
     image: redis:7-alpine
-    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "2gb", "--maxmemory-policy", "allkeys-lru"]
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "2gb", "--maxmemory-policy", "noeviction"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -26,10 +26,10 @@ services:
   neo4j:
     image: neo4j:5.26-community
     ports:
-      - "7474:7474"
-      - "7687:7687"
+      - "127.0.0.1:7474:7474"
+      - "127.0.0.1:7687:7687"
     environment:
-      - NEO4J_AUTH=${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:-password123}
+      - NEO4J_AUTH=${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:?Set NEO4J_PASSWORD in the server environment}
       - NEO4J_server_memory_heap_initial__size=1G
       - NEO4J_server_memory_heap_max__size=4G
       - NEO4J_server_memory_pagecache_size=2G
@@ -44,32 +44,38 @@ services:
   qdrant:
     image: qdrant/qdrant:v1.20.4
     ports:
-      - "6333:6333"
-      - "6334:6334"
+      - "127.0.0.1:6333:6333"
+      - "127.0.0.1:6334:6334"
     volumes:
       - qdrant_data:/qdrant/storage
     healthcheck:
-      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:6333/collections || exit 1"]
+      test:
+        - CMD
+        - bash
+        - -ec
+        - |
+          exec 3<>/dev/tcp/127.0.0.1/6333
+          printf 'GET /readyz HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3
+          grep -q 'HTTP/1.[01] 200' <&3
       interval: 5s
       timeout: 3s
       retries: 12
 
   api:
     build: .
+    command: ["uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "4"]
     env_file:
       - .env
     environment:
       - NODE_ROLE=api
-      - VECTOR_BACKEND=qdrant
       - QDRANT_URL=http://qdrant:6333
       - REDIS_URL=redis://redis:6379/0
       - JOB_BACKEND=redis
       - NEO4J_URI=bolt://neo4j:7687
       - TENANT_DATA_ROOT=/shared/tenant_data
+      - AUTH_SECRET_KEY=${AUTH_SECRET_KEY:?Set AUTH_SECRET_KEY in the server environment}
+      - PICKLE_HMAC_SECRET=${PICKLE_HMAC_SECRET:?Set PICKLE_HMAC_SECRET in the server environment}
       - AUTH_DB_PATH=/shared/auth/auth.db
-      - EMBEDDING_BATCH_SIZE=64
-      - EMBEDDING_MAX_WORKERS=4
-      - FAISS_HNSW_THRESHOLD=5000
     ports:
       - "8000-8009:8000"
     volumes:
@@ -89,15 +95,14 @@ services:
       - .env
     environment:
       - NODE_ROLE=worker
-      - VECTOR_BACKEND=qdrant
       - QDRANT_URL=http://qdrant:6333
       - REDIS_URL=redis://redis:6379/0
       - JOB_BACKEND=redis
       - NEO4J_URI=bolt://neo4j:7687
       - TENANT_DATA_ROOT=/shared/tenant_data
+      - AUTH_SECRET_KEY=${AUTH_SECRET_KEY:?Set AUTH_SECRET_KEY in the server environment}
+      - PICKLE_HMAC_SECRET=${PICKLE_HMAC_SECRET:?Set PICKLE_HMAC_SECRET in the server environment}
       - QUESTION_GEN_WORKERS=8
-      - EMBEDDING_BATCH_SIZE=64
-      - EMBEDDING_MAX_WORKERS=6
     volumes:
       - shared_data:/shared
     depends_on:

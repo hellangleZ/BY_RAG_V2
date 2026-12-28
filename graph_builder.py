@@ -17,6 +17,7 @@ Graphiti) with production graph governance capabilities:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -31,6 +32,7 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
+import graph_store
 from ontology import Ontology, load_tenant_ontology, _GENERIC_ROLE_ALIASES
 
 load_dotenv()
@@ -68,11 +70,15 @@ def get_shared_neo4j_driver(uri: str, user: str, password: str):
                 connection_timeout=conn_timeout,
             )
             _DRIVER_POOL[key] = driver
-            logger.info("Initialized shared Neo4j driver pool for %s (pool=%d)", uri, max_pool)
+            logger.info("Initialized shared Neo4j driver pool (pool=%d)", max_pool)
 
         if key not in _INDEXES_ENSURED:
             try:
                 with driver.session() as session:
+                    session.run(
+                        "CREATE CONSTRAINT byrag_graph_tenant IF NOT EXISTS "
+                        "FOR (g:ByragGraph) REQUIRE g.tenant_id IS UNIQUE"
+                    ).consume()
                     session.run(
                         "CREATE INDEX entity_tenant_name_idx IF NOT EXISTS "
                         "FOR (e:Entity) ON (e.tenant_id, e.name)"
@@ -113,7 +119,7 @@ def is_neo4j_reachable(
         with socket.create_connection((host, port), timeout=timeout_seconds):
             return True, None
     except Exception as exc:
-        return False, str(exc)
+        return False, type(exc).__name__
 
 
 # --- Validation & Utility Helpers -----------------------------------------
@@ -126,6 +132,31 @@ def _validate_depth(depth: int, max_allowed: int = _MAX_GRAPH_DEPTH) -> int:
     if val < 1 or val > max_allowed:
         raise ValueError(f"depth must be between 1 and {max_allowed}")
     return val
+
+
+def _dedup_verdict(item, suggested_name=""):
+    """Only accept an explicit boolean and a finite, bounded confidence."""
+    if not isinstance(item, dict) or type(item.get("are_duplicates")) is not bool:
+        raise ValueError("Expected a boolean duplicate decision.")
+    confidence = item.get("confidence")
+    if type(confidence) not in (float, int) or not 0 <= confidence <= 1:
+        raise ValueError("Expected a confidence score between zero and one.")
+    return {
+        "are_duplicates": item["are_duplicates"],
+        "confidence": confidence,
+        "reasoning": str(item.get("reasoning") or item.get("reason") or ""),
+        "suggested_name": str(item.get("suggested_name") or suggested_name),
+    }
+
+
+def _inconclusive(suggested_name=""):
+    return {
+        "skip": True,
+        "are_duplicates": False,
+        "confidence": 0.0,
+        "reasoning": "未获得有效的模型判定，请人工复核。",
+        "suggested_name": suggested_name,
+    }
 
 
 def _parse_json_object(raw: str) -> dict:
@@ -267,6 +298,7 @@ class ExtractionResult:
     source: str = ""
     warnings: List[str] = field(default_factory=list)
     error: Optional[str] = None
+    source_version: str = ""
 
 
 @dataclass
@@ -282,6 +314,12 @@ class GraphBuildResult:
     ontology_version: str = "2.0"
     ontology_warnings: List[str] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
+
+    @property
+    def status(self):
+        if not self.errors:
+            return "success"
+        return "failed" if len(self.errors) >= self.chunks_processed else "partial_success"
 
 
 @dataclass
@@ -301,7 +339,7 @@ class GraphBuilder:
         self,
         neo4j_uri: str = "bolt://localhost:7687",
         neo4j_user: str = "neo4j",
-        neo4j_password: str = "password",
+        neo4j_password: str = "",
         chunk_size: int = 4000,
         chunk_overlap: int = 200,
         max_concurrency: int = 4,
@@ -357,10 +395,9 @@ class GraphBuilder:
                 content = await asyncio.to_thread(
                     chat_completion,
                     [{"role": "user", "content": prompt}],
-                    4000,
-                    0.2,
-                    None,
-                    {"type": "json_object"},
+                    max_tokens=int(os.getenv("GRAPH_MAX_TOKENS", "4000")),
+                    temperature=0.2,
+                    response_format={"type": "json_object"},
                 )
                 data = _parse_json_object(content)
 
@@ -409,11 +446,11 @@ class GraphBuilder:
             except Exception as e:
                 last_err = e
                 if attempt < max_retries:
-                    logger.warning("Chunk %d attempt %d failed (%s); retrying...", chunk_index, attempt + 1, e)
+                    logger.warning("Chunk %d attempt %d failed (%s); retrying...", chunk_index, attempt + 1, type(e).__name__)
                     await asyncio.sleep(1.0)
                     continue
 
-        msg = f"Chunk {chunk_index}: extraction error after retries: {last_err}"
+        msg = f"Chunk {chunk_index}: extraction failed ({type(last_err).__name__})."
         logger.error(msg)
         return ExtractionResult(chunk_index=chunk_index, error=msg)
 
@@ -428,84 +465,8 @@ class GraphBuilder:
         if not result.entities and not result.relations:
             return 0, 0
 
-        driver = self._get_neo4j_driver()
-        entity_rows = [e.to_dict() for e in result.entities]
-        relation_rows = [r.to_dict() for r in result.relations]
         ont_tag = f"{ontology.name}:{ontology.version}" if ontology else "general:2.0"
-
-        with driver.session() as session:
-            if entity_rows:
-                session.run(
-                    """
-                    UNWIND $entities AS ent
-                    MERGE (e:Entity {tenant_id: $tenant_id, name: ent.name})
-                    ON CREATE SET
-                        e.type = ent.type,
-                        e.description = ent.description,
-                        e.aliases = ent.aliases,
-                        e.attributes_json = ent.attributes_json,
-                        e.source = $source,
-                        e.sources = [$source],
-                        e.ontology = $ont_tag,
-                        e.created_at = datetime()
-                    ON MATCH SET
-                        e.type = COALESCE(ent.type, e.type),
-                        e.description = CASE
-                            WHEN e.description IS NULL OR e.description = '' THEN ent.description
-                            ELSE e.description
-                        END,
-                        e.aliases = reduce(acc = COALESCE(e.aliases, []), a IN ent.aliases |
-                            CASE WHEN a IN acc THEN acc ELSE acc + a END
-                        ),
-                        e.attributes_json = CASE
-                            WHEN (e.attributes_json IS NULL OR e.attributes_json = '') AND ent.attributes_json <> ''
-                            THEN ent.attributes_json
-                            ELSE COALESCE(e.attributes_json, '')
-                        END,
-                        e.sources = CASE
-                            WHEN $source IN COALESCE(e.sources, []) THEN COALESCE(e.sources, [$source])
-                            ELSE COALESCE(e.sources, []) + $source
-                        END,
-                        e.ontology = $ont_tag
-                    """,
-                    entities=entity_rows,
-                    tenant_id=tenant_id,
-                    source=source,
-                    ont_tag=ont_tag,
-                )
-
-            if relation_rows:
-                session.run(
-                    """
-                    UNWIND $relations AS rel
-                    MERGE (a:Entity {tenant_id: $tenant_id, name: rel.source})
-                    ON CREATE SET a.type = 'Concept', a.description = '', a.aliases = [], a.source = $source, a.sources = [$source], a.ontology = $ont_tag, a.created_at = datetime()
-                    MERGE (b:Entity {tenant_id: $tenant_id, name: rel.target})
-                    ON CREATE SET b.type = 'Concept', b.description = '', b.aliases = [], b.source = $source, b.sources = [$source], b.ontology = $ont_tag, b.created_at = datetime()
-                    MERGE (a)-[r:RELATES {tenant_id: $tenant_id, type: rel.relation}]->(b)
-                    ON CREATE SET
-                        r.description = rel.description,
-                        r.confidence = rel.confidence,
-                        r.source = $source,
-                        r.ontology = $ont_tag,
-                        r.created_at = datetime()
-                    ON MATCH SET
-                        r.confidence = CASE
-                            WHEN rel.confidence > COALESCE(r.confidence, 0.0) THEN rel.confidence
-                            ELSE COALESCE(r.confidence, rel.confidence)
-                        END,
-                        r.description = CASE
-                            WHEN r.description IS NULL OR r.description = '' THEN rel.description
-                            ELSE r.description
-                        END
-                    """,
-                    relations=relation_rows,
-                    tenant_id=tenant_id,
-                    source=source,
-                    ont_tag=ont_tag,
-                )
-
-        return len(entity_rows), len(relation_rows)
+        return graph_store.write_chunk(self._get_neo4j_driver(), tenant_id, source, result, ont_tag)
 
     async def build_from_text(
         self,
@@ -552,7 +513,9 @@ class GraphBuilder:
         all_entities = set()
         all_relations = set()
 
+        source_version = hashlib.sha256(text.encode()).hexdigest()
         for extraction in extractions:
+            extraction.source_version = source_version
             if extraction.error:
                 result.errors.append(extraction.error)
             if extraction.warnings:
@@ -614,7 +577,7 @@ async def build_graph(
     source: str = "unknown",
     neo4j_uri: str = "bolt://localhost:7687",
     neo4j_user: str = "neo4j",
-    neo4j_password: str = "password",
+    neo4j_password: str = "",
     tenant_id: Optional[str] = None,
 ) -> GraphBuildResult:
     with GraphBuilder(
@@ -634,7 +597,7 @@ class GraphQuerier:
         self,
         neo4j_uri: str = "bolt://localhost:7687",
         neo4j_user: str = "neo4j",
-        neo4j_password: str = "password",
+        neo4j_password: str = "",
         tenant_id: Optional[str] = None,
     ):
         self.neo4j_uri = neo4j_uri
@@ -711,6 +674,47 @@ class GraphQuerier:
                 items.append(rec)
             return items
 
+    def context_for_query(self, query: str, keywords: List[str], tenant_id: str) -> GraphQueryResult:
+        """Rank full canonical mentions and aliases, then fetch bounded edges in one batch."""
+        if not tenant_id:
+            return GraphQueryResult()
+        with self._get_driver().session() as session:
+            rows = session.run("""
+                MATCH (e:Entity {tenant_id:$t})
+                WITH e, toLower(e.name) AS name,
+                     [a IN coalesce(e.aliases,[]) WHERE size(a)>1 | toLower(a)] AS aliases
+                WITH e, name, CASE
+                     WHEN size(name)>1 AND $q CONTAINS name THEN 0
+                     WHEN any(a IN aliases WHERE $q CONTAINS a) THEN 1
+                     WHEN any(k IN $keys WHERE name CONTAINS k OR any(a IN aliases WHERE a CONTAINS k)) THEN 2
+                     WHEN any(k IN $keys WHERE toLower(coalesce(e.description,'')) CONTAINS k) THEN 3
+                     ELSE 4 END AS priority
+                WHERE priority < 4
+                RETURN e.name AS name, coalesce(e.type,'Concept') AS type,
+                       coalesce(e.description,'') AS description, coalesce(e.aliases,[]) AS aliases,
+                       e.attributes_json AS attributes_json
+                ORDER BY priority ASC, size(e.name) DESC, e.name LIMIT 10
+                """, t=tenant_id, q=query.lower(), keys=[k.lower() for k in keywords[:6]])
+            entities = []
+            for row in rows:
+                item = dict(row)
+                item["attributes"] = _parse_attrs_json(item.pop("attributes_json", None))
+                entities.append(item)
+            if not entities:
+                return GraphQueryResult()
+            rows = session.run("""
+                UNWIND $names AS name
+                CALL (name) {
+                    MATCH (e:Entity {tenant_id:$t, name:name})-[r:RELATES]-(o:Entity {tenant_id:$t})
+                    RETURN r ORDER BY coalesce(r.confidence,0.85) DESC, r.type, o.name LIMIT 10
+                }
+                WITH DISTINCT r
+                RETURN startNode(r).name AS source, endNode(r).name AS target, r.type AS relation,
+                       coalesce(r.confidence,0.85) AS confidence, coalesce(r.sources,[r.source]) AS sources
+                ORDER BY confidence DESC, source, target, relation LIMIT 15
+                """, t=tenant_id, names=[item["name"] for item in entities])
+            return GraphQueryResult(entities=entities, relations=[dict(row) for row in rows])
+
     def get_entity_relations(
         self,
         entity_name: str,
@@ -776,7 +780,9 @@ class GraphQuerier:
                 MATCH path = shortestPath((a)-[:RELATES*1..{safe_depth}]-(b))
                 WHERE true {node_guard}
                 RETURN [n IN nodes(path) | {{name: n.name, type: COALESCE(n.type, 'Concept')}}] AS nodes,
-                       [r IN relationships(path) | {{type: r.type, desc: COALESCE(r.description, ''), confidence: COALESCE(r.confidence, 0.85)}}] AS rels
+                       [r IN relationships(path) | {{type: r.type,
+                         source: startNode(r).name, target: endNode(r).name,
+                         desc: COALESCE(r.description, ''), confidence: COALESCE(r.confidence, 0.85)}}] AS rels
                 LIMIT 1
                 """,
                 from_name=from_entity,
@@ -785,6 +791,8 @@ class GraphQuerier:
             )
             record = result.single()
             if record:
+                for index, edge in enumerate(record["rels"]):
+                    edge["direction"] = "forward" if edge["source"] == record["nodes"][index]["name"] else "reverse"
                 return GraphQueryResult(
                     paths=[{"nodes": record["nodes"], "relations": record["rels"]}]
                 )
@@ -886,6 +894,8 @@ class GraphQuerier:
             params["entity_type"] = entity_type
 
         where_clause = " AND ".join(filters)
+        edge_guard = "AND (r.source=$source OR $source IN coalesce(r.sources, []))" if source else ""
+
         driver = self._get_driver()
 
         with driver.session() as session:
@@ -894,7 +904,7 @@ class GraphQuerier:
                 MATCH (e:Entity)
                 WHERE {where_clause}
                 OPTIONAL MATCH (e)-[r:RELATES]-(other:Entity)
-                WHERE ({self._tenant_filter("other", tenant_id)[0]})
+                WHERE ({self._tenant_filter("other", tenant_id)[0]}) {edge_guard}
                 WITH e, count(r) AS degree
                 ORDER BY degree DESC, e.name ASC
                 LIMIT $limit
@@ -903,8 +913,8 @@ class GraphQuerier:
                        COALESCE(e.description, '') AS description,
                        COALESCE(e.aliases, []) AS aliases,
                        COALESCE(e.attributes_json, '') AS attributes_json,
-                       COALESCE(e.source, '') AS source,
-                       degree
+                       COALESCE(e.source, '') AS source, coalesce(e.sources,[e.source]) AS sources,
+                       e.evidence_json AS evidence_json, degree
                 """,
                 **params,
             )
@@ -913,7 +923,7 @@ class GraphQuerier:
             for rec in node_rows:
                 item = dict(rec)
                 item["attributes"] = _parse_attrs_json(item.pop("attributes_json", ""))
-                nodes.append(item)
+                nodes.append(graph_store.public_evidence(item, source))
                 node_names.append(item["name"])
 
             edges = []
@@ -924,19 +934,20 @@ class GraphQuerier:
                     f"""
                     MATCH (a:Entity)-[r:RELATES]->(b:Entity)
                     WHERE ({t_a}) AND ({t_b})
-                      AND a.name IN $names AND b.name IN $names
+                      AND a.name IN $names AND b.name IN $names {edge_guard}
                     RETURN a.name AS source,
                            b.name AS target,
                            r.type AS relation,
                            COALESCE(r.description, '') AS description,
-                           COALESCE(r.confidence, 0.85) AS confidence
+                           COALESCE(r.confidence, 0.85) AS confidence,
+                           coalesce(r.sources,[r.source]) AS sources, r.evidence_json AS evidence_json
                     LIMIT $edge_limit
                     """,
                     names=node_names,
                     edge_limit=safe_limit * 8,
-                    **extra,
+                    **params,
                 )
-                edges = [dict(rec) for rec in edge_rows]
+                edges = [graph_store.public_evidence(dict(rec), source, edge=True) for rec in edge_rows]
 
         return {
             "entities": nodes,
@@ -954,7 +965,9 @@ class GraphQuerier:
                 f"""
                 MATCH (e:Entity)
                 WHERE ({t_e})
-                WITH COALESCE(e.source, 'unknown') AS source, count(e) AS entity_count
+                UNWIND CASE WHEN size(coalesce(e.sources, [])) > 0 THEN e.sources
+                       ELSE [coalesce(e.source,'unknown')] END AS source
+                WITH source, count(DISTINCT e) AS entity_count
                 ORDER BY entity_count DESC, source ASC
                 RETURN source, entity_count
                 """,
@@ -963,58 +976,14 @@ class GraphQuerier:
             return [dict(r) for r in rows]
 
     def delete_source(self, source: str, tenant_id: Optional[str] = None) -> dict:
-        """Delete relations & orphan entities belonging exclusively to ``source``."""
-        t_a, extra = self._tenant_filter("a", tenant_id)
-        t_e, _ = self._tenant_filter("e", tenant_id)
-        driver = self._get_driver()
-        with driver.session() as session:
-            rel_res = session.run(
-                f"""
-                MATCH (a:Entity)-[r:RELATES]->(:Entity)
-                WHERE ({t_a}) AND r.source = $source
-                DELETE r
-                RETURN count(r) AS deleted_relations
-                """,
-                source=source,
-                **extra,
-            ).single()
-            deleted_rels = rel_res["deleted_relations"] if rel_res else 0
-
-            ent_res = session.run(
-                f"""
-                MATCH (e:Entity)
-                WHERE ({t_e}) AND e.source = $source
-                  AND NOT EXISTS {{ MATCH (e)-[:RELATES]-() }}
-                DETACH DELETE e
-                RETURN count(e) AS deleted_entities
-                """,
-                source=source,
-                **extra,
-            ).single()
-            deleted_ents = ent_res["deleted_entities"] if ent_res else 0
-
-        return {
-            "source": source,
-            "deleted_entities": deleted_ents,
-            "deleted_relations": deleted_rels,
-        }
+        """Withdraw one source and recompute facts from remaining evidence."""
+        return graph_store.remove_source(self._get_driver(), tenant_id or self.tenant_id, source)
 
     def clear_tenant_graph(self, tenant_id: str) -> dict:
-        """Delete all entities and relations belonging to ``tenant_id``."""
-        driver = self._get_driver()
-        with driver.session() as session:
-            res = session.run(
-                """
-                MATCH (e:Entity {tenant_id: $tenant_id})
-                WITH count(e) AS cnt
-                MATCH (n:Entity {tenant_id: $tenant_id})
-                DETACH DELETE n
-                RETURN cnt AS deleted_entities
-                """,
-                tenant_id=tenant_id,
-            ).single()
-            deleted = res["deleted_entities"] if res else 0
-        return {"tenant_id": tenant_id, "deleted_entities": deleted}
+        return graph_store.clear_graph(self._get_driver(), tenant_id)
+
+    def revision(self, tenant_id: str) -> str:
+        return graph_store.revision(self._get_driver(), tenant_id)
 
     def get_stats(self, tenant_id: Optional[str] = None) -> dict:
         """Get graph statistics scoped to the tenant."""
@@ -1077,19 +1046,28 @@ class GraphQuerier:
         if len(entities) < 2:
             return []
 
+        exact_buckets: Dict[str, List[int]] = {}
         char_buckets: Dict[str, List[int]] = {}
         for idx, ent in enumerate(entities):
             keys = [_normalize_entity_key(ent["name"])] + [
                 _normalize_entity_key(a) for a in (ent.get("aliases") or [])
+                if a and a.strip().casefold() not in _GENERIC_ROLE_ALIASES
             ]
             seen_chars = set()
-            for k in keys:
+            for k in dict.fromkeys(keys):
+                if k:
+                    exact_buckets.setdefault(k, []).append(idx)
                 for ch in k:
                     if ch not in seen_chars:
                         seen_chars.add(ch)
                         char_buckets.setdefault(ch, []).append(idx)
 
         candidate_pairs = set()
+        # Preserve exact name / alias matches even when all their characters are frequent.
+        for idx, ent in enumerate(entities):
+            for other in exact_buckets.get(_normalize_entity_key(ent["name"]), ()):
+                if idx != other:
+                    candidate_pairs.add((min(idx, other), max(idx, other)))
         for idxs in char_buckets.values():
             if len(idxs) > 250:
                 continue
@@ -1123,17 +1101,10 @@ class GraphQuerier:
 
     @staticmethod
     def confirm_duplicate_with_llm(entity1: dict, entity2: dict) -> dict:
-        """Confirm entity duplicate using the primary generative LLM (accurate Chinese/domain semantics),
-        with fallback to Nemotron Decision or conservative lexical similarity when LLM is unavailable."""
+        """Ask the configured model or decision service. Abstain on invalid results."""
         from azure_client import chat_completion, is_configured
         from decision_client import decide_entity_duplicate
 
-        score, _ = compute_entity_similarity(
-            entity1.get("name", ""),
-            entity2.get("name", ""),
-            entity1.get("aliases"),
-            entity2.get("aliases"),
-        )
         c1, c2 = int(entity1.get("rel_count", 0)), int(entity2.get("rel_count", 0))
         n1, n2 = str(entity1.get("name", "")), str(entity2.get("name", ""))
         suggested_default = n1 if (c1, len(n1)) >= (c2, len(n2)) else n2
@@ -1173,26 +1144,12 @@ class GraphQuerier:
                     temperature=0.05,
                     response_format={"type": "json_object"},
                 )
-                data = _parse_json_object(raw)
-                return {
-                    "are_duplicates": bool(data.get("are_duplicates", False)),
-                    "confidence": round(max(0.0, min(1.0, float(data.get("confidence", score)))), 4),
-                    "reasoning": str(data.get("reasoning") or ""),
-                    "suggested_name": str(data.get("suggested_name") or suggested_default),
-                }
-            except Exception as e:
-                logger.warning("LLM dedup confirmation failed, falling back: %s", e)
+                return _dedup_verdict(_parse_json_object(raw), suggested_default)
+            except Exception as exc:
+                logger.warning("LLM dedup confirmation unavailable (%s)", type(exc).__name__)
 
         fast_verdict = decide_entity_duplicate(entity1, entity2)
-        if fast_verdict is not None:
-            return fast_verdict
-
-        return {
-            "are_duplicates": score >= 0.92,
-            "confidence": round(score, 4),
-            "reasoning": "LLM 未配置，基于保守相似度阈值给出判定。",
-            "suggested_name": suggested_default,
-        }
+        return fast_verdict if fast_verdict is not None else _inconclusive(suggested_default)
 
     @classmethod
     def confirm_duplicates_batch_with_llm(cls, pairs: List[dict], batch_size: int = 20) -> List[dict]:
@@ -1252,17 +1209,18 @@ class GraphQuerier:
                 arr = json.loads(m.group(0) if m else text)
                 if isinstance(arr, list):
                     for item in arr:
-                        if isinstance(item, dict) and "id" in item:
-                            try:
-                                idx_key = int(item["id"])
-                            except (TypeError, ValueError):
-                                continue
-                            parsed_map[idx_key] = {
-                                "are_duplicates": bool(item.get("are_duplicates", False)),
-                                "confidence": round(max(0.0, min(1.0, float(item.get("confidence", 0.0)))), 4),
-                                "reasoning": str(item.get("reasoning") or item.get("reason") or ""),
-                                "suggested_name": str(item.get("suggested_name") or ""),
-                            }
+                        if not isinstance(item, dict) or type(item.get("id")) is not int:
+                            continue
+                        idx_key = item["id"]
+                        if not 1 <= idx_key <= len(chunk):
+                            continue
+                        if idx_key in parsed_map:
+                            parsed_map[idx_key] = _inconclusive()
+                            continue
+                        try:
+                            parsed_map[idx_key] = _dedup_verdict(item)
+                        except ValueError:
+                            parsed_map[idx_key] = _inconclusive()
             except Exception as e:
                 logger.warning("Batch LLM dedup confirmation failed for slice %d..%d: %s", start, start + len(chunk), e)
 
@@ -1276,173 +1234,18 @@ class GraphQuerier:
         return [v for v in verdicts if v is not None]
 
     def dismiss_false_alias(self, tenant_id: str, entity1_name: str, entity2_name: str) -> dict:
-        """Remove mutual false-positive alias entries between two distinct entities within a tenant."""
-        driver = self._get_driver()
-        with driver.session() as session:
-            rec = session.run(
-                """
-                OPTIONAL MATCH (a:Entity {tenant_id: $tid, name: $n1})
-                WITH a
-                FOREACH (_ IN CASE WHEN a IS NOT NULL AND $n2 IN COALESCE(a.aliases, []) THEN [1] ELSE [] END |
-                    SET a.aliases = [x IN COALESCE(a.aliases, []) WHERE x <> $n2]
-                )
-                WITH a
-                OPTIONAL MATCH (b:Entity {tenant_id: $tid, name: $n2})
-                FOREACH (_ IN CASE WHEN b IS NOT NULL AND $n1 IN COALESCE(b.aliases, []) THEN [1] ELSE [] END |
-                    SET b.aliases = [x IN COALESCE(b.aliases, []) WHERE x <> $n1]
-                )
-                RETURN a IS NOT NULL AS found_a, b IS NOT NULL AS found_b
-                """,
-                tid=tenant_id,
-                n1=entity1_name,
-                n2=entity2_name,
-            ).single()
-        return {
-            "success": bool(rec and (rec["found_a"] or rec["found_b"])),
-            "entity1": entity1_name,
-            "entity2": entity2_name,
-            "message": f"已确认「{entity1_name}」与「{entity2_name}」为不同实体，并清理相互误关联的别名。",
-        }
+        changed = graph_store.dismiss_alias(self._get_driver(), tenant_id, entity1_name, entity2_name)
+        return {"success": changed, "entity1": entity1_name, "entity2": entity2_name,
+                "message": "已移除相互误关联的别名。"}
 
-    def merge_entities(
-        self,
-        surviving_name: str,
-        merged_name: str,
-        tenant_id: str,
-        merge_description: bool = True,
-        new_name: Optional[str] = None,
-    ) -> dict:
-        """Atomically merge ``merged_name`` into ``surviving_name`` within ``tenant_id``."""
-        if not surviving_name or not merged_name:
-            raise ValueError("surviving_name and merged_name are required.")
-        if surviving_name == merged_name:
-            raise ValueError("Cannot merge an entity with itself.")
+    def merge_entities(self, surviving_name: str, merged_name: str, tenant_id: str,
+                       merge_description: bool = True, new_name: Optional[str] = None,
+                       preview: bool = False) -> dict:
+        return graph_store.merge(self._get_driver(), tenant_id, surviving_name, merged_name,
+                                 merge_description, new_name, preview)
 
-        driver = self._get_driver()
-
-        def _tx_merge(tx):
-            check = tx.run(
-                """
-                MATCH (s:Entity {tenant_id: $tenant_id, name: $survivor})
-                MATCH (m:Entity {tenant_id: $tenant_id, name: $merged})
-                RETURN s.name AS s_name, m.name AS m_name
-                """,
-                tenant_id=tenant_id,
-                survivor=surviving_name,
-                merged=merged_name,
-            ).single()
-            if not check:
-                return None
-
-            out_rec = tx.run(
-                """
-                MATCH (s:Entity {tenant_id: $tenant_id, name: $survivor})
-                MATCH (m:Entity {tenant_id: $tenant_id, name: $merged})-[r:RELATES]->(t:Entity {tenant_id: $tenant_id})
-                WHERE t.name <> $survivor
-                MERGE (s)-[nr:RELATES {tenant_id: $tenant_id, type: r.type}]->(t)
-                ON CREATE SET nr.description = r.description, nr.confidence = r.confidence, nr.source = r.source, nr.created_at = r.created_at
-                DELETE r
-                RETURN count(*) AS cnt
-                """,
-                tenant_id=tenant_id,
-                survivor=surviving_name,
-                merged=merged_name,
-            ).single()
-            out_migrated = out_rec["cnt"] if out_rec else 0
-
-            in_rec = tx.run(
-                """
-                MATCH (s:Entity {tenant_id: $tenant_id, name: $survivor})
-                MATCH (src:Entity {tenant_id: $tenant_id})-[r:RELATES]->(m:Entity {tenant_id: $tenant_id, name: $merged})
-                WHERE src.name <> $survivor
-                MERGE (src)-[nr:RELATES {tenant_id: $tenant_id, type: r.type}]->(s)
-                ON CREATE SET nr.description = r.description, nr.confidence = r.confidence, nr.source = r.source, nr.created_at = r.created_at
-                DELETE r
-                RETURN count(*) AS cnt
-                """,
-                tenant_id=tenant_id,
-                survivor=surviving_name,
-                merged=merged_name,
-            ).single()
-            in_migrated = in_rec["cnt"] if in_rec else 0
-
-            tx.run(
-                """
-                MATCH (s:Entity {tenant_id: $tenant_id, name: $survivor})
-                MATCH (m:Entity {tenant_id: $tenant_id, name: $merged})
-                SET s.aliases = reduce(
-                        acc = COALESCE(s.aliases, []),
-                        a IN (COALESCE(m.aliases, []) + [$merged]) |
-                        CASE WHEN a IN acc OR a = s.name THEN acc ELSE acc + a END
-                    ),
-                    s.description = CASE
-                        WHEN $merge_desc AND COALESCE(m.description, '') <> '' AND NOT COALESCE(s.description, '') CONTAINS m.description
-                        THEN CASE
-                            WHEN COALESCE(s.description, '') = '' THEN m.description
-                            ELSE s.description + '；' + m.description
-                        END
-                        ELSE COALESCE(s.description, '')
-                    END
-                """,
-                tenant_id=tenant_id,
-                survivor=surviving_name,
-                merged=merged_name,
-                merge_desc=bool(merge_description),
-            )
-
-            tx.run(
-                """
-                MATCH (m:Entity {tenant_id: $tenant_id, name: $merged})
-                DETACH DELETE m
-                """,
-                tenant_id=tenant_id,
-                merged=merged_name,
-            )
-
-            final_name = surviving_name
-            if new_name and new_name.strip() and new_name.strip() != surviving_name:
-                target_name = new_name.strip()
-                collision = tx.run(
-                    "MATCH (e:Entity {tenant_id: $tenant_id, name: $name}) RETURN e LIMIT 1",
-                    tenant_id=tenant_id,
-                    name=target_name,
-                ).single()
-                if not collision:
-                    tx.run(
-                        """
-                        MATCH (s:Entity {tenant_id: $tenant_id, name: $old_name})
-                        SET s.aliases = CASE
-                                WHEN $old_name IN COALESCE(s.aliases, []) THEN s.aliases
-                                ELSE COALESCE(s.aliases, []) + $old_name
-                            END,
-                            s.name = $new_name
-                        """,
-                        tenant_id=tenant_id,
-                        old_name=surviving_name,
-                        new_name=target_name,
-                    )
-                    final_name = target_name
-
-            return {
-                "success": True,
-                "surviving_name": final_name,
-                "merged_name": merged_name,
-                "relationships_migrated": out_migrated + in_migrated,
-                "message": f"成功将 '{merged_name}' 合并入 '{final_name}'，迁移了 {out_migrated + in_migrated} 条关系。",
-            }
-
-        with driver.session() as session:
-            result = session.execute_write(_tx_merge)
-
-        if result is None:
-            return {
-                "success": False,
-                "surviving_name": surviving_name,
-                "merged_name": merged_name,
-                "relationships_migrated": 0,
-                "message": "未找到指定实体（或实体不属于当前租户）。",
-            }
-        return result
+    def undo_merge(self, tenant_id: str, undo_id: str) -> dict:
+        return graph_store.undo_merge(self._get_driver(), tenant_id, undo_id)
 
     def auto_resolve_duplicates(
         self,
@@ -1474,17 +1277,19 @@ class GraphQuerier:
             if pair["match_type"] == "fuzzy" and e1["rel_count"] >= 15 and e2["rel_count"] >= 15:
                 pre_verdicts[idx] = {"skip": True}
                 continue
-            if pair["match_type"] == "exact" and pair["similarity_score"] >= 0.99:
-                pre_verdicts[idx] = {"are_duplicates": True, "confidence": 1.0, "reasoning": "exact normalized match"}
-            else:
-                llm_queue.append((idx, pair))
+            llm_queue.append((idx, pair))
 
         if llm_queue:
             batch_verdicts = self.confirm_duplicates_batch_with_llm([p for _, p in llm_queue], batch_size=20)
             for (idx, _), verdict in zip(llm_queue, batch_verdicts):
                 pre_verdicts[idx] = verdict
 
-        for idx, pair in enumerate(candidates):
+        # Dismissing aliases is an independent edit that invalidates earlier undo snapshots.
+        # Apply it before this group of merges, preserving this group's reverse undo order.
+        ordered = sorted(enumerate(candidates), key=lambda row: bool(
+            (pre_verdicts.get(row[0]) or {}).get("are_duplicates")
+        ))
+        for idx, pair in ordered:
             if len(merged_log) >= max_merges:
                 break
             e1, e2 = pair["entity1"], pair["entity2"]
@@ -1516,6 +1321,7 @@ class GraphQuerier:
                         "merged": drop["name"],
                         "confidence": round(conf, 3),
                         "rels_migrated": res.get("relationships_migrated", 0),
+                        "undo_id": res.get("undo_id"),
                         "reasoning": str(verdict.get("reasoning") or ""),
                     })
             else:

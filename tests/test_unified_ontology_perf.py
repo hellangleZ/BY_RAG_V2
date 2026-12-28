@@ -242,11 +242,11 @@ def test_ontology_audit_detects_unmodeled_and_violations():
     assert report["compliance_score"] == 50.0
 
 
-# --- Performance: Tiered Cache, HNSW, Streaming SSE, Async Jobs & Cluster -
+# --- Performance: Tiered Cache, Qdrant, Streaming SSE, Async Jobs & Cluster -
 
-def test_tiered_cache_version_invalidation_and_hnsw_selection(monkeypatch):
+def test_tiered_cache_version_invalidation_and_qdrant_status(monkeypatch, qdrant_stub):
     from runtime_cache import TieredCache
-    import vectorizer
+    from vector_store import get_vector_store_info
 
     cache = TieredCache()
     v0 = cache.get_corpus_version("t1")
@@ -260,12 +260,10 @@ def test_tiered_cache_version_invalidation_and_hnsw_selection(monkeypatch):
     k1 = cache.make_query_key("t1", v1, "hello", True, False, 5)
     assert cache.get_query_result(k1) is None
 
-    # Adaptive FAISS HNSW threshold check
-    monkeypatch.setattr(vectorizer, "FAISS_HNSW_THRESHOLD", 4)
-    vecs = np.random.rand(5, 8).astype("float32")
-    indices = vectorizer.build_vector_db(vecs, vecs)
-    assert "HNSW" in type(indices["documents"]).__name__
-    assert indices["documents"].ntotal == 5
+    assert get_vector_store_info()["backend"] == "qdrant"
+    assert get_vector_store_info()["reachable"] is True
+    qdrant_stub.fail = "/collections"
+    assert get_vector_store_info()["reachable"] is False
 
 
 def test_streaming_sse_endpoint(client, auth_headers):
@@ -287,7 +285,7 @@ def test_streaming_sse_endpoint(client, auth_headers):
     assert "event: done" in body
 
 
-def test_async_build_job_and_cluster_status(client, auth_headers):
+def test_async_build_job_and_cluster_status(client, auth_headers, qdrant_stub):
     with patch(
         "core_logic.handle_document_processing_pipeline",
         return_value={"status": "Vector database built/updated successfully.", "total_documents": 2, "new_files_processed_count": 1},
@@ -334,13 +332,14 @@ def test_async_build_job_and_cluster_status(client, auth_headers):
 def test_openai_responses_api_parsing_and_streaming(monkeypatch):
     import azure_client
 
+    monkeypatch.setenv("LLM_REASONING_EFFORT", "low")
     # Verify non-stream payload builder & message extraction (skips reasoning item)
     payload = azure_client._messages_to_responses_payload(
         messages=[
             {"role": "system", "content": "Be concise."},
             {"role": "user", "content": "Hello"},
         ],
-        model="meta-models/Muse-Glimmer-1.5-30B",
+        model="test-deployment",
         max_tokens=300,
         temperature=0.3,
         response_format={"type": "json_object"},

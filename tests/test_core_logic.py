@@ -1,8 +1,7 @@
 """Tests for core_logic: tenant path isolation and the build/query pipeline.
 
-The embedding and retrieval layers are stubbed so these tests run without the
-sentence-transformers / Azure stack, while still exercising the real FAISS
-index build and the real per-tenant file IO.
+HTTP-level doubles replace external services. The snapshot, BM25 index,
+retrieval fusion and per-tenant file operations run in temporary directories.
 """
 
 import numpy as np
@@ -15,7 +14,7 @@ DIM = 8
 
 
 @pytest.fixture
-def tenant_root(tmp_path, monkeypatch):
+def tenant_root(tmp_path, monkeypatch, qdrant_stub):
     monkeypatch.setattr(core_logic, "TENANTS_ROOT", str(tmp_path / "tenant_data"))
     return tmp_path
 
@@ -26,8 +25,8 @@ def test_tenant_path_isolation(tenant_root):
     a = core_logic.get_tenant_paths("alpha")
     b = core_logic.get_tenant_paths("beta")
     assert a.tenant_dir != b.tenant_dir
-    assert "alpha" in a.index_questions
-    assert "beta" in b.index_questions
+    assert "alpha" in str(a.snapshot)
+    assert "beta" in str(b.snapshot)
 
 
 @pytest.mark.parametrize("bad", ["../evil", "a/b", "", "x" * 65, "..", "a b"])
@@ -74,12 +73,14 @@ def test_build_creates_tenant_files(tenant_root, monkeypatch, tmp_path):
     )
 
     assert "successfully" in result["status"].lower()
-    assert result["faiss_questions_count"] == result["total_questions"]
+    assert result["qdrant_questions_count"] == result["total_questions"]
     paths = core_logic.get_tenant_paths("alpha")
-    import os
-    assert os.path.exists(paths.index_questions)
-    assert os.path.exists(paths.index_documents)
-    assert os.path.exists(paths.bm25_model_file)
+    assert paths.snapshot.exists()
+    from corpus_store import load_snapshot
+    data = load_snapshot(paths)
+    assert data["questions"] and data["mapping"] and data["documents"]
+    assert data["bm25_model"] is not None
+    assert not list(paths.snapshot.parent.glob("*.index"))
 
 
 def test_query_after_build(tenant_root, monkeypatch, tmp_path):
@@ -209,15 +210,13 @@ def test_incremental_build_only_embeds_new_docs_and_keeps_duplicate_safe(tenant_
     )
     assert r2["incremental"] is True
     assert r2["total_documents"] == 2
-    assert r2["faiss_documents_count"] == 2
+    assert r2["qdrant_documents_count"] == 2
     assert embedded_doc_counts == [1, 1]
     assert embedded_q_counts == [1, 1]
 
 
-def test_q2q_and_bilingual_bm25_rrf_retrieval(monkeypatch):
+def test_q2q_and_bilingual_bm25_rrf_retrieval(monkeypatch, qdrant_stub):
     """Q2Q matches resolve into related_documents and Chinese BM25 matches accurately."""
-    import faiss
-    from rank_bm25 import BM25Okapi
     import retriever
 
     docs = [
@@ -228,11 +227,11 @@ def test_q2q_and_bilingual_bm25_rrf_retrieval(monkeypatch):
     mapping = {"白嘉轩有几个儿子？": "d_q2q", "What is astronomy?": "d_other"}
 
     # Craft vectors so Q2Q strongly matches d_q2q ([1,0,0,0]) while doc vector matches d_other!
-    idx_q = faiss.IndexFlatL2(4)
-    idx_q.add(np.array([[1, 0, 0, 0], [0, 1, 0, 0]], dtype="float32"))
-
-    idx_d = faiss.IndexFlatL2(4)
-    idx_d.add(np.array([[0, 0, 1, 0], [1, 0, 0, 0]], dtype="float32"))
+    store = qdrant_stub.store
+    q_vecs = np.array([[1, 0, 0, 0], [0, 1, 0, 0]], dtype="float32")
+    d_vecs = np.array([[0, 0, 1, 0], [1, 0, 0, 0]], dtype="float32")
+    store.upsert_questions("test", questions, mapping, q_vecs, batch_id="one")
+    store.upsert_documents("test", docs, d_vecs, batch_id="one")
 
     bm25 = retriever.build_bm25_model(docs)
     monkeypatch.setattr(
@@ -242,10 +241,7 @@ def test_q2q_and_bilingual_bm25_rrf_retrieval(monkeypatch):
 
     res = retriever.retrieve_documents(
         user_query="白嘉轩有几个儿子？",
-        index_questions=idx_q,
-        index_documents=idx_d,
-        questions=questions,
-        question_to_doc_mapping=mapping,
+        qdrant_store=store, tenant_id="test", batches=["one"],
         documents=docs,
         vectorizer_params={"model_type": "local"},
         bm25_model=bm25,

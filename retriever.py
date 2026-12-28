@@ -1,8 +1,10 @@
+import copy
 import logging
+import math
+from collections import Counter
 import re
-from typing import Dict, List, Optional
+from typing import Dict, List
 
-import faiss  # noqa: F401 - kept for callers expecting faiss importable here
 import numpy as np
 from rank_bm25 import BM25Okapi, BM25Plus  # noqa: F401
 
@@ -52,7 +54,32 @@ def build_bm25_model(documents: List[dict]):
     strictly positive for N=1..2 while keeping non-matching documents at 0.0.
     """
     tokenized_corpus = [tokenize_for_bm25(doc.get("text", "")) for doc in documents]
-    return BM25Plus(tokenized_corpus, delta=0.0)
+    model = BM25Plus(tokenized_corpus, delta=0.0)
+    model.avgdl = model.avgdl or 1.0
+    model.document_frequency = Counter(term for freqs in model.doc_freqs for term in freqs)
+    return model
+
+
+def merge_bm25_models(parts):
+    """Combine immutable BM25Plus postings. Recompute global statistics without re-tokenizing."""
+    if len(parts) == 1:
+        return parts[0]
+    result = copy.copy(parts[0])
+    result.doc_freqs = []
+    result.doc_len = []
+    df = Counter()
+    for part in parts:
+        result.doc_freqs.extend(part.doc_freqs)
+        result.doc_len.extend(part.doc_len)
+        if hasattr(part, "document_frequency"):
+            df.update(part.document_frequency)
+        else:
+            df.update(term for freqs in part.doc_freqs for term in freqs)
+    result.document_frequency = df
+    result.corpus_size = len(result.doc_len)
+    result.avgdl = sum(result.doc_len) / result.corpus_size or 1.0
+    result.idf = {term: math.log((result.corpus_size + 1) / count) for term, count in df.items()}
+    return result
 
 
 def _resolve_mapped_doc_ids(mapped) -> List[str]:
@@ -67,220 +94,126 @@ def _resolve_mapped_doc_ids(mapped) -> List[str]:
 
 
 def retrieve_documents(
-    user_query,
-    index_questions,
-    index_documents,
-    questions,
-    question_to_doc_mapping,
-    documents,
-    vectorizer_params,
-    bm25_model=None,
-    top_k: int = 5,
-    doc_by_id: Optional[Dict[str, dict]] = None,
-    qdrant_store=None,
-    tenant_id: Optional[str] = None,
+    user_query, documents, vectorizer_params, *, tenant_id, qdrant_store,
+    batches, bm25_model=None, top_k=5, doc_by_id=None,
 ):
-    """Retrieve relevant questions and documents using Hybrid Search + RRF.
+    """Fuse Qdrant question and passage hits with optional bilingual BM25."""
+    top_k = max(1, min(int(top_k or 5), 60))
+    channel_k = max(top_k, 5)
+    if doc_by_id is None:
+        doc_by_id = {doc["id"]: doc for doc in documents if isinstance(doc, dict) and "id" in doc}
 
-    Supports both local C++ FAISS indexes and remote Rust Qdrant collections
-    transparently, fusing up to three channels:
-      1. Question-to-Question vector similarity (doc2q2q) -> resolved to source chunks
-      2. Document-to-Document vector similarity
-      3. Bilingual BM25 lexical matching (when ``bm25_model`` is provided)
-    """
-    try:
-        top_k = max(1, min(int(top_k or 5), 20))
-        channel_k = max(top_k, 5)
+    results = {
+        "related_questions": [],
+        "related_documents": [],
+    }
 
-        if doc_by_id is None:
-            doc_by_id = {doc["id"]: doc for doc in documents if isinstance(doc, dict) and "id" in doc}
+    q2q_ranked: List[dict] = []
+    doc_vec_ranked: List[dict] = []
+    bm25_ranked: List[dict] = []
 
-        results = {
-            "related_questions": [],
-            "related_documents": [],
-        }
+    query_vector = vectorize_questions([user_query], **vectorizer_params)
+    seen_q2q_docs = set()
+    question_hits = qdrant_store.search_questions(
+        tenant_id, query_vector, limit=channel_k, batches=batches,
+    )
+    for q_hit in question_hits:
+        dist = float(q_hit["distance"])
+        for doc_id in _resolve_mapped_doc_ids(q_hit.get("doc_ids")):
+            doc = doc_by_id.get(doc_id)
+            if doc is None:
+                continue
+            results["related_questions"].append({
+                "question": q_hit["question"], "doc_id": doc_id, "distance": dist,
+            })
+            if doc_id not in seen_q2q_docs:
+                seen_q2q_docs.add(doc_id)
+                q2q_ranked.append({
+                    "doc_id": doc_id, "text": doc["text"], "source": doc.get("source"),
+                    "question_distance": dist, "distance": dist,
+                })
 
-        q2q_ranked: List[dict] = []
-        doc_vec_ranked: List[dict] = []
-        bm25_ranked: List[dict] = []
+    hits = qdrant_store.search_documents(
+        tenant_id, query_vector, limit=channel_k, batches=batches,
+    )
+    for hit in hits:
+        doc = doc_by_id.get(hit["doc_id"])
+        if doc is not None:
+            doc_vec_ranked.append({
+                "doc_id": doc["id"], "text": doc["text"],
+                "source": doc.get("source"), "distance": hit["distance"],
+            })
+    if documents and not doc_vec_ranked:
+        raise ValueError("Qdrant has no matching documents. Check corpus consistency and reindex.")
 
-        # --- Vector search channels: Rust Qdrant OR local C++ FAISS ---
-        if qdrant_store is not None and tenant_id:
-            query_vector = vectorize_questions([user_query], **vectorizer_params)
-            seen_q2q_docs = set()
-            for q_hit in qdrant_store.search_questions(tenant_id, query_vector, limit=channel_k):
-                q_text = q_hit["question"]
-                dist = float(q_hit["distance"])
-                for doc_id in _resolve_mapped_doc_ids(q_hit.get("doc_ids")):
-                    if doc_id.startswith("processed_"):
-                        continue
-                    results["related_questions"].append({
-                        "question": q_text,
-                        "doc_id": doc_id,
-                        "distance": dist,
+    # --- BM25 lexical search channel ---
+    if bm25_model is not None and documents:
+        logger.info("开始BM25检索...")
+        tokenized_query = tokenize_for_bm25(user_query)
+        if tokenized_query:
+            bm25_scores = np.asarray(bm25_model.get_scores(tokenized_query), dtype="float64")
+            k_b = min(channel_k, len(bm25_scores))
+            top_indices = np.argsort(bm25_scores)[-k_b:][::-1]
+
+            for idx in top_indices:
+                score = float(bm25_scores[idx])
+                # Ignore zero-score non-matches so irrelevant chunks aren't injected.
+                if score <= 0.0:
+                    continue
+                if 0 <= idx < len(documents):
+                    doc = documents[idx]
+                    bm25_ranked.append({
+                        "doc_id": doc["id"],
+                        "text": doc["text"],
+                        "source": doc.get("source"),
+                        "bm25_score": score,
                     })
-                    if doc_id not in seen_q2q_docs:
-                        doc = doc_by_id.get(doc_id)
-                        if doc is not None:
-                            seen_q2q_docs.add(doc_id)
-                            q2q_ranked.append({
-                                "doc_id": doc["id"],
-                                "text": doc["text"],
-                                "source": doc.get("source"),
-                                "question_distance": dist,
-                                "distance": dist,
-                            })
-
-            for d_hit in qdrant_store.search_documents(tenant_id, query_vector, limit=channel_k):
-                if d_hit.get("doc_id") and not str(d_hit["doc_id"]).startswith("processed_"):
-                    doc_vec_ranked.append(d_hit)
-
-        elif index_questions is not None or index_documents is not None:
-            query_vector = vectorize_questions([user_query], **vectorizer_params)
-
-            if index_questions is not None and index_questions.ntotal > 0:
-                expected_dim = index_questions.d
-                if query_vector.shape[1] != expected_dim:
-                    raise AssertionError(
-                        f"查询向量的维度 {query_vector.shape[1]} 不匹配 FAISS 索引的维度 {expected_dim}"
-                    )
-
-                k_q = min(channel_k, index_questions.ntotal)
-                D_q, I_q = index_questions.search(query_vector, k_q)
-
-                num_related_questions = sum(1 for idx in I_q[0] if idx >= 0)
-                logger.info("L2 向量检索找到的相关问题数量: %d", num_related_questions)
-
-                seen_q2q_docs = set()
-                for idx, distance in zip(I_q[0], D_q[0]):
-                    if 0 <= idx < len(questions):
-                        question = questions[idx]
-                        mapped_ids = _resolve_mapped_doc_ids(question_to_doc_mapping.get(question))
-                        for doc_id in mapped_ids:
-                            if doc_id.startswith("processed_"):
-                                continue
-                            results["related_questions"].append({
-                                "question": question,
-                                "doc_id": doc_id,
-                                "distance": float(distance),
-                            })
-                            # Resolve Q2Q hit into an actual candidate document for answer generation!
-                            if doc_id not in seen_q2q_docs:
-                                doc = doc_by_id.get(doc_id)
-                                if doc is not None:
-                                    seen_q2q_docs.add(doc_id)
-                                    q2q_ranked.append({
-                                        "doc_id": doc["id"],
-                                        "text": doc["text"],
-                                        "source": doc.get("source"),
-                                        "question_distance": float(distance),
-                                        "distance": float(distance),
-                                    })
-                    elif idx >= 0:
-                        logger.warning("问题索引超出范围: %s", idx)
-
-            if index_documents is not None and index_documents.ntotal > 0:
-                expected_dim = index_documents.d
-                if query_vector.shape[1] != expected_dim:
-                    raise AssertionError(
-                        f"查询向量的维度 {query_vector.shape[1]} 不匹配文档 FAISS 索引的维度 {expected_dim}"
-                    )
-
-                k_d = min(channel_k, index_documents.ntotal)
-                D_d, I_d = index_documents.search(query_vector, k_d)
-
-                num_related_documents = sum(1 for idx in I_d[0] if idx >= 0)
-                logger.info("L2 向量检索找到的相关文档数量: %d", num_related_documents)
-
-                for idx, distance in zip(I_d[0], D_d[0]):
-                    if 0 <= idx < len(documents):
-                        doc = documents[idx]
-                        if not doc["id"].startswith("processed_"):
-                            doc_vec_ranked.append({
-                                "doc_id": doc["id"],
-                                "text": doc["text"],
-                                "source": doc.get("source"),
-                                "distance": float(distance),
-                            })
-                    elif idx >= 0:
-                        logger.warning("文档索引超出范围: %s", idx)
-        else:
-            logger.info("未选择向量搜索，跳过向量检索。")
-
-        # --- BM25 lexical search channel ---
-        if bm25_model is not None and documents:
-            logger.info("开始BM25检索...")
-            tokenized_query = tokenize_for_bm25(user_query)
-            if tokenized_query:
-                bm25_scores = np.asarray(bm25_model.get_scores(tokenized_query), dtype="float64")
-                k_b = min(channel_k, len(bm25_scores))
-                top_indices = np.argsort(bm25_scores)[-k_b:][::-1]
-
-                for idx in top_indices:
-                    score = float(bm25_scores[idx])
-                    # Ignore zero-score non-matches so irrelevant chunks aren't injected.
-                    if score <= 0.0:
-                        continue
-                    if 0 <= idx < len(documents):
-                        doc = documents[idx]
-                        if not doc["id"].startswith("processed_"):
-                            bm25_ranked.append({
-                                "doc_id": doc["id"],
-                                "text": doc["text"],
-                                "source": doc.get("source"),
-                                "bm25_score": score,
-                            })
-                    else:
-                        logger.warning("BM25文档索引超出范围: %s", idx)
-
-        # --- Reciprocal Rank Fusion (RRF) across all active channels ---
-        fused: Dict[str, dict] = {}
-
-        def _accumulate(channel_items: List[dict], channel_name: str, weight: float = 1.0):
-            for rank, item in enumerate(channel_items, start=1):
-                doc_id = item["doc_id"]
-                contribution = weight / (_RRF_K + rank)
-                if doc_id not in fused:
-                    fused[doc_id] = {
-                        "doc_id": doc_id,
-                        "text": item["text"],
-                        "source": item.get("source"),
-                        "rrf_score": contribution,
-                        "matched_via": [channel_name],
-                    }
                 else:
-                    fused[doc_id]["rrf_score"] += contribution
-                    if channel_name not in fused[doc_id]["matched_via"]:
-                        fused[doc_id]["matched_via"].append(channel_name)
+                    logger.warning("BM25文档索引超出范围: %s", idx)
 
-                target = fused[doc_id]
-                if "distance" in item:
-                    target["distance"] = min(target.get("distance", float("inf")), item["distance"])
-                if "question_distance" in item:
-                    target["question_distance"] = min(
-                        target.get("question_distance", float("inf")), item["question_distance"]
-                    )
-                if "bm25_score" in item:
-                    target["bm25_score"] = max(target.get("bm25_score", 0.0), item["bm25_score"])
+    # --- Reciprocal Rank Fusion (RRF) across all active channels ---
+    fused: Dict[str, dict] = {}
 
-        _accumulate(q2q_ranked, "question_vector", weight=1.05)
-        _accumulate(doc_vec_ranked, "document_vector", weight=1.0)
-        _accumulate(bm25_ranked, "bm25", weight=1.0)
+    def _accumulate(channel_items: List[dict], channel_name: str, weight: float = 1.0):
+        for rank, item in enumerate(channel_items, start=1):
+            doc_id = item["doc_id"]
+            contribution = weight / (_RRF_K + rank)
+            if doc_id not in fused:
+                fused[doc_id] = {
+                    "doc_id": doc_id,
+                    "text": item["text"],
+                    "source": item.get("source"),
+                    "rrf_score": contribution,
+                    "matched_via": [channel_name],
+                }
+            else:
+                fused[doc_id]["rrf_score"] += contribution
+                if channel_name not in fused[doc_id]["matched_via"]:
+                    fused[doc_id]["matched_via"].append(channel_name)
 
-        final_documents = sorted(
-            fused.values(),
-            key=lambda d: (-d["rrf_score"], d.get("distance", float("inf"))),
-        )[:top_k]
+            target = fused[doc_id]
+            target.setdefault("channel_ranks", {}).setdefault(channel_name, rank)
+            if "distance" in item:
+                target["distance"] = min(target.get("distance", float("inf")), item["distance"])
+            if "question_distance" in item:
+                target["question_distance"] = min(
+                    target.get("question_distance", float("inf")), item["question_distance"]
+                )
+            if "bm25_score" in item:
+                target["bm25_score"] = max(target.get("bm25_score", 0.0), item["bm25_score"])
 
-        for doc in final_documents:
-            doc["rrf_score"] = round(float(doc["rrf_score"]), 6)
+    _accumulate(q2q_ranked, "question_vector", weight=1.05)
+    _accumulate(doc_vec_ranked, "document_vector", weight=1.0)
+    _accumulate(bm25_ranked, "bm25", weight=1.0)
 
-        results["related_documents"] = final_documents
-        return results
+    final_documents = sorted(
+        fused.values(),
+        key=lambda d: (-d["rrf_score"], d.get("distance", float("inf"))),
+    )[:top_k]
 
-    except AssertionError as ae:
-        logger.error("AssertionError: %s", ae)
-        raise
-    except Exception as e:
-        logger.error("检索过程中发生错误: %s", e)
-        raise
+    for rank, doc in enumerate(final_documents, 1):
+        doc["retrieval_rank"] = rank
+        doc["rrf_score"] = round(float(doc["rrf_score"]), 6)
+
+    results["related_documents"] = final_documents
+    return results

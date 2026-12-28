@@ -1,4 +1,4 @@
-"""Question generation using Azure OpenAI.
+"""Question generation using the server-selected model.
 
 This module generates questions from document chunks to enable
 question-to-question (doc2q2q) retrieval in the RAG system.
@@ -9,7 +9,7 @@ import os
 import re
 from typing import List
 
-from azure_client import chat_completion, is_configured
+from azure_client import chat_completion
 
 logger = logging.getLogger(__name__)
 
@@ -41,10 +41,6 @@ def generate_questions(document_chunks: List[dict]) -> List[str]:
     """Generate up to 3 concise questions per document chunk."""
     if not document_chunks:
         logger.warning("No document chunks provided for question generation")
-        return []
-
-    if not is_configured():
-        logger.warning("Azure OpenAI not configured, returning empty questions")
         return []
 
     max_tokens = int(os.getenv("QUESTION_GEN_MAX_TOKENS", "300"))

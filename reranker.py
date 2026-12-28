@@ -1,4 +1,4 @@
-"""Cross-Encoder Reranking client (Jina Reranker v3.5 / Cohere / vLLM compatible).
+"""Cross-encoder client for compatible rerank endpoints.
 
 Second-stage neural reranking sits directly after first-stage Hybrid RRF fusion
 (Q2Q + Document Vector + Bilingual BM25) to re-score top candidates with full
@@ -27,8 +27,7 @@ def is_reranker_configured() -> bool:
 def get_reranker_info() -> dict:
     return {
         "configured": is_reranker_configured(),
-        "base_url": os.getenv("RERANK_BASE_URL"),
-        "model": os.getenv("RERANK_MODEL", "jinaai/jina-reranker-v3.5"),
+        "model": os.getenv("RERANK_MODEL"),
     }
 
 
@@ -67,21 +66,16 @@ def rerank_documents(
         return documents[:top_n] if top_n else documents
 
     key = api_key if api_key is not None else os.getenv("RERANK_API_KEY", "")
-    model_name = model or os.getenv("RERANK_MODEL", "jinaai/jina-reranker-v3.5")
+    model_name = model or os.getenv("RERANK_MODEL")
     texts = [str(doc.get("text") or "")[:3000] for doc in documents]
     limit = min(int(top_n), len(documents)) if top_n and top_n > 0 else len(documents)
 
     try:
         client = _get_rerank_client(url, key)
-        resp = client.post(
-            "/rerank",
-            json={
-                "model": model_name,
-                "query": query,
-                "documents": texts,
-                "top_n": limit,
-            },
-        )
+        payload = {"query": query, "documents": texts, "top_n": limit}
+        if model_name:
+            payload["model"] = model_name
+        resp = client.post("/rerank", json=payload)
         resp.raise_for_status()
         payload = resp.json()
         ranked_items = payload.get("results") or []

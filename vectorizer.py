@@ -1,4 +1,3 @@
-import faiss
 import httpx
 import numpy as np
 import logging
@@ -8,6 +7,7 @@ from openai import AzureOpenAI
 import os
 
 from metrics import metrics, track_time
+from model_config import ModelConfigError, ModelServiceError
 from runtime_cache import runtime_cache
 
 # Configure logging
@@ -16,20 +16,6 @@ logger = logging.getLogger(__name__)
 # Batch size & concurrency for remote embedding calls
 EMBEDDING_BATCH_SIZE = int(os.getenv("EMBEDDING_BATCH_SIZE", "64"))
 EMBEDDING_MAX_WORKERS = int(os.getenv("EMBEDDING_MAX_WORKERS", "4"))
-
-# Adaptive FAISS HNSW threshold: exact FlatL2 for small corpora, HNSW O(log N) for large ones
-FAISS_HNSW_THRESHOLD = int(os.getenv("FAISS_HNSW_THRESHOLD", "5000"))
-FAISS_HNSW_M = int(os.getenv("FAISS_HNSW_M", "32"))
-FAISS_HNSW_EF_CONSTRUCTION = int(os.getenv("FAISS_HNSW_EF_CONSTRUCTION", "128"))
-FAISS_HNSW_EF_SEARCH = int(os.getenv("FAISS_HNSW_EF_SEARCH", "64"))
-
-# Unified default local model (matches api.py DEFAULT_LOCAL_MODEL_NAME)
-DEFAULT_LOCAL_MODEL_NAME = os.getenv("DEFAULT_LOCAL_MODEL_NAME", "all-MiniLM-L6-v2")
-
-# Default embedding dimensions by model type
-DEFAULT_LOCAL_DIM = 384
-DEFAULT_AZURE_DIM = 1536
-DEFAULT_OPENAI_COMPAT_DIM = 1024
 
 
 @lru_cache(maxsize=8)
@@ -50,7 +36,10 @@ def _get_cached_http_client(base_url: str, api_key: str) -> httpx.Client:
 @lru_cache(maxsize=4)
 def _load_local_model(model_name: str, device: str):
     """Load and cache a local SentenceTransformer model to avoid reloading per request."""
-    from sentence_transformers import SentenceTransformer
+    try:
+        from sentence_transformers import SentenceTransformer
+    except ImportError as exc:
+        raise ModelConfigError("Install sentence-transformers to use local embeddings.") from exc
     logger.info("Loading local SentenceTransformer model=%s device=%s", model_name, device)
     return SentenceTransformer(model_name, device=device)
 
@@ -76,11 +65,13 @@ def get_vector_model(
     api_base=None,
     api_version='2023-05-15',
     api_key=None,
-    embedding_model='text-embedding-ada-002',
+    embedding_model=None,
 ):
     """Initialize and return a cached vectorization model or deployment name."""
     if model_type == 'local':
-        resolved_name = model_name or os.getenv("DEFAULT_LOCAL_MODEL_NAME", DEFAULT_LOCAL_MODEL_NAME)
+        resolved_name = model_name or os.getenv("DEFAULT_LOCAL_MODEL_NAME")
+        if not resolved_name:
+            raise ModelConfigError("Set DEFAULT_LOCAL_MODEL_NAME or configure remote embeddings on the server.")
         return _load_local_model(resolved_name, device)
     elif model_type in ('azure_openai', 'openai_compatible'):
         return embedding_model
@@ -109,131 +100,92 @@ def generate_embeddings(text, model, azure_api_key, azure_endpoint, azure_api_ve
         return response.data[0].embedding
 
 
-def generate_embeddings_batch(texts, model, azure_api_key, azure_endpoint, azure_api_version):
-    """Generate embedding vectors in concurrent batches with L1/L2 caching.
+def _embedding_batches(texts, model_tag, embed_batch):
+    """De-duplicate cache misses, run every batch and restore the input order."""
+    results = [None] * len(texts)
+    by_text = {}
+    for idx, raw in enumerate(texts):
+        by_text.setdefault(_sanitize_text(raw), []).append(idx)
 
-    - Deduplicates repeated texts within the call and checks L1/L2 cache first.
-    - Fires uncached batches concurrently (up to ``EMBEDDING_MAX_WORKERS``) for
-      4-8x ingestion throughput while preserving exact input order.
-    """
-    if not texts:
-        return []
-
-    sanitized = [_sanitize_text(t) for t in texts]
-    model_tag = f"azure:{azure_endpoint}:{model}"
-    results = [None] * len(sanitized)
-    missing_by_text: dict[str, list[int]] = {}
-
-    for idx, text in enumerate(sanitized):
-        cache_key = runtime_cache.make_embedding_key(model_tag, text)
-        cached = runtime_cache.get_embedding(cache_key)
-        if cached is not None:
-            results[idx] = cached
+    missing = []
+    for text, positions in by_text.items():
+        cached = runtime_cache.get_embedding(runtime_cache.make_embedding_key(model_tag, text))
+        if cached is None:
+            missing.append(text)
         else:
-            missing_by_text.setdefault(text, []).append(idx)
-
-    if not missing_by_text:
+            for idx in positions:
+                results[idx] = cached
+    if not missing:
         return results
 
-    unique_missing = list(missing_by_text.keys())
-    batch_size = max(1, EMBEDDING_BATCH_SIZE)
-    batches = [unique_missing[i:i + batch_size] for i in range(0, len(unique_missing), batch_size)]
-    client = get_azure_client(azure_api_key, azure_endpoint, azure_api_version)
+    size = max(1, EMBEDDING_BATCH_SIZE)
+    batches = [missing[i:i + size] for i in range(0, len(missing), size)]
 
-    def _embed_one_batch(batch_pair):
-        batch_num, batch = batch_pair
+    def run(batch):
         with track_time(metrics.embedding_duration, metrics.embedding_calls_total):
-            response = client.embeddings.create(input=batch, model=model)
-            ordered_items = sorted(response.data, key=lambda item: getattr(item, "index", 0))
-            vecs = [item.embedding for item in ordered_items]
+            rows = embed_batch(batch)
             metrics.embedding_batch_size.observe(len(batch))
-            logger.info("Processed embedding batch %d/%d, size: %d", batch_num, len(batches), len(batch))
-            return batch, vecs
+            if len(rows) != len(batch):
+                raise ModelServiceError("Embedding service returned the wrong number of vectors.")
+            try:
+                matrix = np.asarray(rows, dtype="float32")
+            except (TypeError, ValueError) as exc:
+                raise ModelServiceError("Embedding service returned malformed vectors.") from exc
+            if matrix.ndim != 2 or not matrix.shape[1] or not np.isfinite(matrix).all():
+                raise ModelServiceError("Embedding service returned invalid vector values or dimensions.")
+            return rows
 
     workers = max(1, min(EMBEDDING_MAX_WORKERS, len(batches)))
     if workers == 1:
-        batch_outputs = [_embed_one_batch((1, batches[0]))]
+        outputs = [run(batch) for batch in batches]
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            batch_outputs = list(pool.map(_embed_one_batch, enumerate(batches, start=1)))
+            outputs = list(pool.map(run, batches))
 
-    for batch, vecs in batch_outputs:
-        for text, vec in zip(batch, vecs):
-            cache_key = runtime_cache.make_embedding_key(model_tag, text)
-            runtime_cache.set_embedding(cache_key, vec)
-            for idx in missing_by_text[text]:
+    if len({len(rows[0]) for rows in outputs}) != 1:
+        raise ModelServiceError("Embedding dimensions differ between batches.")
+    for batch, rows in zip(batches, outputs):
+        for text, vec in zip(batch, rows):
+            runtime_cache.set_embedding(runtime_cache.make_embedding_key(model_tag, text), vec)
+            for idx in by_text[text]:
                 results[idx] = vec
-
     return results
+
+
+def _ordered_vectors(items):
+    # Gateways may omit every index and preserve request order.
+    if all(idx is None for idx, _ in items):
+        return [vec for _, vec in items]
+    if any(type(idx) is not int for idx, _ in items) or sorted(idx for idx, _ in items) != list(range(len(items))):
+        raise ModelServiceError("Embedding response contains missing or duplicate indices.")
+    return [vec for _, vec in sorted(items)]
+
+
+def generate_embeddings_batch(texts, model, azure_api_key, azure_endpoint, azure_api_version):
+    def embed(batch):
+        client = get_azure_client(azure_api_key, azure_endpoint, azure_api_version)
+        body = client.embeddings.create(input=batch, model=model)
+        return _ordered_vectors([(getattr(row, "index", None), row.embedding) for row in body.data])
+
+    return _embedding_batches(texts, f"azure:{azure_endpoint}:{model}", embed)
 
 
 def generate_openai_compatible_embeddings_batch(texts, model, api_key, api_base):
-    """Concurrent batched embeddings against any OpenAI-compatible ``/embeddings`` server (e.g. Jina)."""
-    if not texts:
-        return []
     if not api_base:
-        raise ValueError("api_base is required for openai_compatible embeddings.")
+        raise ModelConfigError("Configure the embedding service URL on the server.")
 
-    sanitized = [_sanitize_text(t) for t in texts]
-    model_tag = f"oai_compat:{api_base.rstrip('/')}:{model}"
-    results = [None] * len(sanitized)
-    missing_by_text: dict[str, list[int]] = {}
+    def embed(batch):
+        client = _get_cached_http_client(api_base, api_key or "")
+        resp = client.post("/embeddings", json={"input": batch, "model": model})
+        resp.raise_for_status()
+        return _ordered_vectors([(row.get("index"), row.get("embedding")) for row in resp.json().get("data", [])])
 
-    for idx, text in enumerate(sanitized):
-        cache_key = runtime_cache.make_embedding_key(model_tag, text)
-        cached = runtime_cache.get_embedding(cache_key)
-        if cached is not None:
-            results[idx] = cached
-        else:
-            missing_by_text.setdefault(text, []).append(idx)
-
-    if not missing_by_text:
-        return results
-
-    unique_missing = list(missing_by_text.keys())
-    batch_size = max(1, EMBEDDING_BATCH_SIZE)
-    batches = [unique_missing[i:i + batch_size] for i in range(0, len(unique_missing), batch_size)]
-    client = _get_cached_http_client(api_base, api_key or "")
-
-    def _embed_one_batch(batch_pair):
-        batch_num, batch = batch_pair
-        with track_time(metrics.embedding_duration, metrics.embedding_calls_total):
-            resp = client.post("/embeddings", json={"input": batch, "model": model})
-            resp.raise_for_status()
-            payload = resp.json()
-            ordered_items = sorted(payload.get("data", []), key=lambda item: item.get("index", 0))
-            vecs = [item["embedding"] for item in ordered_items]
-            metrics.embedding_batch_size.observe(len(batch))
-            logger.info("Processed OpenAI-compatible embedding batch %d/%d, size: %d", batch_num, len(batches), len(batch))
-            return batch, vecs
-
-    workers = max(1, min(EMBEDDING_MAX_WORKERS, len(batches)))
-    if workers == 1:
-        batch_outputs = [_embed_one_batch((1, batches[0]))]
-    else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            batch_outputs = list(pool.map(_embed_one_batch, enumerate(batches, start=1)))
-
-    for batch, vecs in batch_outputs:
-        for text, vec in zip(batch, vecs):
-            cache_key = runtime_cache.make_embedding_key(model_tag, text)
-            runtime_cache.set_embedding(cache_key, vec)
-            for idx in missing_by_text[text]:
-                results[idx] = vec
-
-    return results
+    return _embedding_batches(texts, f"oai_compat:{api_base.rstrip('/')}:{model}", embed)
 
 
 def _vectorize_texts(texts, model_type='local', label="向量", is_query=False, **kwargs):
-    if model_type == 'azure_openai':
-        default_dim = DEFAULT_AZURE_DIM
-    elif model_type == 'openai_compatible':
-        default_dim = DEFAULT_OPENAI_COMPAT_DIM
-    else:
-        default_dim = DEFAULT_LOCAL_DIM
-
     if not texts:
-        return np.empty((0, default_dim), dtype='float32')
+        return np.empty((0, 0), dtype="float32")
 
     prepared_texts = list(texts)
     if is_query:
@@ -243,6 +195,13 @@ def _vectorize_texts(texts, model_type='local', label="向量", is_query=False, 
         if prefix:
             prepared_texts = [t if t.startswith(prefix) else f"{prefix}{t}" for t in prepared_texts]
 
+    if model_type in ('openai_compatible', 'azure_openai') and not (
+        kwargs.get("embedding_model") or os.getenv(
+            "EMBEDDING_MODEL" if model_type == "openai_compatible" else "AZURE_OPENAI_EMBEDDING_MODEL"
+        )
+    ):
+        raise ModelConfigError("Configure the embedding model on the server before indexing.")
+
     if model_type == 'local':
         vector_model = get_vector_model(model_type, **kwargs)
         vectors = vector_model.encode(prepared_texts, show_progress_bar=False)
@@ -250,8 +209,10 @@ def _vectorize_texts(texts, model_type='local', label="向量", is_query=False, 
     elif model_type == 'azure_openai':
         azure_api_key = kwargs.get('api_key')
         azure_endpoint = kwargs.get('api_base')
-        azure_api_version = kwargs.get('api_version', '2023-05-15')
-        embedding_model = kwargs.get('embedding_model', 'text-embedding-ada-002')
+        azure_api_version = kwargs.get('api_version', '2024-10-21')
+        if not all((azure_api_key, azure_endpoint, azure_api_version)):
+            raise ModelConfigError("Configure the Azure embedding endpoint, key and version on the server.")
+        embedding_model = kwargs.get('embedding_model') or os.getenv('AZURE_OPENAI_EMBEDDING_MODEL')
         vectors = generate_embeddings_batch(
             prepared_texts,
             model=embedding_model,
@@ -263,7 +224,7 @@ def _vectorize_texts(texts, model_type='local', label="向量", is_query=False, 
     elif model_type == 'openai_compatible':
         api_key = kwargs.get('api_key') or os.getenv('EMBEDDING_API_KEY', '')
         api_base = kwargs.get('api_base') or os.getenv('EMBEDDING_BASE_URL')
-        embedding_model = kwargs.get('embedding_model') or os.getenv('EMBEDDING_MODEL', 'jinaai/jina-embeddings-v5-omni-small')
+        embedding_model = kwargs.get('embedding_model') or os.getenv('EMBEDDING_MODEL')
         vectors = generate_openai_compatible_embeddings_batch(
             prepared_texts,
             model=embedding_model,
@@ -280,7 +241,9 @@ def _vectorize_texts(texts, model_type='local', label="向量", is_query=False, 
         vectors = vectors.reshape(1, -1)
 
     logger.info("%s维度: %s", label, vectors.shape)
-    return np.ascontiguousarray(vectors, dtype='float32')
+    vectors = np.ascontiguousarray(vectors, dtype='float32')
+    verify_vector_consistency(vectors, len(prepared_texts), label)
+    return vectors
 
 
 def vectorize_questions(questions, model_type='local', **kwargs):
@@ -292,51 +255,6 @@ def vectorize_documents(documents, model_type='local', **kwargs):
     """Vectorize a list of document chunk dicts."""
     texts = [doc["text"] for doc in documents]
     return _vectorize_texts(texts, model_type=model_type, label="文档向量", is_query=False, **kwargs)
-
-def _create_faiss_index(dim: int, vector_count: int):
-    """Choose exact FlatL2 for small corpora and O(log N) HNSW for large corpora."""
-    if vector_count >= FAISS_HNSW_THRESHOLD:
-        index = faiss.IndexHNSWFlat(dim, FAISS_HNSW_M)
-        index.hnsw.efConstruction = FAISS_HNSW_EF_CONSTRUCTION
-        index.hnsw.efSearch = FAISS_HNSW_EF_SEARCH
-        logger.info("Created FAISS IndexHNSWFlat (dim=%d, M=%d, count=%d)", dim, FAISS_HNSW_M, vector_count)
-        return index
-    return faiss.IndexFlatL2(dim)
-
-
-def build_vector_db(question_vectors, document_vectors):
-    """Build FAISS indexes for questions and documents (auto-selects FlatL2 vs HNSW)."""
-    if not isinstance(question_vectors, np.ndarray) or not isinstance(document_vectors, np.ndarray):
-        raise TypeError("所有向量必须是 numpy.ndarray")
-
-    indices = {}
-
-    if question_vectors.size > 0:
-        embedding_dim_q = question_vectors.shape[1]
-        index_q = _create_faiss_index(embedding_dim_q, question_vectors.shape[0])
-        index_q.add(np.ascontiguousarray(question_vectors, dtype="float32"))
-
-        if index_q.ntotal != question_vectors.shape[0]:
-            raise ValueError(
-                f"FAISS 问题索引的向量数量 ({index_q.ntotal}) 与输入的向量数量 ({question_vectors.shape[0]}) 不匹配"
-            )
-        indices['questions'] = index_q
-    else:
-        raise ValueError("没有可添加到FAISS索引的问题向量")
-
-    if document_vectors.size > 0:
-        embedding_dim_d = document_vectors.shape[1]
-        index_d = _create_faiss_index(embedding_dim_d, document_vectors.shape[0])
-        index_d.add(np.ascontiguousarray(document_vectors, dtype="float32"))
-
-        if index_d.ntotal != document_vectors.shape[0]:
-            raise ValueError("文档向量添加到 FAISS 索引失败")
-        indices['documents'] = index_d
-    else:
-        raise ValueError("没有可添加到FAISS索引的文档向量")
-
-    logger.info("构建完成 - 问题索引总数: %d, 文档索引总数: %d", indices['questions'].ntotal, indices['documents'].ntotal)
-    return indices
 
 
 def verify_vector_consistency(vectors, expected_count, name="向量"):

@@ -19,7 +19,7 @@ import os
 import re
 import tempfile
 from dataclasses import dataclass, field, asdict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from core_logic import get_tenant_paths
 
@@ -262,7 +262,7 @@ class Ontology:
         """
         warnings: List[str] = []
         norm_entities: Dict[str, dict] = {}
-        alias_to_canonical: Dict[str, str] = {}
+        alias_to_canonical: Dict[str, set] = {}
 
         for raw in raw_entities or []:
             if not isinstance(raw, dict):
@@ -318,7 +318,18 @@ class Ontology:
                 }
 
             for a in aliases:
-                alias_to_canonical.setdefault(a.casefold(), name)
+                alias_to_canonical.setdefault(a.casefold(), set()).add(name)
+
+        def resolve_endpoint(raw):
+            if raw in norm_entities:
+                return raw
+            names = alias_to_canonical.get(raw.casefold(), set())
+            if len(names) == 1:
+                return next(iter(names))
+            if len(names) > 1:
+                warnings.append(f"Ambiguous alias '{raw}' in relation")
+                return None
+            return raw
 
         norm_relations: List[dict] = []
         seen_rel_keys = set()
@@ -332,8 +343,12 @@ class Ontology:
                 continue
 
             # Resolve aliases in relation endpoints to canonical entity names
-            src = alias_to_canonical.get(src.casefold(), src)
-            tgt = alias_to_canonical.get(tgt.casefold(), tgt)
+            src, tgt = resolve_endpoint(src), resolve_endpoint(tgt)
+            if not src or not tgt:
+                continue
+            if self.strict_mode and (src not in norm_entities or tgt not in norm_entities):
+                warnings.append(f"Dropped relation with an unvalidated endpoint: {src} -> {tgt}")
+                continue
             if (
                 src == tgt
                 or src.casefold() in _NOISE_ENTITY_NAMES
@@ -571,14 +586,14 @@ def apply_preset_to_tenant(tenant_id: str, preset_name: str) -> Ontology:
 
 
 def suggest_ontology_from_text(sample_text: str, domain_hint: str = "") -> Ontology:
-    """Use Azure OpenAI to propose a tailored Ontology schema from sample text."""
+    """Use the configured language model to propose a tailored Ontology schema from sample text."""
     from azure_client import chat_completion, is_configured
 
     cleaned = (sample_text or "").strip()
     if not cleaned:
         raise ValueError("Sample text must not be empty.")
     if not is_configured():
-        raise ValueError("Azure OpenAI is not configured; cannot auto-suggest ontology.")
+        raise ValueError("Configure the server generation model to suggest an ontology.")
 
     snippet = cleaned[:6000]
     hint_line = f"领域提示：{domain_hint}\n" if domain_hint else ""

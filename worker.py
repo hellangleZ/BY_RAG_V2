@@ -29,6 +29,9 @@ logger = logging.getLogger("byrag.worker")
 
 def main() -> None:
     os.environ.setdefault("JOB_BACKEND", "redis")
+    from model_config import embedding_params, llm_config
+    llm_config()
+    embedding_params()
     from job_queue import job_queue, NODE_ID
     from graph_builder import close_all_neo4j_drivers
 

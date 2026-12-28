@@ -1,0 +1,3 @@
+{"id":"one","question":"示例展览在哪个城市举办？","relevant":["event#0"],"refusal_markers":["资料不足","没有相关"]}
+{"id":"two","question":"参观需要预约和门票吗？","relevant":["booking#0","ticket#0"],"refusal_markers":["资料不足","没有相关"]}
+{"id":"unknown","question":"展览的投资额是多少？","relevant":[],"refusal_markers":["资料不足","没有相关"]}

@@ -16,15 +16,17 @@ import uuid
 from contextlib import asynccontextmanager
 from typing import Any, List, Dict, Optional
 
+import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, Form, Query, status, Request
 from fastapi.security import OAuth2PasswordRequestForm
-from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from dotenv import load_dotenv
+from redis.exceptions import RedisError
 
 # Rate limiting (optional - graceful fallback if not installed)
 try:
@@ -52,7 +54,9 @@ from core_logic import (
     get_previous_questions,
     stream_query_documents,
 )
-from job_queue import job_queue, NODE_ID
+from graph_store import EvidenceConflict
+from job_queue import job_queue, NODE_ID, QueueUnavailable
+from model_config import embedding_params, embedding_info, llm_config
 from metrics import metrics, track_request_time
 from ontology import (
     Ontology,
@@ -81,13 +85,15 @@ MAX_FILE_SIZE = int(os.getenv("MAX_FILE_SIZE_MB", "30")) * 1024 * 1024  # 30MB d
 _NEO4J_DEFAULTS = lambda: (  # noqa: E731
     os.getenv("NEO4J_URI", "bolt://localhost:7687"),
     os.getenv("NEO4J_USER", "neo4j"),
-    os.getenv("NEO4J_PASSWORD", "password"),
+    os.getenv("NEO4J_PASSWORD", ""),
 )
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Ensure the auth tables exist before any request is served.
+    llm_config()
+    embedding_params()
     auth.init_db()
     try:
         metrics.active_tenants.set(auth.count_tenants())
@@ -96,6 +102,8 @@ async def lifespan(app: FastAPI):
     yield
     try:
         from graph_builder import close_all_neo4j_drivers
+        from azure_client import reset_client
+        reset_client()
         close_all_neo4j_drivers()
     except Exception:
         pass
@@ -107,6 +115,14 @@ app = FastAPI(
     version="2.2.0",
     lifespan=lifespan,
 )
+
+
+
+@app.exception_handler(QueueUnavailable)
+@app.exception_handler(RedisError)
+async def queue_unavailable(request: Request, exc: Exception):
+    return JSONResponse(status_code=503, content={"detail": "Job queue temporarily unavailable."})
+
 
 # Setup rate limiting if available (can be disabled via DISABLE_RATE_LIMIT=1)
 _rate_limit_active = RATE_LIMITING_ENABLED and os.getenv("DISABLE_RATE_LIMIT", "0") != "1"
@@ -177,8 +193,9 @@ class HealthResponse(BaseModel):
 
 
 class QueryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     question: str = Field(..., min_length=1, max_length=4000)
-    vectorizer_params: Optional[Dict] = None
     use_bm25: Optional[bool] = False
     use_graph: Optional[bool] = False
     use_rerank: Optional[bool] = None
@@ -205,6 +222,9 @@ class DocumentSource(BaseModel):
     rrf_score: Optional[float] = None
     rerank_score: Optional[float] = None
     matched_via: Optional[List[str]] = None
+    channel_ranks: Optional[Dict[str, int]] = None
+    retrieval_rank: Optional[int] = None
+    final_rank: Optional[int] = None
 
 
 class QueryResponse(BaseModel):
@@ -223,7 +243,7 @@ class QueryResponse(BaseModel):
 class UrlBuildRequest(BaseModel):
     url: str = Field(..., min_length=8, max_length=2048)
     chunk_sizes: str = "1000"
-    use_bm25: bool = True
+    use_bm25: Optional[bool] = None
     also_build_graph: bool = False
 
 
@@ -242,6 +262,11 @@ class DedupMergeRequest(BaseModel):
     merged_name: str = Field(..., min_length=1, max_length=256)
     merge_description: bool = True
     new_name: Optional[str] = None
+    preview: bool = False
+
+
+class DedupUndoRequest(BaseModel):
+    undo_id: str = Field(..., min_length=1, max_length=64)
 
 
 class DedupDismissRequest(BaseModel):
@@ -268,12 +293,18 @@ class BuildResponse(BaseModel):
 class CorpusStatsResponse(BaseModel):
     tenant_id: str
     ready: bool
+    index_issue: Optional[str] = None
     files: List[str] = []
     file_count: int = 0
     total_chunks: int = 0
     total_questions: int = 0
     bm25_available: bool = False
     sample_questions: List[str] = []
+    snapshot_bytes: int = 0
+    build_ms: Optional[float] = None
+    active_batches: int = 0
+    active_segments: int = 0
+    unreferenced_points: Optional[Dict[str, int]] = None
 
 
 class QuestionsResponse(BaseModel):
@@ -295,63 +326,7 @@ class TenantUsersResponse(BaseModel):
     users: List[TenantMemberPublic] = []
 
 
-# --- Default vectorizer configuration -------------------------------------
-def _default_local_params() -> Dict:
-    return {
-        "model_type": "local",
-        "model_name": os.getenv("DEFAULT_LOCAL_MODEL_NAME", "all-MiniLM-L6-v2"),
-        "device": os.getenv("DEFAULT_LOCAL_DEVICE", "cpu"),
-    }
-
-
-def _default_azure_params() -> Dict:
-    return {
-        "model_type": "azure_openai",
-        "api_key": os.getenv("AZURE_OPENAI_API_KEY"),
-        "api_base": os.getenv("AZURE_OPENAI_ENDPOINT"),
-        "api_version": os.getenv("AZURE_OPENAI_API_VERSION", "2023-05-15"),
-        "embedding_model": os.getenv("AZURE_OPENAI_EMBEDDING_MODEL", "text-embedding-ada-002"),
-    }
-
-
-def _default_openai_compatible_embedding_params() -> Dict:
-    return {
-        "model_type": "openai_compatible",
-        "api_base": os.getenv("EMBEDDING_BASE_URL"),
-        "api_key": os.getenv("EMBEDDING_API_KEY", ""),
-        "embedding_model": os.getenv("EMBEDDING_MODEL", "jinaai/jina-embeddings-v5-omni-small"),
-        "query_prefix": os.getenv("EMBEDDING_QUERY_PREFIX", ""),
-    }
-
-
-def resolve_vectorizer_params(requested: Optional[Dict]) -> Dict:
-    """Returns the vectorizer params to use, applying defaults when omitted."""
-    if requested:
-        return requested
-
-    # Prefer explicit OpenAI-compatible remote embedding server (e.g., Jina v5)
-    if os.getenv("EMBEDDING_BASE_URL"):
-        return _default_openai_compatible_embedding_params()
-
-    if os.getenv("AZURE_OPENAI_ENDPOINT") and os.getenv("AZURE_OPENAI_API_KEY"):
-        params = _default_azure_params()
-        required = ["api_key", "api_base", "api_version", "embedding_model"]
-        missing = [k for k in required if not params.get(k)]
-        if missing:
-            raise HTTPException(
-                status_code=500,
-                detail=(
-                    "Default Azure OpenAI configuration is incomplete. "
-                    f"Missing: {', '.join(missing)}. "
-                    "Check API key, endpoint, version, and model name in environment variables."
-                ),
-            )
-        return params
-
-    return _default_local_params()
-
-
-# --- Auth endpoints -------------------------------------------------------
+# --- Authentication and tenant members -----------------------------------
 @app.post("/api/auth/register", response_model=UserPublic, status_code=201)
 @_rate_limit("20/minute")
 def register(request: Request, payload: UserCreate):
@@ -473,7 +448,10 @@ def suggested_questions_endpoint(
 @app.delete("/api/corpus")
 def clear_corpus_endpoint(current_user: UserPublic = Depends(get_current_user)):
     """Clears all indexed vectors, BM25 models, and uploaded files for the caller's tenant."""
-    return clear_tenant_corpus(current_user.tenant_id)
+    try:
+        return clear_tenant_corpus(current_user.tenant_id)
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, "Qdrant cleanup incomplete. Local metadata retained. Retry clearing.") from exc
 
 
 # --- Query (auth + tenant scoped) -----------------------------------------
@@ -487,7 +465,7 @@ def query_endpoint(
     """Submits a question against the authenticated tenant's corpus."""
     q_start = time.perf_counter()
     with track_request_time("query"):
-        vectorizer_params = resolve_vectorizer_params(payload.vectorizer_params)
+        vectorizer_params = embedding_params()
 
         pipeline_kwargs = {
             "tenant_id": current_user.tenant_id,
@@ -515,6 +493,8 @@ def query_endpoint(
 
         if result.get("error"):
             error_msg = result["error"]
+            if result.get("status_code") in (409, 503):
+                raise HTTPException(status_code=result["status_code"], detail=error_msg)
             if "Missing required files" in error_msg:
                 raise HTTPException(status_code=400, detail=error_msg)
             error_id = _generate_error_id()
@@ -534,6 +514,9 @@ def query_endpoint(
                     rrf_score=doc_data.get("rrf_score"),
                     rerank_score=doc_data.get("rerank_score"),
                     matched_via=doc_data.get("matched_via"),
+                    channel_ranks=doc_data.get("channel_ranks"),
+                    retrieval_rank=doc_data.get("retrieval_rank"),
+                    final_rank=doc_data.get("final_rank"),
                 )
             )
 
@@ -561,7 +544,7 @@ def query_stream_endpoint(
     current_user: UserPublic = Depends(get_current_user),
 ):
     """Low-TTFT Server-Sent Events (SSE) streaming Q&A endpoint."""
-    vectorizer_params = resolve_vectorizer_params(payload.vectorizer_params)
+    vectorizer_params = embedding_params()
     top_k = payload.top_k if payload.top_k is not None else 5
 
     def _event_generator():
@@ -582,6 +565,8 @@ def query_stream_endpoint(
             ):
                 event_name = item["event"]
                 data = dict(item["data"])
+                if event_name == "error":
+                    metrics.request_errors.inc()
                 if event_name == "done":
                     data["latency_ms"] = round((time.perf_counter() - q_start) * 1000, 1)
                 yield f"event: {event_name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
@@ -611,7 +596,7 @@ async def build_endpoint(
     request: Request,
     files: List[UploadFile] = File(...),
     chunk_sizes: str = Form("500"),
-    use_bm25: bool = Form(False),
+    use_bm25: Optional[bool] = Form(None),
     current_user: UserPublic = Depends(get_current_user),
 ):
     """Uploads documents and (re)builds the authenticated tenant's vector DB."""
@@ -659,7 +644,7 @@ async def build_endpoint(
                         out.write(chunk)
                 saved_paths.append(dest)
 
-            vectorizer_params = resolve_vectorizer_params(None)
+            vectorizer_params = embedding_params()
 
             # Offload heavy sync ingestion/vectorization so the asyncio event loop stays responsive.
             result = await asyncio.to_thread(
@@ -681,6 +666,8 @@ async def build_endpoint(
 
         if result.get("error"):
             error_msg = result["error"]
+            if result.get("status_code") in (409, 503):
+                raise HTTPException(status_code=result["status_code"], detail=error_msg)
             if any(msg in error_msg for msg in ["dimensions do not match", "No new documents"]):
                 raise HTTPException(status_code=400, detail=error_msg)
             error_id = _generate_error_id()
@@ -690,7 +677,7 @@ async def build_endpoint(
         build_duration = time.perf_counter() - build_start
         metrics.build_duration.observe(build_duration)
         metrics.documents_indexed.inc(result.get("new_files_processed_count", 0))
-        metrics.chunks_indexed.inc(result.get("total_documents", 0))
+        metrics.chunks_indexed.inc(result.get("new_chunks_count", 0))
 
         logger.info(
             "Build completed for tenant=%s duration_s=%.2f files=%d chunks=%d",
@@ -726,7 +713,7 @@ async def build_from_url_endpoint(
         raise HTTPException(status_code=400, detail=str(e))
     except Exception:
         error_id = _generate_error_id()
-        logger.exception("[%s] URL fetch failed for %s", error_id, payload.url)
+        logger.exception("[%s] URL fetch failed", error_id)
         raise _safe_error_response(400, error_id, "Failed to fetch or parse URL")
 
     safe_slug = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in title)[:48].strip("_") or "webpage"
@@ -736,7 +723,7 @@ async def build_from_url_endpoint(
         with open(dest, "w", encoding="utf-8") as f:
             f.write(f"# {title}\nSource: {payload.url}\n\n{extracted_text}")
 
-        vectorizer_params = resolve_vectorizer_params(None)
+        vectorizer_params = embedding_params()
         result = await asyncio.to_thread(
             handle_document_processing_pipeline,
             tenant_id=current_user.tenant_id,
@@ -746,7 +733,7 @@ async def build_from_url_endpoint(
             build_bm25_flag=payload.use_bm25,
         )
         if result.get("error"):
-            raise HTTPException(status_code=400, detail=result["error"])
+            raise HTTPException(status_code=result.get("status_code", 400), detail=result["error"])
 
         detail = dict(result)
         detail["title"] = title
@@ -758,10 +745,14 @@ async def build_from_url_endpoint(
             with GraphBuilder(uri, user, pwd, chunk_size=4000) as builder:
                 gres = await builder.build_from_text(
                     text=extracted_text,
-                    source=f"{current_user.tenant_id}:{safe_slug}.txt",
+                    source=f"{current_user.tenant_id}:" + result.get("published_names", {}).get(
+                        os.path.basename(dest), os.path.basename(dest)
+                    ),
                     tenant_id=current_user.tenant_id,
                 )
             detail["graph"] = {
+                "status": gres.status,
+                "failed_chunks": len(gres.errors),
                 "unique_entities": gres.unique_entities,
                 "unique_relations": gres.unique_relations,
                 "ontology": f"{gres.ontology_name}@{gres.ontology_version}",
@@ -777,7 +768,7 @@ async def build_from_url_endpoint(
 async def submit_async_build_job(
     files: List[UploadFile] = File(...),
     chunk_sizes: str = Form("1000"),
-    use_bm25: bool = Form(True),
+    use_bm25: Optional[bool] = Form(None),
     also_build_graph: bool = Form(False),
     current_user: UserPublic = Depends(get_current_user),
 ):
@@ -791,7 +782,9 @@ async def submit_async_build_job(
 
     # Store staged uploads under shared TENANT_DATA_ROOT so remote Redis workers can read them!
     from core_logic import get_tenant_paths
-    staging_root = os.path.join(get_tenant_paths(current_user.tenant_id).tenant_dir, ".job_staging")
+    tenant_paths = get_tenant_paths(current_user.tenant_id)
+    corpus_epoch = tenant_paths.epoch()
+    staging_root = os.path.join(tenant_paths.tenant_dir, ".job_staging")
     os.makedirs(staging_root, exist_ok=True)
     tmp_dir = tempfile.mkdtemp(prefix="job_", dir=staging_root)
     saved_paths = []
@@ -815,15 +808,14 @@ async def submit_async_build_job(
                     out.write(chunk)
             saved_paths.append(dest)
 
-        vectorizer_params = resolve_vectorizer_params(None)
         record = job_queue.submit(
             job_type="build_corpus",
             tenant_id=current_user.tenant_id,
             payload={
                 "saved_paths": saved_paths,
+                "corpus_epoch": corpus_epoch,
                 "tmp_dir": tmp_dir,
                 "chunk_sizes": parsed_chunk_sizes,
-                "vectorizer_params": vectorizer_params,
                 "use_bm25": use_bm25,
                 "also_build_graph": also_build_graph,
             },
@@ -873,29 +865,26 @@ def get_job_status_endpoint(
 
 
 @app.get("/api/cluster/status", tags=["cluster"])
-async def cluster_status_endpoint(current_user: UserPublic = Depends(get_current_user)):
+def cluster_status_endpoint(current_user: UserPublic = Depends(get_current_user)):
     """Inspect runtime performance architecture, active AI model stack, cache hit rates & workers."""
     from azure_client import get_llm_info
     from decision_client import get_decision_info
     from graph_builder import is_neo4j_reachable
     from reranker import get_reranker_info
     from vector_store import get_vector_store_info
+    from model_config import model_profile
     import vectorizer
 
     uri, _, _ = _NEO4J_DEFAULTS()
-    neo4j_ok, neo4j_err = await asyncio.to_thread(is_neo4j_reachable, uri, 0.8)
-    vec_defaults = resolve_vectorizer_params(None)
+    neo4j_ok, neo4j_err = is_neo4j_reachable(uri, 0.8)
     vs_info = get_vector_store_info()
     return {
         "node_id": NODE_ID,
         "node_role": os.getenv("NODE_ROLE", "hybrid"),
+        "model_profile": model_profile(),
         "models": {
             "llm": get_llm_info(),
-            "embedding": {
-                "provider": vec_defaults.get("model_type"),
-                "model": vec_defaults.get("embedding_model") or vec_defaults.get("model_name"),
-                "base_url": vec_defaults.get("api_base"),
-            },
+            "embedding": embedding_info(),
             "reranker": get_reranker_info(),
             "decision": get_decision_info(),
         },
@@ -905,12 +894,10 @@ async def cluster_status_endpoint(current_user: UserPublic = Depends(get_current
         "workers": job_queue.active_workers(),
         "vector_engine": {
             **vs_info,
-            "faiss_hnsw_threshold": vectorizer.FAISS_HNSW_THRESHOLD,
             "embedding_batch_size": vectorizer.EMBEDDING_BATCH_SIZE,
             "embedding_max_workers": vectorizer.EMBEDDING_MAX_WORKERS,
         },
         "neo4j": {
-            "uri": uri,
             "reachable": neo4j_ok,
             "error": neo4j_err,
         },
@@ -1021,7 +1008,7 @@ async def graph_health_endpoint(current_user: UserPublic = Depends(get_current_u
     from graph_builder import is_neo4j_reachable
     uri, _, _ = _NEO4J_DEFAULTS()
     ok, err = await asyncio.to_thread(is_neo4j_reachable, uri, 1.0)
-    return {"neo4j_available": ok, "uri": uri, "error": err}
+    return {"neo4j_available": ok, "error": err}
 
 
 @app.post("/graph/build", response_model=GraphBuildResponse, tags=["graph"])
@@ -1046,8 +1033,10 @@ async def build_graph_from_text(
                 tenant_id=current_user.tenant_id,
             )
 
+        if result.status == "failed":
+            raise HTTPException(status_code=503, detail="Graph extraction failed for all chunks. Check the model service.")
         return GraphBuildResponse(
-            status="success" if not result.errors else "partial_success",
+            status=result.status,
             total_entities=result.total_entities,
             total_relations=result.total_relations,
             unique_entities=result.unique_entities,
@@ -1141,8 +1130,10 @@ async def build_graph_from_file(
                 tenant_id=current_user.tenant_id,
             )
 
+        if result.status == "failed":
+            raise HTTPException(status_code=503, detail="Graph extraction failed for all chunks. Check the model service.")
         return GraphBuildResponse(
-            status="success" if not result.errors else "partial_success",
+            status=result.status,
             total_entities=result.total_entities,
             total_relations=result.total_relations,
             unique_entities=result.unique_entities,
@@ -1244,6 +1235,8 @@ async def delete_graph_document_endpoint(
                 return querier.delete_source(source, tenant_id=current_user.tenant_id)
 
         return await asyncio.to_thread(_run)
+    except EvidenceConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception:
         error_id = _generate_error_id()
         logger.exception("[%s] Delete graph source failed", error_id)
@@ -1336,12 +1329,15 @@ async def merge_dedup_endpoint(
                     tenant_id=current_user.tenant_id,
                     merge_description=payload.merge_description,
                     new_name=payload.new_name,
+                    preview=payload.preview,
                 )
 
         result = await asyncio.to_thread(_run)
         if not result.get("success"):
             raise HTTPException(status_code=404, detail=result.get("message", "Merge failed"))
         return result
+    except EvidenceConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
     except HTTPException:
@@ -1350,6 +1346,18 @@ async def merge_dedup_endpoint(
         error_id = _generate_error_id()
         logger.exception("[%s] Entity merge failed", error_id)
         raise _safe_error_response(500, error_id, "Entity merge failed")
+
+
+@app.post("/graph/dedup/undo", tags=["deduplication"])
+def undo_dedup_endpoint(payload: DedupUndoRequest, current_user: UserPublic = Depends(get_current_user)):
+    """Restore the last merge while the graph still matches its revision."""
+    from graph_builder import GraphQuerier
+
+    try:
+        with GraphQuerier(*_NEO4J_DEFAULTS(), tenant_id=current_user.tenant_id) as q:
+            return q.undo_merge(current_user.tenant_id, payload.undo_id)
+    except EvidenceConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.post("/graph/dedup/dismiss", tags=["deduplication"])
@@ -1384,7 +1392,7 @@ async def auto_resolve_dedup_endpoint(
     max_merges: int = Query(default=100, ge=1, le=300),
     current_user: UserPublic = Depends(get_current_user),
 ):
-    """Run automated Nemotron/LLM-verified entity deduplication across the tenant's graph."""
+    """Run automated model-verified entity deduplication across the tenant's graph."""
     from graph_builder import GraphQuerier
 
     uri, user, pwd = _NEO4J_DEFAULTS()

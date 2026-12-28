@@ -1,15 +1,4 @@
-"""NVIDIA Nemotron-3.5-Decision-8B client for millisecond 0-output-token routing & verification.
-
-Provides three high-leverage, ultra-low-latency (~75ms) decision capabilities:
-1. ``route_query(question, bm25_available, graph_available, rerank_available)``:
-   Single forward-pass adaptive routing deciding whether a query benefits from
-   BM25 lexical search, Knowledge Graph multi-hop context, and Cross-Encoder reranking.
-2. ``check_groundedness(question, context, answer)``:
-   Zero-output-token factual faithfulness guard verifying whether the generated
-   answer is grounded in retrieved evidence (detects hallucinations in ~75ms).
-3. ``decide_entity_duplicate(entity1, entity2)``:
-   Ultra-fast entity deduplication verdict before falling back to generative LLMs.
-"""
+"""Optional decision service for routing, evidence checks and entity disambiguation."""
 
 from __future__ import annotations
 
@@ -33,8 +22,7 @@ def is_decision_configured() -> bool:
 def get_decision_info() -> dict:
     return {
         "configured": is_decision_configured(),
-        "url": os.getenv("DECISION_API_URL"),
-        "model": "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16",
+        "model": os.getenv("DECISION_MODEL"),
     }
 
 
@@ -54,11 +42,14 @@ def _post_decide(state: Any, questions: Dict[str, dict]) -> Optional[dict]:
     key = os.getenv("DECISION_API_KEY", "")
     try:
         client = _get_decision_client(key)
-        resp = client.post(url, json={"state": state, "questions": questions})
+        payload = {"state": state, "questions": questions}
+        if os.getenv("DECISION_MODEL"):
+            payload["model"] = os.environ["DECISION_MODEL"]
+        resp = client.post(url, json=payload)
         resp.raise_for_status()
         return resp.json()
     except Exception as e:
-        logger.warning("Nemotron Decision API call failed (%s); skipping decision step", e)
+        logger.warning("Decision API call failed (%s), skipping decision step", type(e).__name__)
         return None
 
 
@@ -68,7 +59,7 @@ def route_query(
     graph_available: bool = True,
     rerank_available: bool = True,
 ) -> Optional[dict]:
-    """Use Nemotron Decision (~75ms) to adaptively pick optimal retrieval channels."""
+    """Ask the configured service to choose retrieval channels."""
     if not is_decision_configured() or not question:
         return None
 
@@ -100,10 +91,14 @@ def route_query(
     }
 
     data = _post_decide(state=f"User query: {question[:1500]}", questions=questions)
-    if not data or not isinstance(data.get("answers"), dict):
+    if not isinstance(data, dict) or not isinstance(data.get("answers"), dict):
         return None
 
-    ans = data["answers"]
+    ans = {key: data["answers"].get(key) for key in questions}
+    if any(not isinstance(v, dict) or v.get("choice") not in ("yes", "no") or
+           type(v.get("confidence", 0)) not in (float, int) or not 0 <= v.get("confidence", 0) <= 1
+           for v in ans.values()):
+        return None
     want_graph = ans.get("need_graph", {}).get("choice") == "yes"
     want_bm25 = ans.get("need_bm25", {}).get("choice") == "yes"
     want_rerank = ans.get("need_rerank", {}).get("choice") == "yes"
@@ -123,43 +118,18 @@ def route_query(
     }
 
 
-def check_groundedness(question: str, context: str, answer: str) -> Optional[dict]:
-    """Verify in ~75ms whether ``answer`` is factually supported by ``context``."""
-    if not is_decision_configured() or not answer or not context:
-        return None
+def check_groundedness(question: str, context: str, answer: str, *,
+                       documents=None, graph_summary=None) -> Optional[dict]:
+    """Return explicit coverage, including uncited or unchecked statements."""
+    from grounding import verify
 
-    # Keep payload comfortably under Nemotron's 8192-token / 64KB request limit
-    state = (
-        f"Question: {question[:500]}\n\n"
-        f"Retrieved Evidence:\n{context[:5500]}\n\n"
-        f"Generated Answer:\n{answer[:1600]}"
-    )
-    questions = {
-        "groundedness": {
-            "type": "choice",
-            "instructions": "Is the Generated Answer factually supported by the Retrieved Evidence without hallucinated claims?",
-            "criteria": {
-                "grounded": "All key claims in the answer are supported by the retrieved evidence (or the answer honestly states evidence is insufficient).",
-                "partial": "Mostly supported, with minor extrapolation beyond the retrieved evidence.",
-                "ungrounded": "Contains fabricated facts or contradicts the retrieved evidence.",
-            },
-        }
-    }
-    data = _post_decide(state=state, questions=questions)
-    if not data or "groundedness" not in (data.get("answers") or {}):
+    if not is_decision_configured() or not answer:
         return None
-
-    g = data["answers"]["groundedness"]
-    return {
-        "verdict": g.get("choice", "unknown"),
-        "confidence": round(float(g.get("confidence", 0.0)), 4),
-        "probabilities": g.get("probabilities"),
-        "decision_ms": data.get("ms"),
-    }
+    return verify(question, context, answer, documents, graph_summary, _post_decide)
 
 
 def decide_entity_duplicate(entity1: dict, entity2: dict) -> Optional[dict]:
-    """Millisecond binary duplicate decision for two graph entities via Nemotron."""
+    """Check whether two graph entities refer to the same object."""
     if not is_decision_configured():
         return None
 
@@ -181,7 +151,7 @@ def decide_entity_duplicate(entity1: dict, entity2: dict) -> Optional[dict]:
         }
     }
     data = _post_decide(state=state, questions=questions)
-    if not data or "same_entity" not in (data.get("answers") or {}):
+    if not isinstance(data, dict) or not isinstance(data.get("answers"), dict) or "same_entity" not in data["answers"]:
         return None
 
     d = data["answers"]["same_entity"]
@@ -190,11 +160,16 @@ def decide_entity_duplicate(entity1: dict, entity2: dict) -> Optional[dict]:
         if len(str(entity1.get("name", ""))) >= len(str(entity2.get("name", "")))
         else entity2.get("name", "")
     )
-    conf = round(float(d.get("confidence", 0.0)), 4)
-    # Nemotron confidence is the probability margin |p(yes)-p(no)|; require clear margin (>=0.55)
+    if not isinstance(d, dict) or d.get("choice") not in ("yes", "no"):
+        return None
+    conf = d.get("confidence")
+    if type(conf) not in (float, int) or not 0.0 <= conf <= 1.0:
+        return None
+    # Require a clear probability margin before confirming a duplicate.
+    conf = round(conf, 4)
     return {
         "are_duplicates": d.get("choice") == "yes" and conf >= 0.55,
         "confidence": conf,
-        "reasoning": f"NVIDIA Nemotron-3.5-Decision-8B 快速判定 ({data.get('ms', 0)}ms)",
+        "reasoning": f"决策模型判定 ({data.get('ms', 0)}ms)",
         "suggested_name": suggested,
     }

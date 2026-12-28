@@ -105,7 +105,7 @@ class TieredCache:
                 )
                 client.ping()
                 self._redis = client
-                logger.info("Connected to Redis L2 cache at %s", url)
+                logger.info("Connected to Redis L2 cache")
             except Exception as e:
                 logger.warning("Redis L2 cache unavailable (%s); continuing with L1 only", e)
                 self._redis = None

@@ -217,9 +217,8 @@
       }
       const names = pathData.nodes.map((n) => n.name);
       names.forEach((n) => this.pathNodes.add(n));
-      for (let i = 0; i < names.length - 1; i++) {
-        this.pathEdges.add(`${names[i]}||${names[i + 1]}`);
-        this.pathEdges.add(`${names[i + 1]}||${names[i]}`);
+      for (const rel of pathData.relations || []) {
+        this.pathEdges.add(JSON.stringify([rel.source, rel.target, rel.type || rel.relation]));
       }
       const first = this.nodeMap.get(names[0]);
       if (first) this.focusNode(first.name, false);
@@ -579,7 +578,7 @@
       };
 
       const isEdgeLit = (edge) => {
-        if (hasPath) return this.pathEdges.has(`${edge.source}||${edge.target}`);
+        if (hasPath) return this.pathEdges.has(JSON.stringify([edge.source, edge.target, edge.relation]));
         if (focus) return edge.src === focus || edge.tgt === focus;
         if (hasTypeFilter) return edge.src.type === this.highlightType || edge.tgt.type === this.highlightType;
         return true;
@@ -593,7 +592,7 @@
       const edgeLabelsToDraw = [];
       for (const e of this.edges) {
         const lit = isEdgeLit(e);
-        const onPath = hasPath && this.pathEdges.has(`${e.source}||${e.target}`);
+        const onPath = hasPath && lit;
         const a = e.src;
         const b = e.tgt;
         const dx = b.x - a.x;

@@ -335,7 +335,7 @@ def track_llm_call(func: Callable) -> Callable:
             duration = time.perf_counter() - start
 
             logger.info(
-                f"LLM call completed",
+                "LLM call completed",
                 extra={
                     "function": func.__name__,
                     "duration_ms": round(duration * 1000, 2),
@@ -364,7 +364,7 @@ def track_embedding_call(func: Callable) -> Callable:
             metrics.embedding_batch_size.observe(batch_size)
 
             logger.info(
-                f"Embedding call completed",
+                "Embedding call completed",
                 extra={
                     "function": func.__name__,
                     "duration_ms": round(duration * 1000, 2),

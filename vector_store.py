@@ -1,293 +1,242 @@
-"""Pluggable Vector Store abstraction: zero-dependency local FAISS + distributed Rust Qdrant.
+"""Qdrant storage for tenant-scoped document and generated-question vectors.
 
-Architecture
-------------
-- ``VECTOR_BACKEND=faiss`` (default, single-node zero-dependency):
-  Per-tenant FAISS indexes (``IndexFlatL2`` / ``IndexHNSWFlat``) persisted under
-  ``tenant_data/<tenant_id>/``.
-- ``VECTOR_BACKEND=qdrant`` (or auto-selected when ``QDRANT_URL`` is set):
-  Connects to a Rust-powered Qdrant server (single-node or multi-node cluster)
-  using pure HTTP/JSON via ``httpx`` (zero heavy client dependency).
-  * Two collections: ``byrag_questions`` and ``byrag_documents`` (auto-created with
-    Cosine distance + HNSW on first write, matching actual embedding dimension).
-  * Strict multi-tenancy via ``tenant_id`` payload filter + keyword payload index.
-  * Supports real-time multi-node concurrent writes without shared disk locks,
-    plus single-document deletion by ``source`` payload filter!
+Published batches are selected by the signed corpus snapshot. A partial upload
+is never visible to readers. Points written before batch IDs were introduced
+remain addressable through the legacy scope.
 """
 
 from __future__ import annotations
 
 import hashlib
-import logging
 import os
 import threading
+import uuid
 from functools import lru_cache
-from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 import numpy as np
 
-logger = logging.getLogger(__name__)
+LEGACY_BATCH = "legacy"
+_DEFAULT_URL = "http://127.0.0.1:6333"
 
 
-def resolve_vector_backend() -> str:
-    explicit = (os.getenv("VECTOR_BACKEND") or "").strip().lower()
-    if explicit in ("qdrant", "faiss"):
-        return explicit
-    return "qdrant" if (os.getenv("QDRANT_URL") or "").strip() else "faiss"
+class VectorSchemaError(ValueError):
+    """The configured collections cannot hold this embedding space."""
 
 
 def get_vector_store_info() -> dict:
-    backend = resolve_vector_backend()
-    return {
-        "backend": backend,
-        "qdrant_url": os.getenv("QDRANT_URL") if backend == "qdrant" else None,
-        "engine": "Qdrant (Rust HNSW)" if backend == "qdrant" else "FAISS (C++ FlatL2/HNSW)",
-    }
+    ok, _ = get_qdrant_store().health()
+    return {"backend": "qdrant", "engine": "Qdrant", "reachable": ok}
 
 
 def _stable_point_id(tenant_id: str, kind: str, key: str) -> str:
-    """Deterministic UUID-formatted point ID for idempotent Qdrant upserts."""
-    digest = hashlib.sha256(f"{tenant_id}\x00{kind}\x00{key}".encode("utf-8")).hexdigest()[:32]
-    return f"{digest[:8]}-{digest[8:12]}-{digest[12:16]}-{digest[16:20]}-{digest[20:32]}"
+    digest = hashlib.sha256(f"{tenant_id}\x00{kind}\x00{key}".encode()).digest()
+    return str(uuid.UUID(bytes=digest[:16]))
+
+
+def _tenant_filter(tenant_id: str, batches=None) -> dict:
+    if not tenant_id:
+        raise ValueError("A tenant is required for vector operations.")
+    filt = {"must": [{"key": "tenant_id", "match": {"value": tenant_id}}]}
+    if batches is None:
+        return filt
+    if not batches:
+        raise ValueError("A published corpus must contain at least one batch.")
+    conditions = []
+    ids = [b for b in batches if b != LEGACY_BATCH]
+    if ids:
+        conditions.append({"key": "batch_id", "match": {"any": ids}})
+    if LEGACY_BATCH in batches:
+        conditions.append({"is_empty": {"key": "batch_id"}})
+    filt["should"] = conditions
+    return filt
 
 
 class QdrantVectorStore:
-    """Lightweight HTTP client for Rust-powered Qdrant multi-tenant vector search."""
-
-    def __init__(
-        self,
-        url: Optional[str] = None,
-        api_key: Optional[str] = None,
-        collection_prefix: Optional[str] = None,
-        timeout: float = 20.0,
-    ):
-        self.url = (url or os.getenv("QDRANT_URL") or "http://127.0.0.1:6333").rstrip("/")
-        self.api_key = api_key if api_key is not None else os.getenv("QDRANT_API_KEY", "")
+    def __init__(self, url=None, api_key=None, collection_prefix=None, timeout=20.0):
+        self.url = (url or os.getenv("QDRANT_URL") or _DEFAULT_URL).rstrip("/")
         self.prefix = (collection_prefix or os.getenv("QDRANT_COLLECTION_PREFIX") or "byrag").strip()
         self.docs_collection = f"{self.prefix}_documents"
         self.questions_collection = f"{self.prefix}_questions"
-
-        headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["api-key"] = self.api_key
-            headers["Authorization"] = f"Bearer {self.api_key}"
+        key = api_key if api_key is not None else os.getenv("QDRANT_API_KEY", "")
+        headers = {"api-key": key, "Authorization": f"Bearer {key}"} if key else {}
         self._client = httpx.Client(base_url=self.url, headers=headers, timeout=timeout, trust_env=False)
-        self._ensured: Dict[str, int] = {}
         self._lock = threading.Lock()
 
-    def close(self) -> None:
+    def close(self):
         self._client.close()
 
-    def health(self) -> Tuple[bool, Optional[str]]:
+    def health(self):
         try:
-            r = self._client.get("/collections", timeout=2.5)
-            r.raise_for_status()
+            self._client.get("/collections", timeout=2.5).raise_for_status()
             return True, None
-        except Exception as e:
-            return False, str(e)
+        except httpx.HTTPError as exc:
+            return False, type(exc).__name__
 
-    def ensure_collection(self, name: str, vector_dim: int) -> None:
+    def ensure_collection(self, name: str, vector_dim: int):
         with self._lock:
-            if self._ensured.get(name) == vector_dim:
-                return
-            r = self._client.get(f"/collections/{name}")
+            path = f"/collections/{name}"
+            r = self._client.get(path)
             if r.status_code == 404:
-                create_resp = self._client.put(
-                    f"/collections/{name}",
-                    json={
-                        "vectors": {
-                            "size": int(vector_dim),
-                            "distance": "Cosine",
-                            "on_disk": False,
-                        },
-                        "hnsw_config": {"m": 16, "ef_construct": 128, "on_disk": False},
-                    },
+                created = self._client.put(path, json={
+                    "vectors": {"size": int(vector_dim), "distance": "Cosine"},
+                    "hnsw_config": {"m": 16, "ef_construct": 128},
+                })
+                if created.status_code != 409:  # A different worker may have won creation.
+                    created.raise_for_status()
+                    for field in ("tenant_id", "batch_id", "source", "doc_id"):
+                        self._client.put(
+                            f"{path}/index?wait=true",
+                            json={"field_name": field, "field_schema": "keyword"},
+                        ).raise_for_status()
+                    return
+                r = self._client.get(path)
+            r.raise_for_status()
+            cfg = r.json()["result"]["config"]["params"]["vectors"]
+            if int(cfg["size"]) != int(vector_dim) or cfg.get("distance") != "Cosine":
+                raise VectorSchemaError(
+                    f"Qdrant collection {name} does not match the embedding dimension or distance. "
+                    "Use a new QDRANT_COLLECTION_PREFIX and rebuild from source."
                 )
-                create_resp.raise_for_status()
-                # Create keyword payload indexes for fast tenant & source filtering
-                for field_name in ("tenant_id", "source", "doc_id"):
-                    self._client.put(
-                        f"/collections/{name}/index?wait=true",
-                        json={"field_name": field_name, "field_schema": "keyword"},
-                    )
-                logger.info("Created Qdrant collection '%s' (dim=%d, Cosine HNSW)", name, vector_dim)
-            else:
-                r.raise_for_status()
-                existing_size = (
-                    (r.json().get("result") or {})
-                    .get("config", {})
-                    .get("params", {})
-                    .get("vectors", {})
-                    .get("size")
-                )
-                if existing_size and int(existing_size) != int(vector_dim):
-                    raise ValueError(
-                        f"Qdrant collection '{name}' dimension ({existing_size}) != vector dimension ({vector_dim})."
-                    )
-            self._ensured[name] = int(vector_dim)
 
-    def upsert_documents(self, tenant_id: str, documents: List[dict], vectors: np.ndarray) -> int:
-        if not documents or vectors.size == 0:
+    def _upsert(self, collection, rows, vectors, make_point):
+        if not rows:
             return 0
-        dim = int(vectors.shape[1])
-        self.ensure_collection(self.docs_collection, dim)
-
-        points = []
-        for doc, vec in zip(documents, vectors):
-            doc_id = str(doc["id"])
-            points.append({
-                "id": _stable_point_id(tenant_id, "doc", doc_id),
-                "vector": vec.astype("float32").tolist(),
-                "payload": {
-                    "tenant_id": tenant_id,
-                    "doc_id": doc_id,
-                    "text": doc.get("text", ""),
-                    "source": doc.get("source") or "",
-                    "chunk_size": int(doc.get("chunk_size") or 0),
-                },
-            })
-
-        for start in range(0, len(points), 128):
-            batch = points[start:start + 128]
-            resp = self._client.put(
-                f"/collections/{self.docs_collection}/points?wait=true",
-                json={"points": batch},
-            )
+        if vectors.ndim != 2 or len(rows) != vectors.shape[0] or not np.isfinite(vectors).all():
+            raise ValueError("Embedding count, shape or values are invalid.")
+        self.ensure_collection(collection, vectors.shape[1])
+        for start in range(0, len(rows), 128):
+            points = []
+            for i in range(start, min(start + 128, len(rows))):
+                point_id, payload = make_point(i, rows[i])
+                points.append({"id": point_id, "vector": vectors[i].tolist(), "payload": payload})
+            resp = self._client.put(f"/collections/{collection}/points?wait=true", json={"points": points})
             resp.raise_for_status()
-        return len(points)
+        return len(rows)
 
-    def upsert_questions(
-        self,
-        tenant_id: str,
-        questions: List[str],
-        question_to_doc_mapping: Dict[str, Any],
-        vectors: np.ndarray,
-    ) -> int:
-        if not questions or vectors.size == 0:
-            return 0
-        dim = int(vectors.shape[1])
-        self.ensure_collection(self.questions_collection, dim)
-
-        points = []
-        for idx, (q, vec) in enumerate(zip(questions, vectors)):
-            mapped = question_to_doc_mapping.get(q)
-            doc_ids = [mapped] if isinstance(mapped, str) else list(mapped or [])
-            points.append({
-                "id": _stable_point_id(tenant_id, "q", f"{idx}:{q}"),
-                "vector": vec.astype("float32").tolist(),
-                "payload": {
-                    "tenant_id": tenant_id,
-                    "question": q,
-                    "doc_ids": doc_ids,
-                },
-            })
-
-        for start in range(0, len(points), 128):
-            batch = points[start:start + 128]
-            resp = self._client.put(
-                f"/collections/{self.questions_collection}/points?wait=true",
-                json={"points": batch},
-            )
-            resp.raise_for_status()
-        return len(points)
-
-    def search_documents(
-        self,
-        tenant_id: str,
-        query_vector: np.ndarray,
-        limit: int = 10,
-        source_filter: Optional[str] = None,
-    ) -> List[dict]:
-        vec = np.asarray(query_vector, dtype="float32").flatten().tolist()
-        must = [{"key": "tenant_id", "match": {"value": tenant_id}}]
-        if source_filter:
-            must.append({"key": "source", "match": {"value": source_filter}})
-
-        resp = self._client.post(
-            f"/collections/{self.docs_collection}/points/query",
-            json={
-                "query": vec,
-                "limit": int(limit),
-                "filter": {"must": must},
-                "with_payload": True,
-                "with_vector": False,
-            },
-        )
-        if resp.status_code == 404:
-            return []
-        resp.raise_for_status()
-        points = (resp.json().get("result") or {}).get("points") or []
-        results = []
-        for pt in points:
-            pl = pt.get("payload") or {}
-            score = float(pt.get("score", 0.0))
-            # Convert cosine similarity to distance-like metric for uniform downstream display
-            results.append({
-                "doc_id": pl.get("doc_id"),
-                "text": pl.get("text", ""),
-                "source": pl.get("source"),
-                "cosine_score": round(score, 6),
-                "distance": round(max(0.0, 1.0 - score), 6),
-            })
-        return results
-
-    def search_questions(
-        self,
-        tenant_id: str,
-        query_vector: np.ndarray,
-        limit: int = 10,
-    ) -> List[dict]:
-        vec = np.asarray(query_vector, dtype="float32").flatten().tolist()
-        resp = self._client.post(
-            f"/collections/{self.questions_collection}/points/query",
-            json={
-                "query": vec,
-                "limit": int(limit),
-                "filter": {"must": [{"key": "tenant_id", "match": {"value": tenant_id}}]},
-                "with_payload": True,
-                "with_vector": False,
-            },
-        )
-        if resp.status_code == 404:
-            return []
-        resp.raise_for_status()
-        points = (resp.json().get("result") or {}).get("points") or []
-        results = []
-        for pt in points:
-            pl = pt.get("payload") or {}
-            score = float(pt.get("score", 0.0))
-            results.append({
-                "question": pl.get("question", ""),
-                "doc_ids": pl.get("doc_ids") or [],
-                "cosine_score": round(score, 6),
-                "distance": round(max(0.0, 1.0 - score), 6),
-            })
-        return results
-
-    def delete_tenant(self, tenant_id: str) -> None:
-        filt = {"filter": {"must": [{"key": "tenant_id", "match": {"value": tenant_id}}]}}
-        for col in (self.docs_collection, self.questions_collection):
-            try:
-                self._client.post(f"/collections/{col}/points/delete?wait=true", json=filt)
-            except Exception as e:
-                logger.debug("Qdrant delete_tenant skipped on %s: %s", col, e)
-
-    def delete_source(self, tenant_id: str, source: str) -> None:
-        filt = {
-            "filter": {
-                "must": [
-                    {"key": "tenant_id", "match": {"value": tenant_id}},
-                    {"key": "source", "match": {"value": source}},
-                ]
+    def upsert_documents(self, tenant_id, documents, vectors, *, batch_id=None):
+        def point(_, doc):
+            key = str(doc["id"])
+            payload = {
+                "tenant_id": tenant_id, "doc_id": key, "text": doc["text"],
+                "source": doc.get("source") or "", "chunk_size": int(doc.get("chunk_size") or 0),
             }
-        }
-        try:
-            self._client.post(f"/collections/{self.docs_collection}/points/delete?wait=true", json=filt)
-        except Exception as e:
-            logger.debug("Qdrant delete_source skipped: %s", e)
+            if batch_id:
+                payload["batch_id"] = batch_id
+                key = f"{batch_id}:{key}"
+            return _stable_point_id(tenant_id, "doc", key), payload
+
+        return self._upsert(self.docs_collection, documents, vectors, point)
+
+    def upsert_questions(self, tenant_id, questions, question_to_doc_mapping, vectors, *, batch_id=None):
+        def point(i, question):
+            mapped = question_to_doc_mapping[question]
+            doc_ids = [mapped] if isinstance(mapped, str) else list(mapped)
+            payload = {"tenant_id": tenant_id, "question": question, "doc_ids": doc_ids}
+            key = f"{i}:{question}"
+            if batch_id:
+                payload["batch_id"] = batch_id
+                key = f"{batch_id}:{key}"
+            return _stable_point_id(tenant_id, "q", key), payload
+
+        return self._upsert(self.questions_collection, questions, vectors, point)
+
+    def _search(self, collection, tenant_id, query_vector, limit, batches):
+        vector = np.asarray(query_vector, dtype="float32").flatten().tolist()
+        resp = self._client.post(f"/collections/{collection}/points/query", json={
+            "query": vector, "limit": int(limit), "filter": _tenant_filter(tenant_id, batches),
+            "with_payload": True, "with_vector": False,
+        })
+        resp.raise_for_status()
+        for pt in resp.json()["result"]["points"]:
+            score = float(pt["score"])
+            yield pt["payload"], round(max(0.0, 1.0 - score), 6)
+
+    def search_documents(self, tenant_id, query_vector, limit=10, *, batches=None):
+        return [
+            {"doc_id": p["doc_id"], "source": p.get("source"), "text": p["text"], "distance": d}
+            for p, d in self._search(self.docs_collection, tenant_id, query_vector, limit, batches)
+        ]
+
+    def search_questions(self, tenant_id, query_vector, limit=10, *, batches=None):
+        return [
+            {"question": p["question"], "doc_ids": p["doc_ids"], "distance": d}
+            for p, d in self._search(self.questions_collection, tenant_id, query_vector, limit, batches)
+        ]
+
+    def counts(self, tenant_id: str, batches=None) -> dict:
+        result = {}
+        for kind, name in (("documents", self.docs_collection), ("questions", self.questions_collection)):
+            resp = self._client.post(f"/collections/{name}/points/count", json={
+                "filter": _tenant_filter(tenant_id, batches), "exact": True,
+            }, timeout=5.0)
+            if resp.status_code == 404:
+                result[kind] = 0
+                continue
+            resp.raise_for_status()
+            result[kind] = int(resp.json()["result"]["count"])
+        return result
+
+    def _pages(self, collection, tenant, batches=None, *, copy_vectors=False):
+        params = {"filter": _tenant_filter(tenant, batches), "limit": 128,
+                  "with_payload": True if copy_vectors else ["batch_id"], "with_vector": copy_vectors}
+        while True:
+            response = self._client.post(f"/collections/{collection}/points/scroll", json=params)
+            response.raise_for_status()
+            result = response.json()["result"]
+            yield result["points"]
+            offset = result.get("next_page_offset")
+            if offset is None:
+                break
+            if not result["points"] or offset == params.get("offset"):
+                raise VectorSchemaError("Qdrant returned an invalid scroll cursor.")
+            params["offset"] = offset
+
+    def batch_counts(self, tenant):
+        totals = {}
+        for kind, col in (("documents", self.docs_collection), ("questions", self.questions_collection)):
+            for page in self._pages(col, tenant):
+                for point in page:
+                    batch = (point.get("payload") or {}).get("batch_id") or LEGACY_BATCH
+                    totals.setdefault(batch, {"documents": 0, "questions": 0})[kind] += 1
+        return totals
+
+    def copy_batches(self, tenant, batches, new_batch):
+        """Copy only published points with fresh IDs, in bounded pages. No embedding calls."""
+        if not batches or new_batch in batches:
+            raise ValueError("Expected a new batch and an explicit source selection.")
+        for kind, col in (("doc", self.docs_collection), ("q", self.questions_collection)):
+            for page in self._pages(col, tenant, batches, copy_vectors=True):
+                points = []
+                for old in page:
+                    payload = old["payload"]
+                    if payload.get("tenant_id") != tenant or (payload.get("batch_id") or LEGACY_BATCH) not in batches:
+                        raise VectorSchemaError("Unexpected point outside the published tenant batches.")
+                    points.append({
+                        "id": _stable_point_id(tenant, kind, f"{new_batch}:{old['id']}"),
+                        "vector": old["vector"], "payload": dict(payload, batch_id=new_batch),
+                    })
+                if points:
+                    self._client.put(f"/collections/{col}/points?wait=true", json={"points": points}).raise_for_status()
+
+    def delete_tenant(self, tenant_id: str, *, batches=None):
+        for col in (self.docs_collection, self.questions_collection):
+            resp = self._client.post(
+                f"/collections/{col}/points/delete?wait=true",
+                json={"filter": _tenant_filter(tenant_id, batches)},
+            )
+            if resp.status_code != 404:
+                resp.raise_for_status()
 
 
 @lru_cache(maxsize=4)
-def get_qdrant_store(url: Optional[str] = None, api_key: Optional[str] = None, prefix: Optional[str] = None) -> QdrantVectorStore:
+def _store(url, api_key, prefix):
     return QdrantVectorStore(url=url, api_key=api_key, collection_prefix=prefix)
+
+
+def get_qdrant_store():
+    return _store(
+        os.getenv("QDRANT_URL") or _DEFAULT_URL,
+        os.getenv("QDRANT_API_KEY", ""),
+        os.getenv("QDRANT_COLLECTION_PREFIX") or "byrag",
+    )

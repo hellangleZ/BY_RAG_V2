@@ -1,6 +1,7 @@
 import os
 import re
 import csv
+import io
 import socket
 import ipaddress
 import logging
@@ -46,7 +47,7 @@ def load_documents_from_csv(file_path):
     basename = os.path.basename(file_path)
 
     content = _read_text_with_fallback(file_path)
-    reader = csv.DictReader(content.splitlines())
+    reader = csv.DictReader(io.StringIO(content, newline=""))
     if not reader.fieldnames:
         return documents
 
@@ -59,7 +60,7 @@ def load_documents_from_csv(file_path):
         if not any(row.values()):
             continue
 
-        doc_id = row.get("id") or f"{basename}_row_{row_idx}"
+        doc_id = f"{basename}_row_{row_idx}"  # external CSV ids are not globally unique
         if "text" in row and row["text"]:
             text = row["text"]
         else:
@@ -232,7 +233,7 @@ def split_into_sections(text: str):
     sections = []
     # Keep any meaningful preface before the first heading
     preface = text[:matches[0].start()].strip()
-    if len(preface) >= 40:
+    if preface:
         sections.append(("序言/前言", preface))
 
     for i, m in enumerate(matches):
@@ -352,7 +353,7 @@ def load_documents(directory, chunk_sizes=None, specific_files=None):
 
         for doc in docs:
             source = doc.get("source") or filename
-            for chunk_size in chunk_sizes:
+            for chunk_size in dict.fromkeys(chunk_sizes):
                 chunks = chunk_text(doc["text"], chunk_size, source_name=source)
                 for idx, chunk in enumerate(chunks):
                     documents.append({

@@ -265,7 +265,7 @@
       return `<button type="button" class="cite-pill" data-cite-idx="${idx}"><span class="cite-idx">[${idx + 1}]</span><span>${escapeHtml(s.source || s.id || "片段")}</span><span class="muted">${score}</span></button>`;
     });
     if (graphCtx && (graphCtx.entities?.length || graphCtx.relations?.length)) {
-      pills.push(`<button type="button" class="cite-pill" data-cite-graph="1"><span class="cite-idx">KG</span><span>${graphCtx.entities?.length || 0} 实体 · ${graphCtx.relations?.length || 0} 关系</span></button>`);
+      pills.push(`<button type="button" class="cite-pill" data-cite-graph="1"><span class="cite-idx">[G]</span><span>${graphCtx.entities?.length || 0} 实体 · ${graphCtx.relations?.length || 0} 关系</span></button>`);
     }
 
     bar.innerHTML = `
@@ -306,9 +306,20 @@
       ? [rd.use_bm25 && "BM25", rd.use_rerank && "Rerank", rd.use_graph && "Graph"].filter(Boolean).join(" + ") || "Vector"
       : "";
     const gd = data.groundedness;
+    const verdictLabel = (v) => ({
+      grounded: "已核验", partial: "部分核验", insufficient: "资料不足",
+      ungrounded: "与资料矛盾", unknown: "未核验",
+    }[v] || "未核验");
     const groundBadge = gd
-      ? `<span class="badge ${gd.verdict === "grounded" ? "badge-ok" : "badge-warn"}">${gd.verdict === "grounded" ? "Grounded" : gd.verdict} ${(gd.confidence * 100).toFixed(0)}%</span>`
+      ? `<span class="badge ${gd.verdict === "grounded" ? "badge-ok" : "badge-warn"}">${escapeHtml(verdictLabel(gd.verdict))} · ${Number(gd.checked_claims || 0)}/${Number(gd.total_claims || 0)}</span>`
       : "";
+    const characters = Array.from(data.answer || "");
+    const checks = (gd?.checks || []).map((check) => {
+      const claim = characters.slice(check.start, check.end).join("").trim();
+      const refs = [...new Set((check.evidence || []).map((e) => `[${e.ref}]`))].join(" ");
+      const reason = {budget: "达到核验次数上限", service_error: "核验服务不可用", missing_evidence: "缺少对应资料"}[check.reason];
+      return `<li><strong>${escapeHtml(verdictLabel(check.verdict))}</strong> ${escapeHtml(reason || refs)} · ${escapeHtml(claim)}</li>`;
+    }).join("");
 
     container.innerHTML = `
       <div class="msg-bubble">
@@ -323,6 +334,7 @@
         </div>
         <div class="answer-body">${renderMarkdown(data.answer)}</div>
         <div class="citations-slot"></div>
+        ${checks ? `<details class="ground-checks"><summary>查看逐条核验依据</summary><ol>${checks}</ol></details>` : ""}
       </div>
     `;
     mountCitations(container, data);
@@ -356,6 +368,7 @@
     let metaData = { source_documents: [], related_questions: [], graph_context: null, graph_enhanced: false };
     let answerText = "";
     let initialized = false;
+    let completed = false;
 
     const ensureLayout = () => {
       if (initialized) return;
@@ -400,6 +413,7 @@
           if (ansEl) ansEl.innerHTML = renderMarkdown(answerText);
           $("#chat-messages").scrollTop = $("#chat-messages").scrollHeight;
         } else if (evName === "done") {
+          completed = true;
           renderAssistantBubble(loadingEl, {
             ...metaData,
             answer: payload.answer || answerText,
@@ -411,6 +425,7 @@
         }
       }
     }
+    if (!completed) throw new Error("回答传输中断，请重新提问。");
   }
 
   function applyQueryMode(mode) {
@@ -814,7 +829,7 @@
     box.classList.remove("hidden");
   }
 
-  // --- Entity Dedup UI (with Swap Survivor button & Nemotron Verdict) ------
+  // --- Entity Dedup UI (with Swap Survivor button & Model Verdict) ------
   async function scanDedupCandidates() {
     const threshold = $("#dedup-threshold").value;
     const listEl = $("#dedup-results-list");
@@ -886,7 +901,7 @@
                 body: JSON.stringify({ entity1: pair.entity1, entity2: pair.entity2 }),
               });
               out.className = `dedup-verdict ${v.are_duplicates ? "badge-ok" : "badge-warn"}`;
-              out.textContent = `${v.are_duplicates ? "判定为同一实体，建议合并" : "判定为不同实体，不建议合并"} · 置信度 ${(v.confidence * 100).toFixed(0)}% · ${v.reasoning}`;
+              out.textContent = v.skip ? v.reasoning : `${v.are_duplicates ? "判定为同一实体，建议合并" : "判定为不同实体，不建议合并"} · 置信度 ${(v.confidence * 100).toFixed(0)}% · ${v.reasoning}`;
               out.classList.remove("hidden");
             } catch (err) { toast(err.message, "err"); }
             finally { btn.disabled = false; }
@@ -919,15 +934,24 @@
             const pair = candidates[i];
             btn.disabled = true;
             try {
-              const resM = await apiFetch("/graph/dedup/merge", {
+              const merge = (preview) => apiFetch("/graph/dedup/merge", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                   surviving_name: pair.entity1.name,
                   merged_name: pair.entity2.name,
-                  merge_description: true,
+                  merge_description: true, preview,
                 }),
               });
+              const plan = await merge(true);
+              const conflicts = Object.entries(plan.attribute_conflicts || {})
+                .map(([name, values]) => name + " · " + values.join(" / ")).join("\n");
+              if (!confirm([plan.message, conflicts, "确认合并这两个实体？"].filter(Boolean).join("\n"))) {
+                btn.disabled = false;
+                return;
+              }
+              const resM = await merge(false);
+              rememberMerge(resM.undo_id);
               toast(resM.message || "合并成功");
               btn.closest(".dedup-card")?.remove();
               refreshGraphStats();
@@ -940,7 +964,28 @@
     } catch (err) { listEl.innerHTML = `<div class="inline-error">${escapeHtml(err.message)}</div>`; }
   }
 
+  function rememberMerge(id) {
+    const button = $("#dedup-undo-btn");
+    button.dataset.undoId = id || "";
+    button.classList.toggle("hidden", !id);
+  }
+
   function bindGraph() {
+    $("#dedup-undo-btn").addEventListener("click", async (event) => {
+      const btn = event.currentTarget;
+      btn.disabled = true;
+      try {
+        const result = await apiFetch("/graph/dedup/undo", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ undo_id: btn.dataset.undoId }),
+        });
+        rememberMerge(result.undo_id);
+        toast("已还原合并前的实体和关系");
+        await initGraphView();
+        await scanDedupCandidates();
+      } catch (err) { toast(err.message, "err"); }
+      finally { btn.disabled = false; }
+    });
     $$(".sub-tab").forEach((tab) => {
       tab.addEventListener("click", () => {
         $$(".sub-tab").forEach((t) => t.classList.remove("active"));
@@ -1044,7 +1089,12 @@
         const { relLabelMap } = buildOntologyMaps(state.ontology);
         const nodes = res.path.nodes || [];
         const rels = res.path.relations || [];
-        box.textContent = nodes.map((n, i) => (rels[i] ? `${n.name} —[${relLabelMap[rels[i].type] || rels[i].type}]→ ` : n.name)).join("");
+        box.textContent = nodes.map((n, i) => {
+          const r = rels[i];
+          if (!r) return n.name;
+          const label = relLabelMap[r.type] || r.type;
+          return n.name + (r.source === n.name ? ` —[${label}]→ ` : ` ←[${label}]— `);
+        }).join("");
         state.kg?.highlightPath(res.path);
       } catch (err) { box.textContent = `失败: ${err.message}`; }
     });
@@ -1064,7 +1114,12 @@
             chunk_size: 4000,
           }),
         });
-        toast(`写入成功: ${res.unique_entities} 实体, ${res.unique_relations} 关系`);
+        if (res.status === "partial_success") {
+          toast(`已写入 ${res.unique_entities} 个实体，${res.errors.length} 个分块抽取失败，请复核。`, "err");
+          initGraphView();
+          return;
+        }
+        toast(`已写入 ${res.unique_entities} 个实体、${res.unique_relations} 条关系`);
         $("#graph-text-input").value = "";
         $("#pop-extract").classList.add("hidden");
         initGraphView();
@@ -1116,7 +1171,7 @@
 
     $("#dedup-auto-btn").addEventListener("click", async () => {
       const threshold = $("#dedup-threshold").value || "0.78";
-      if (!confirm(`确定启动一键智能自动合并？\n系统将扫描相似度 ≥ ${threshold} 的同类型候选，由大模型批量深度语义仲裁：\n• 置信度 ≥ 85% 的真重复实体：自动无损合并并迁移全部出入边\n• 置信度 ≥ 85% 的误报别名对：自动清理污染别名，防止再次弹窗`)) {
+      if (!confirm(`确定自动处理相似度 ≥ ${threshold} 的同类型候选吗？\n模型置信度达到 85% 时，系统会清理误报别名或合并实体并迁移关系。\n每次最多合并 20 对。可按倒序撤销合并，其他图谱变更会结束撤销记录。`)) {
         return;
       }
       const btn = $("#dedup-auto-btn");
@@ -1124,7 +1179,7 @@
       btn.disabled = true;
       btn.textContent = "大模型批量仲裁中...";
       try {
-        const res = await apiFetch(`/graph/dedup/auto-resolve?min_similarity=${threshold}&min_confidence=0.85&max_merges=100`, {
+        const res = await apiFetch(`/graph/dedup/auto-resolve?min_similarity=${threshold}&min_confidence=0.85&max_merges=20`, {
           method: "POST",
         });
         const merges = res.merges || [];
@@ -1132,11 +1187,12 @@
         summaryBox.innerHTML = `
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
             <strong style="color:var(--text-strong);">自动去重完成：扫描 ${res.scanned_candidates} 对 · 安全合并 ${res.merged_count} 对 · 自愈清理误报别名 ${cleaned} 处 · 保留人工复核 ${Math.max(0, res.skipped_count - cleaned)} 对</strong>
-            <span class="badge badge-ok">LLM Semantic Verified</span>
+            <span class="badge badge-ok">模型判定</span>
           </div>
-          ${merges.length ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;">${merges.slice(0, 30).map((m) => `<span class="badge" title="${escapeHtml(m.reasoning || '')}">${escapeHtml(m.kept)} ← ${escapeHtml(m.merged)} (${Math.round(m.confidence * 100)}%, +${m.rels_migrated}边)</span>`).join("")}</div>` : `<div class="muted" style="margin-top:6px;">当前图谱没有达到自动合并置信度（≥85%）的重复实体，非常干净。</div>`}
+          ${merges.length ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;">${merges.slice(0, 30).map((m) => `<span class="badge" title="${escapeHtml(m.reasoning || '')}">${escapeHtml(m.kept)} ← ${escapeHtml(m.merged)} (${Math.round(m.confidence * 100)}%, +${m.rels_migrated}边)</span>`).join("")}</div>` : `<div class="muted" style="margin-top:6px;">没有执行自动合并。未通过模型确认的候选仍可人工复核。</div>`}
         `;
         summaryBox.classList.remove("hidden");
+        if (res.merges?.length) rememberMerge(res.merges.at(-1).undo_id);
         toast(`一键自动合并完成：合并 ${res.merged_count} 对，清理 ${cleaned} 处误报别名`);
         refreshGraphStats();
         await scanDedupCandidates();
@@ -1189,18 +1245,33 @@
       $("#kpi-questions").textContent = stats.total_questions;
       $("#kpi-bm25").textContent = stats.bm25_available ? "已就绪" : "未启用";
 
+      const maintenance = $("#corpus-maintenance-info");
+      maintenance.classList.toggle("hidden", !stats.ready);
+      const retired = stats.unreferenced_points;
+      maintenance.textContent = [
+        `快照 ${(Number(stats.snapshot_bytes || 0) / 1024).toFixed(1)} KiB`,
+        `活跃批次 ${stats.active_batches || 0}`,
+        stats.build_ms != null && `最近构建 ${Number(stats.build_ms).toFixed(0)} ms`,
+        retired && `未引用向量 ${retired.documents + retired.questions}`,
+      ].filter(Boolean).join(" · ");
+
       $("#corpus-status-dot").className = `dot ${stats.ready ? "dot-ok" : "dot-warn"}`;
-      $("#corpus-status-text").textContent = stats.ready ? "知识库就绪" : "尚未索引";
+      $("#corpus-status-text").textContent = stats.ready ? "知识库就绪" : (stats.index_issue ? "索引异常" : "尚未索引");
+      const issue = $("#corpus-index-issue");
+      issue.classList.toggle("hidden", !stats.index_issue);
+      issue.textContent = stats.index_issue ? "索引暂不可用。请联系服务端管理员。\n" + stats.index_issue : "";
       $("#corpus-mini-meta").textContent = stats.ready
         ? `${stats.file_count} 文件 · ${stats.total_chunks} 分块 · ${stats.total_questions} 问题`
-        : "上传文档以启用检索";
+        : (stats.index_issue ? "请到知识库查看异常" : "上传文档以启用检索");
 
       if (!stats.bm25_available) $("#opt-bm25").checked = false;
-      $("#empty-upload-cta").classList.toggle("hidden", stats.ready);
+      const buildBm25 = $("#build-use-bm25");
+      if (!buildBm25.dataset.edited) buildBm25.checked = stats.ready ? stats.bm25_available : true;
+      $("#empty-upload-cta").classList.toggle("hidden", stats.ready || Boolean(stats.index_issue));
 
       const listEl = $("#indexed-files-list");
       listEl.innerHTML = stats.files.length
-        ? stats.files.map((f) => `<div class="indexed-item"><span>${escapeHtml(f)}</span><span class="badge badge-ok">Indexed</span></div>`).join("")
+        ? stats.files.map((f) => `<div class="indexed-item"><span>${escapeHtml(f)}</span><span class="badge ${stats.ready ? "badge-ok" : "badge-warn"}">${stats.ready ? "已索引" : "待检查"}</span></div>`).join("")
         : `<div class="muted">暂无已索引文件</div>`;
     } catch (err) { toast(`获取状态失败: ${err.message}`, "err"); }
   }
@@ -1211,12 +1282,12 @@
       const jobs = res.jobs || [];
       const wrap = $("#corpus-jobs-list");
       if (!jobs.length) { wrap.innerHTML = `<div class="muted">暂无后台任务</div>`; return; }
-      const hasRunning = jobs.some((j) => j.status === "queued" || j.status === "running");
+      const hasRunning = jobs.some((j) => ["queued", "running", "retrying"].includes(j.status));
       wrap.innerHTML = jobs.map((j) => `
         <div class="indexed-item" style="flex-direction:column;align-items:stretch;gap:4px;">
           <div style="display:flex;justify-content:space-between;align-items:center;">
             <span><strong>${escapeHtml(j.job_type)}</strong> <span class="muted mono">${escapeHtml(j.job_id.slice(0, 8))}</span></span>
-            <span class="badge ${j.status === "completed" ? "badge-ok" : "badge-accent"}">${escapeHtml(j.status)} ${j.progress}%</span>
+            <span class="badge ${j.status === "completed" ? "badge-ok" : j.status === "failed" ? "badge-danger" : ["partial_success", "cancelled", "retrying"].includes(j.status) ? "badge-warn" : "badge-accent"}">${escapeHtml(j.status)} ${j.progress}%</span>
           </div>
           <div class="muted">${escapeHtml(j.message || "")}</div>
           <div class="progress-track"><div class="progress-bar" style="width:${j.progress || 0}%;"></div></div>
@@ -1280,6 +1351,14 @@
     dz.addEventListener("drop", (e) => { e.preventDefault(); dz.classList.remove("dragover"); addFiles(e.dataTransfer.files); });
     input.addEventListener("change", () => { addFiles(input.files); input.value = ""; });
     $$("[data-chunk]").forEach((btn) => btn.addEventListener("click", () => { $("#build-chunk-sizes").value = btn.dataset.chunk; }));
+
+    $("#build-use-bm25").addEventListener("change", e => { e.target.dataset.edited = "yes"; });
+    const graphOption = $("#build-also-graph");
+    const asyncOption = $("#build-async-mode");
+    graphOption.addEventListener("change", () => {
+      if (graphOption.checked) asyncOption.checked = true;
+      asyncOption.disabled = graphOption.checked;
+    });
 
     $("#build-submit-btn").addEventListener("click", async () => {
       if (!state.selectedFiles.length) return;
@@ -1346,7 +1425,12 @@
         $("#url-input").value = "";
         await refreshCorpusStats();
         loadSuggestedQuestions();
-        toast("网页入库完成");
+        if (res.detail?.graph?.failed_chunks) {
+          box.textContent += `\n网页已入库，图谱有 ${res.detail.graph.failed_chunks} 个分块抽取失败。`;
+          toast("图谱抽取未完成，请检查生成模型。", "err");
+        } else {
+          toast("网页入库完成");
+        }
       } catch (err) { box.textContent = `失败: ${err.message}`; box.classList.remove("hidden"); toast(err.message, "err"); }
       finally { btn.disabled = false; btn.textContent = "抓取并入库"; }
     });
@@ -1377,21 +1461,33 @@
     try {
       const [c, m] = await Promise.all([apiFetch("/api/cluster/status"), apiFetch("/api/metrics")]);
       const md = c.models || {};
+      const protocols = {
+        openai_responses: "OpenAI Responses",
+        openai_compatible: "Chat Completions",
+        anthropic: "Claude Messages",
+        azure_openai: "Azure OpenAI",
+      };
+      const encoders = { openai_compatible: "OpenAI 兼容", azure_openai: "Azure OpenAI", local: "本地模型" };
       const modelCards = [
-        { role: "LLM Generation", name: md.llm?.model || "未配置", meta: md.llm?.provider || "-", ok: Boolean(md.llm?.configured) },
-        { role: "Semantic Embedding", name: md.embedding?.model || "-", meta: md.embedding?.provider || "-", ok: true },
-        { role: "Cross-Encoder Rerank", name: md.reranker?.model || "未配置", meta: md.reranker?.configured ? "Active" : "Optional", ok: Boolean(md.reranker?.configured) },
-        { role: "Decision Router & Guard", name: md.decision?.model || "未配置", meta: md.decision?.configured ? "0-Token Fast" : "Optional", ok: Boolean(md.decision?.configured) },
+        ["生成模型", md.llm, protocols[md.llm?.provider], true],
+        ["向量模型", md.embedding, encoders[md.embedding?.provider], true],
+        ["检索精排", md.reranker, "Rerank", false],
+        ["路由与核验", md.decision, "Decision", false],
       ];
-      $("#models-grid").innerHTML = modelCards.map((mc) => `
-        <div class="model-card">
-          <div style="display:flex;justify-content:space-between;align-items:center;">
-            <span class="model-role">${escapeHtml(mc.role)}</span>
-            <span class="dot ${mc.ok ? "dot-ok" : "dot-warn"}"></span>
+      $("#models-grid").innerHTML = modelCards.map(([role, cfg, protocol, required]) => {
+        const ready = cfg?.configured;
+        const status = ready ? "已配置" : (required ? "待配置" : "未启用");
+        const badge = ready ? "badge-ok" : (required ? "badge-warn" : "");
+        const name = cfg?.model || (ready ? "服务端默认模型" : "—");
+        return `<div class="model-card">
+          <div class="model-heading">
+            <span class="model-role">${role}</span>
+            <span class="badge ${badge}">${status}</span>
           </div>
-          <div class="model-name">${escapeHtml(mc.name)}</div>
-          <span class="badge">${escapeHtml(mc.meta)}</span>
-        </div>`).join("");
+          <div class="model-name">${escapeHtml(name)}</div>
+          <div class="model-protocol">${escapeHtml(protocol || cfg?.provider || "—")}</div>
+        </div>`;
+      }).join("");
 
       const stripItems = [
         ["API 请求", m.rag_request_total?.value ?? 0],
@@ -1399,7 +1495,8 @@
         ["平均耗时", `${((m.rag_request_duration_seconds?.mean ?? 0) * 1000).toFixed(0)} ms`],
         ["查询缓存命中率", `${((c.cache?.query_cache?.hit_rate ?? 0) * 100).toFixed(1)}%`],
         ["任务队列", c.job_queue_backend || "local"],
-        ["Neo4j", c.neo4j?.reachable ? "Online" : "Offline"],
+        ["Qdrant", c.vector_engine?.reachable ? "在线" : "不可用"],
+        ["Neo4j", c.neo4j?.reachable ? "在线" : "不可用"],
       ];
       $("#metrics-strip").innerHTML = stripItems
         .map(([l, v]) => `<div class="stat-cell"><div class="stat-label">${escapeHtml(l)}</div><div class="stat-value mono sm">${escapeHtml(v)}</div></div>`)
@@ -1409,8 +1506,10 @@
       $("#workers-list").innerHTML = workers.map((w) => `
         <div class="indexed-item">
           <span class="mono">${escapeHtml(w.worker_id)} <span class="muted">(${escapeHtml(w.mode)})</span></span>
-          <span class="badge badge-ok">${escapeHtml(w.status)}</span>
-        </div>`).join("");
+          <span class="badge ${w.model_profile === c.model_profile ? "badge-ok" : "badge-warn"}">
+            ${escapeHtml(w.status)} · ${!w.model_profile ? "配置未知" : w.model_profile === c.model_profile ? "配置一致" : "模型配置不同"}
+          </span>
+        </div>`).join("") || '<div class="muted">暂无在线 Worker</div>';
     } catch (err) { toast(`刷新状态失败: ${err.message}`, "err"); }
   }
 

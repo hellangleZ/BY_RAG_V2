@@ -2,12 +2,23 @@
 __pycache__/
 *.pyc
 .env
+.env.*
+!.env.example
+*.env
+*.pem
+*.key
+*.p12
+*.pfx
+*.db
+*.log
+.venv/
+*.db-*
+*.sqlite*
+.ruff_cache/
 .streamlit/
-*.faiss
 *.pkl
 /documents/
 
 # Auth + multi-tenancy runtime artifacts
-auth.db
 /tenant_data/
 .pytest_cache/

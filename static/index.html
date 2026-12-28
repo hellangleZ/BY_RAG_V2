@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>BY_RAG_V2 · Knowledge &amp; Graph Workspace</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%23fafafa'/%3E%3Cpath d='M12 5L5 18H19Z' fill='none' stroke='%2318181b' stroke-width='1.6'/%3E%3Ccircle cx='12' cy='5' r='2.6'/%3E%3Ccircle cx='5' cy='18' r='2.6'/%3E%3Ccircle cx='19' cy='18' r='2.6'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -172,9 +173,9 @@
 
             <div id="composer-advanced" class="composer-advanced hidden">
               <label class="toggle-pill"><input type="checkbox" id="opt-bm25" /><span>BM25</span></label>
-              <label class="toggle-pill"><input type="checkbox" id="opt-rerank" checked /><span>Jina Rerank</span></label>
+              <label class="toggle-pill"><input type="checkbox" id="opt-rerank" checked /><span>精排</span></label>
               <label class="toggle-pill"><input type="checkbox" id="opt-graph" /><span>知识图谱</span></label>
-              <label class="toggle-pill"><input type="checkbox" id="opt-autoroute" checked /><span>Nemotron 路由</span></label>
+              <label class="toggle-pill"><input type="checkbox" id="opt-autoroute" checked /><span>智能路由</span></label>
               <label class="toggle-pill"><input type="checkbox" id="opt-grounded" checked /><span>忠实度核验</span></label>
               <label class="toggle-pill"><input type="checkbox" id="opt-stream" checked /><span>SSE 流式</span></label>
               <label class="select-pill">
@@ -347,7 +348,7 @@
             <div class="panel-header">
               <div>
                 <h3>实体去重与合并</h3>
-                <div class="muted">倒排索引候选扫描 · 大模型批量语义仲裁 · 误报别名自愈 · 单事务无损迁移全部出入边</div>
+                <div class="muted">按名称和别名查找候选。模型判定不明确时，保留原实体供人工复核。</div>
               </div>
               <div class="inline-form">
                 <select id="dedup-threshold" style="width:130px;">
@@ -355,6 +356,7 @@
                   <option value="0.78" selected>阈值 0.78</option>
                   <option value="0.88">阈值 0.88</option>
                 </select>
+                <button id="dedup-undo-btn" class="btn btn-ghost btn-sm hidden" type="button">撤销上次合并</button>
                 <button id="dedup-scan-btn" class="btn btn-ghost btn-sm" type="button">扫描候选</button>
                 <button id="dedup-auto-btn" class="btn btn-primary btn-sm" type="button">一键智能自动合并</button>
               </div>
@@ -407,6 +409,7 @@
           <div class="stat-cell"><div class="stat-label">BM25 关键词索引</div><div class="stat-value sm" id="kpi-bm25">未启用</div></div>
         </div>
 
+        <div class="muted hidden" id="corpus-maintenance-info"></div>
         <div class="two-col">
           <div class="panel">
             <h3>上传文档</h3>
@@ -431,7 +434,7 @@
 
             <div class="checkbox-stack">
               <label class="checkbox-row"><input type="checkbox" id="build-use-bm25" checked /><span>同步构建双语 BM25 索引</span></label>
-              <label class="checkbox-row"><input type="checkbox" id="build-also-graph" /><span>同步按当前 Ontology 抽取知识图谱</span></label>
+              <label class="checkbox-row"><input type="checkbox" id="build-also-graph" /><span>按当前本体同时抽取图谱（需后台执行）</span></label>
               <label class="checkbox-row"><input type="checkbox" id="build-async-mode" checked /><span>后台异步执行（多机模式交由 Worker 集群消费）</span></label>
             </div>
 
@@ -451,9 +454,10 @@
 
           <div class="panel">
             <div class="panel-header">
-              <h3>已索引文件</h3>
+              <h3>知识库文件</h3>
               <button id="run-consistency-btn" class="btn btn-ghost btn-sm" type="button">一致性校验</button>
             </div>
+            <div id="corpus-index-issue" class="result-box hidden" role="status"></div>
             <div id="indexed-files-list" class="indexed-list"></div>
             <div id="corpus-consistency-box" class="result-box hidden"></div>
 
@@ -478,6 +482,10 @@
           </div>
         </header>
 
+        <div class="model-heading">
+          <h3>全站模型</h3>
+          <span>由服务端统一管理，仅显示配置信息</span>
+        </div>
         <div id="models-grid" class="models-grid"></div>
         <div id="metrics-strip" class="stats-strip"></div>
 
@@ -501,7 +509,7 @@
               <button id="sys-consistency-btn" class="btn btn-ghost btn-sm" type="button">执行体检</button>
             </div>
             <div id="workers-list" class="indexed-list" style="margin-bottom:12px;"></div>
-            <div id="sys-consistency-output" class="result-box">点击「执行体检」查看 FAISS 索引与签名 Pickle 校验结果。</div>
+            <div id="sys-consistency-output" class="result-box">点击「执行体检」核对 Qdrant 向量数量、知识库签名和问答映射。</div>
           </div>
         </div>
       </section>

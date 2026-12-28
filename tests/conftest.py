@@ -12,6 +12,35 @@ import pytest
 # Make the project root importable.
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+# Do not load service settings from the developer's working tree.
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+
+
+@pytest.fixture(autouse=True)
+def isolate_services(tmp_path, monkeypatch):
+    monkeypatch.setenv("TENANT_DATA_ROOT", str(tmp_path / "tenant_data"))
+    monkeypatch.setenv("NEO4J_URI", "bolt://127.0.0.1:1")
+    for key in list(os.environ):
+        if key.startswith(("LLM_", "ANTHROPIC_", "OPENAI_", "AZURE_OPENAI_", "QDRANT_",
+                           "RERANK_", "EMBEDDING_", "DEFAULT_LOCAL_", "DECISION_")) or key in {
+            "REDIS_URL", "JOB_BACKEND", "DEPLOYMENT_NAME", "DISABLE_QUERY_CACHE",
+        }:
+            monkeypatch.delenv(key, raising=False)
+    from runtime_cache import runtime_cache
+    runtime_cache.clear_all_local()
+
+
+@pytest.fixture
+def qdrant_stub(monkeypatch):
+    import vector_store
+    from qdrant_stub import QdrantStub
+
+    stub = QdrantStub()
+    monkeypatch.setattr(vector_store, "_store", lambda *args: stub.store)
+    yield stub
+    stub.store.close()
+
+
 # Fix the signing secret before anything imports `auth` (32+ bytes for HS256).
 os.environ.setdefault("AUTH_SECRET_KEY", "test-secret-key-with-at-least-32-bytes!!")
 os.environ.setdefault("DISABLE_RATE_LIMIT", "1")
@@ -29,23 +58,6 @@ def fresh_db(tmp_path, monkeypatch):
     # Isolate per-tenant data under the test's tmp dir so the real repo
     # tenant_data/ directory is never touched by the API tests.
     monkeypatch.setenv("TENANT_DATA_ROOT", str(tmp_path / "tenant_data"))
-    # Import api first so its module-level load_dotenv() runs before we clear
-    # Azure env vars for deterministic local-default tests.
-    import api  # noqa: F401
-    for _env_key in (
-        "AZURE_OPENAI_ENDPOINT",
-        "AZURE_OPENAI_API_KEY",
-        "EMBEDDING_BASE_URL",
-        "EMBEDDING_API_KEY",
-        "RERANK_BASE_URL",
-        "DECISION_API_URL",
-        "LLM_BASE_URL",
-        "LLM_PROVIDER",
-        "VECTOR_BACKEND",
-        "QDRANT_URL",
-        "QDRANT_API_KEY",
-    ):
-        monkeypatch.delenv(_env_key, raising=False)
     import auth
     auth.init_db()
     return str(db_path)
