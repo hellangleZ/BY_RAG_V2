@@ -3,8 +3,8 @@
 import os
 import re
 
-_CITE = re.compile(r"\[(\d+|G)\]", re.I)
-_BREAK = re.compile(r"(?:[。！？!?]|[.](?=\s|$)|\n+)(?:[ \t]*\[(?:\d+|[Gg])\])*")
+_CITE = re.compile(r"\[[ \t]*(\d+|G)[ \t]*\]", re.I)
+_BREAK = re.compile(r"(?:[。！？!?]|[.](?=\s|$)|\n+)(?:[ \t]*\[[ \t]*(?:\d+|[Gg])[ \t]*\])*")
 _QUESTIONS = {
     "groundedness": {
         "type": "choice",

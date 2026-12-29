@@ -125,6 +125,8 @@
   function logout(msg) {
     state.token = "";
     state.user = null;
+    rememberMerge(null);
+    $("#dedup-results-list").replaceChildren();
     localStorage.removeItem(TOKEN_KEY);
     if (state.jobPollTimer) { clearInterval(state.jobPollTimer); state.jobPollTimer = null; }
     showAuthScreen();
@@ -300,18 +302,54 @@
     });
   }
 
+  function describeRoute(rd) {
+    if (!rd) return "";
+    const source = {
+      model: "智能", manual: "手动", fallback: "决策服务未响应，使用本地判断", unconfigured: "本地判断",
+    }[rd.route_source] || "检索";
+    const graph = {
+      hit: "图谱命中", no_match: "图谱未命中", unavailable: "图谱不可用", skipped: "未选图谱",
+    }[rd.graph_status];
+    const reason = {kinship: "亲属问题", relationship: "关系问题"}[rd.graph_reason];
+    const rank = {applied: "精排", fallback: "精排失败，已用 RRF", unavailable: "精排不可用"}[rd.rerank_status];
+    const channels = ["向量", rd.use_bm25 && "BM25", rank, graph && (reason ? `${graph}（${reason}）` : graph)];
+    return `${source} · ${channels.filter(Boolean).join(" · ")}`;
+  }
+
+  function routeBadge(rd) {
+    if (!rd) return "";
+    const text = describeRoute(rd);
+    const warn = rd.graph_status === "unavailable" || rd.route_source === "fallback" || rd.rerank_status === "fallback";
+    return `<span class="badge route-result ${warn ? "badge-warn" : rd.graph_status === "hit" ? "badge-ok" : ""}">${escapeHtml(text)}</span>`;
+  }
+
+  function timingDetails(timings) {
+    if (!timings || !Object.keys(timings).length) return "";
+    const labels = {first_text: "首字", route: "路由", embedding: "向量化", retrieval: "检索",
+      graph: "图谱", rerank: "精排", generation: "生成", verify: "核验"};
+    const pieces = Object.entries(labels).filter(([key]) => Number.isFinite(timings[key]))
+      .map(([key, label]) => `${label} ${(timings[key] / 1000).toFixed(2)} 秒`);
+    return `<details class="query-times"><summary>查看耗时</summary>${pieces.join(" · ")}<br>部分步骤并行执行，首字时间从提问时算起。</details>`;
+  }
+
+  function showLatestRoute(rd) {
+    if (rd && rd.route_source !== "manual" && $("#opt-autoroute").checked) {
+      $("#mode-summary-text").textContent = `本次 · ${describeRoute(rd)}`;
+    }
+  }
+
   function renderAssistantBubble(container, data) {
     const rd = data.routing_decision;
-    const activeChannels = rd
-      ? [rd.use_bm25 && "BM25", rd.use_rerank && "Rerank", rd.use_graph && "Graph"].filter(Boolean).join(" + ") || "Vector"
-      : "";
+    showLatestRoute(rd);
     const gd = data.groundedness;
     const verdictLabel = (v) => ({
       grounded: "已核验", partial: "部分核验", insufficient: "资料不足",
       ungrounded: "与资料矛盾", unknown: "未核验",
     }[v] || "未核验");
+    const verifyLabel = gd?.checked_claims === 0 && gd?.checks?.some(c => c.reason === "service_error")
+      ? "核验服务不可用" : verdictLabel(gd?.verdict);
     const groundBadge = gd
-      ? `<span class="badge ${gd.verdict === "grounded" ? "badge-ok" : "badge-warn"}">${escapeHtml(verdictLabel(gd.verdict))} · ${Number(gd.checked_claims || 0)}/${Number(gd.total_claims || 0)}</span>`
+      ? `<span class="badge ${gd.verdict === "grounded" ? "badge-ok" : "badge-warn"}">${escapeHtml(verifyLabel)} · ${Number(gd.checked_claims || 0)}/${Number(gd.total_claims || 0)}</span>`
       : "";
     const characters = Array.from(data.answer || "");
     const checks = (gd?.checks || []).map((check) => {
@@ -324,9 +362,8 @@
     container.innerHTML = `
       <div class="msg-bubble">
         <div class="msg-meta">
-          <span class="badge badge-accent">Hybrid GraphRAG</span>
-          ${activeChannels ? `<span class="badge">Route: ${escapeHtml(activeChannels)}</span>` : ""}
-          ${data.graph_enhanced ? `<span class="badge badge-ok">KG Enhanced</span>` : ""}
+          ${routeBadge(rd)}
+          ${data.warning ? `<span class="badge badge-warn">${escapeHtml(data.warning)}</span>` : ""}
           ${groundBadge}
           ${data.cache_hit ? `<span class="badge badge-ok">Cache Hit</span>` : ""}
           ${data.latency_ms != null ? `<span class="badge mono">${data.latency_ms} ms</span>` : ""}
@@ -334,6 +371,7 @@
         </div>
         <div class="answer-body">${renderMarkdown(data.answer)}</div>
         <div class="citations-slot"></div>
+        ${timingDetails(data.timings_ms)}
         ${checks ? `<details class="ground-checks"><summary>查看逐条核验依据</summary><ol>${checks}</ol></details>` : ""}
       </div>
     `;
@@ -369,6 +407,7 @@
     let answerText = "";
     let initialized = false;
     let completed = false;
+    let verifying = false;
 
     const ensureLayout = () => {
       if (initialized) return;
@@ -376,56 +415,81 @@
       loadingEl.innerHTML = `
         <div class="msg-bubble">
           <div class="msg-meta">
-            <span class="badge badge-accent">Streaming</span>
-            ${metaData.graph_enhanced ? `<span class="badge badge-ok">KG Enhanced</span>` : ""}
+            ${routeBadge(metaData.routing_decision)}
+            <span class="badge badge-accent stream-phase" role="status">生成中</span>
           </div>
           <div class="answer-body" id="stream-answer-body"><div class="typing-dots"><span></span><span></span><span></span></div></div>
           <div class="citations-slot"></div>
         </div>
       `;
+      showLatestRoute(metaData.routing_decision);
       mountCitations(loadingEl, metaData);
     };
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const parts = buffer.split("\n\n");
-      buffer = parts.pop() || "";
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const parts = buffer.split(/\r?\n\r?\n/);
+        buffer = parts.pop() || "";
 
-      for (const block of parts) {
-        let evName = "message";
-        let dataStr = "";
-        for (const line of block.split("\n")) {
-          if (line.startsWith("event:")) evName = line.slice(6).trim();
-          else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
-        }
-        if (!dataStr) continue;
-        const payload = JSON.parse(dataStr);
+        for (const block of parts) {
+          let evName = "message";
+          let dataStr = "";
+          for (const line of block.split("\n")) {
+            if (line.startsWith("event:")) evName = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+          }
+          if (!dataStr) continue;
+          const payload = JSON.parse(dataStr);
 
-        if (evName === "meta") {
-          metaData = payload;
-          ensureLayout();
-        } else if (evName === "delta") {
-          ensureLayout();
-          answerText += payload.content || "";
-          const ansEl = loadingEl.querySelector("#stream-answer-body");
-          if (ansEl) ansEl.innerHTML = renderMarkdown(answerText);
-          $("#chat-messages").scrollTop = $("#chat-messages").scrollHeight;
-        } else if (evName === "done") {
-          completed = true;
-          renderAssistantBubble(loadingEl, {
-            ...metaData,
-            answer: payload.answer || answerText,
-            groundedness: payload.groundedness || null,
-            latency_ms: payload.latency_ms,
-          });
-        } else if (evName === "error") {
-          throw new Error(payload.detail || "Streaming error");
+          if (evName === "meta") {
+            metaData = payload;
+            ensureLayout();
+          } else if (evName === "delta") {
+            ensureLayout();
+            answerText += payload.content || "";
+            const ansEl = loadingEl.querySelector("#stream-answer-body");
+            if (ansEl) ansEl.innerHTML = renderMarkdown(answerText);
+            $("#chat-messages").scrollTop = $("#chat-messages").scrollHeight;
+          } else if (evName === "verifying") {
+            verifying = true;
+            ensureLayout();
+            loadingEl.querySelector(".stream-phase").textContent = "正文已生成，正在核验";
+          } else if (evName === "done") {
+            completed = true;
+            renderAssistantBubble(loadingEl, {
+              ...metaData,
+              answer: payload.answer || answerText,
+              groundedness: payload.groundedness || null,
+              latency_ms: payload.latency_ms,
+              timings_ms: payload.timings_ms,
+            });
+          } else if (evName === "error") {
+            throw new Error(payload.detail || "Streaming error");
+          }
         }
       }
+      if (!completed) throw new Error("回答传输中断，请重新提问。");
+    } catch (err) {
+      if (!answerText) throw err;
+      if (!completed) {
+        const warning = verifying ? "正文已生成，核验中断" : `回答未完成 · ${err.message}`;
+        renderAssistantBubble(loadingEl, { ...metaData, answer: answerText, warning });
+      }
+    } finally {
+      reader.releaseLock();
     }
-    if (!completed) throw new Error("回答传输中断，请重新提问。");
+  }
+
+  function displayAutomaticOptions() {
+    const auto = $("#opt-autoroute").checked;
+    for (const id of ["#opt-rerank", "#opt-bm25", "#opt-graph"]) {
+      const field = $(id);
+      field.indeterminate = auto;
+      field.parentElement.title = auto ? "每次提问重新判断。点击切换为手动设置。" : "";
+    }
   }
 
   function applyQueryMode(mode) {
@@ -440,7 +504,7 @@
       $("#opt-grounded").checked = true;
       $("#opt-stream").checked = true;
       $("#opt-topk").value = "5";
-      summaryEl.textContent = "AI 自动路由检索通道、精排与忠实度核验";
+      summaryEl.textContent = "按问题选择图谱、BM25 和精排，每次重新判断";
     } else if (mode === "fast") {
       $("#opt-bm25").checked = false;
       $("#opt-graph").checked = false;
@@ -462,14 +526,16 @@
     } else {
       summaryEl.textContent = "自定义检索参数";
     }
+    displayAutomaticOptions();
   }
 
   async function submitQuery() {
     const input = $("#query-input");
     const question = input.value.trim();
-    if (!question) return;
+    if (!question || $("#query-send-btn").disabled) return;
 
-    const isAuto = state.queryMode === "auto";
+    const isAuto = $("#opt-autoroute").checked;
+    if (isAuto) $("#mode-summary-text").textContent = "正在选择本次检索通道…";
     const bodyObj = {
       question,
       use_bm25: isAuto ? false : $("#opt-bm25").checked,
@@ -497,6 +563,7 @@
         renderAssistantBubble(loadingEl, data);
       }
     } catch (err) {
+      if (isAuto && $("#opt-autoroute").checked) $("#mode-summary-text").textContent = "按问题选择图谱、BM25 和精排";
       loadingEl.innerHTML = `<div class="msg-bubble"><div class="inline-error" style="margin:0;">查询失败：${escapeHtml(err.message)}</div></div>`;
     } finally {
       $("#query-send-btn").disabled = false;
@@ -513,9 +580,11 @@
     });
     ["#opt-bm25", "#opt-rerank", "#opt-graph", "#opt-autoroute", "#opt-grounded", "#opt-stream", "#opt-topk"].forEach((sel) => {
       $(sel)?.addEventListener("change", () => {
+        if (["#opt-bm25", "#opt-rerank", "#opt-graph"].includes(sel)) $("#opt-autoroute").checked = false;
+        displayAutomaticOptions();
         state.queryMode = "custom";
         $$(".mode-btn").forEach((b) => b.classList.remove("active"));
-        $("#mode-summary-text").textContent = "自定义检索参数";
+        $("#mode-summary-text").textContent = $("#opt-autoroute").checked ? "检索通道按问题自动判断" : "自定义检索参数";
       });
     });
     $("#query-form").addEventListener("submit", (e) => { e.preventDefault(); submitQuery(); });
@@ -739,6 +808,7 @@
           if (!confirm(`确定删除来源「${src}」的关系与孤立实体？`)) return;
           try {
             const r = await apiFetch(`/graph/documents/${encodeURIComponent(src)}`, { method: "DELETE" });
+            rememberMerge(null);
             toast(`已删除 ${r.deleted_relations} 条关系，${r.deleted_entities} 个孤立实体`);
             refreshGraphSources();
             refreshGraphStats();
@@ -831,11 +901,14 @@
 
   // --- Entity Dedup UI (with Swap Survivor button & Model Verdict) ------
   async function scanDedupCandidates() {
+    resetReview();
     const threshold = $("#dedup-threshold").value;
     const listEl = $("#dedup-results-list");
+    const active = reviewVersion;
     listEl.innerHTML = `<div class="muted">扫描中...</div>`;
     try {
       const res = await apiFetch(`/graph/dedup/candidates?min_similarity=${threshold}&max_results=50`);
+      if (active !== reviewVersion) return;
       if (!res.neo4j_available) { listEl.innerHTML = `<div class="muted">Neo4j 离线</div>`; return; }
       const candidates = res.candidates || [];
       if (!candidates.length) {
@@ -853,7 +926,8 @@
               </div>
               <div class="inline-form">
                 <button type="button" class="btn btn-ghost btn-sm" data-confirm-idx="${idx}">AI 复核</button>
-                <button type="button" class="btn btn-ghost btn-sm" data-dismiss-idx="${idx}" title="确认非同一实体并清理误关联的别名">非同一实体</button>
+                ${c.entity1.aliases?.includes(c.entity2.name) || c.entity2.aliases?.includes(c.entity1.name)
+                  ? `<button type="button" class="btn btn-ghost btn-sm" data-dismiss-idx="${idx}">清理错误别名</button>` : ""}
                 <button type="button" class="btn btn-primary btn-sm" data-merge-idx="${idx}">合并入「${escapeHtml(c.entity1.name)}」</button>
               </div>
             </div>
@@ -912,6 +986,7 @@
           btn.addEventListener("click", async () => {
             const i = Number(btn.dataset.dismissIdx);
             const pair = candidates[i];
+            if (!confirm(`确认「${pair.entity1.name}」和「${pair.entity2.name}」是两个实体，移除相互引用的别名？\n此操作不可撤销，并会清除之前的撤销记录。`)) return;
             btn.disabled = true;
             try {
               const resD = await apiFetch("/graph/dedup/dismiss", {
@@ -922,6 +997,8 @@
                   entity2_name: pair.entity2.name,
                 }),
               });
+              if (!resD.success) throw new Error(resD.message || "没有可移除的别名");
+              rememberMerge(null);
               toast(resD.message || "已标记为非同一实体并清理误报别名");
               btn.closest(".dedup-card")?.remove();
             } catch (err) { toast(err.message, "err"); btn.disabled = false; }
@@ -953,8 +1030,8 @@
               const resM = await merge(false);
               rememberMerge(resM.undo_id);
               toast(resM.message || "合并成功");
-              btn.closest(".dedup-card")?.remove();
-              refreshGraphStats();
+              initGraphView();
+              await scanDedupCandidates();
             } catch (err) { toast(err.message, "err"); btn.disabled = false; }
           });
         });
@@ -964,7 +1041,128 @@
     } catch (err) { listEl.innerHTML = `<div class="inline-error">${escapeHtml(err.message)}</div>`; }
   }
 
+  let reviewVersion = 0;
+
+  function resetReview() {
+    reviewVersion++;
+    const box = $("#dedup-auto-summary");
+    box.classList.add("hidden");
+    box.replaceChildren();
+  }
+
+  function reviewLabel(pair) {
+    return pair.action === "merge"
+      ? `将「${pair.drop}」并入「${pair.keep}」`
+      : `清理「${pair.keep}」与「${pair.drop}」之间的错误别名，保留两个实体`;
+  }
+
+  function reviewEntity(entity, label) {
+    return `<div class="dedup-entity">
+      <strong>${escapeHtml(entity.name)}</strong> · ${label} · ${escapeHtml(entity.type)} · ${entity.rel_count} 条关系
+      <div class="muted">别名 · ${escapeHtml(entity.aliases?.join("、") || "无")}</div>
+      <div>${escapeHtml(entity.description || "无描述")}</div>
+    </div>`;
+  }
+
+  function renderReview(box, draft) {
+    const { proposals, review } = draft;
+    box.innerHTML = `
+      <div class="panel-header">
+        <strong>已扫描 ${draft.scanned_candidates} 对 · 可勾选 ${proposals.length} 项 · 图谱未修改</strong>
+        ${proposals.length ? '<span class="muted">预览 15 分钟内有效，图谱变更后需重新预览</span>' : ""}
+      </div>
+      ${review.length ? `<details class="ground-checks"><summary>仅供人工复核（${review.length} 对）</summary><ul>
+        ${review.map(p => `<li>${escapeHtml(p.entity1)} / ${escapeHtml(p.entity2)} · ${escapeHtml(p.reason)}</li>`).join("")}
+      </ul></details>` : ""}
+      ${proposals.map(p => `<div class="dedup-card">
+        <label class="review-choice">
+          <input type="checkbox" data-review-id="${p.id}" autocomplete="off" />
+          <strong>${escapeHtml(reviewLabel(p))}</strong>
+        </label>
+        <div class="dedup-pair">
+          ${reviewEntity(p.entity1, "保留")}
+          ${reviewEntity(p.entity2, p.action === "merge" ? "并入后移除" : "保留")}
+        </div>
+        <div>名称与别名相似度 ${(p.similarity * 100).toFixed(1)}% · 模型置信度 ${(p.confidence * 100).toFixed(1)}%</div>
+        <div class="muted">${escapeHtml(p.reason || "模型未提供判定依据")}</div>
+      </div>`).join("")}`;
+    if (!proposals.length || !draft.preview_id) {
+      box.insertAdjacentHTML("beforeend", '<p class="muted">没有可执行的建议。可用「扫描候选」手动核对。</p>');
+      return;
+    }
+    box.insertAdjacentHTML("beforeend", `<div class="review-footer">
+      <span role="status" class="muted" id="review-tally">请对照原文逐对勾选</span>
+      <button id="dedup-apply-btn" class="btn btn-primary btn-sm" type="button" disabled>确认执行所选（0）</button>
+    </div>`);
+    const checks = Array.from(box.querySelectorAll("[data-review-id]"));
+    const submit = $("#dedup-apply-btn");
+    const tally = $("#review-tally");
+    const selected = () => checks.filter(c => c.checked).map(c => proposals[Number(c.dataset.reviewId)]);
+    const update = () => {
+      const items = selected();
+      const merges = items.filter(p => p.action === "merge");
+      const removed = new Set(merges.map(p => p.drop));
+      const conflict = removed.size !== merges.length || items.some(p =>
+        removed.has(p.keep) || (p.action === "dismiss" && removed.has(p.drop)));
+      submit.disabled = !items.length || conflict;
+      submit.textContent = `确认执行所选（${items.length}）`;
+      tally.textContent = conflict ? "选中项有冲突，请取消重复、连锁或涉及已移除实体的操作。"
+        : `合并 ${merges.length} 对 · 清理别名 ${items.length - merges.length} 对`;
+    };
+    checks.forEach(check => check.addEventListener("change", update));
+    submit.addEventListener("click", async () => {
+      const items = selected();
+      if (!items.length || submit.disabled) return;
+      const prompt = [`请确认已对照原文审核以下 ${items.length} 项。`, ...items.map(reviewLabel)];
+      if (items.some(p => p.action === "merge")) prompt.push("合并将移除被并入的节点并迁移关系。");
+      if (items.some(p => p.action === "dismiss")) prompt.push("清理别名不可撤销，之前的合并撤销记录将被清除。");
+      if (!confirm([...prompt, "确认执行所选操作？"].join("\n"))) return;
+      const active = reviewVersion;
+      const controls = [...checks, submit, $("#dedup-auto-btn"), $("#dedup-scan-btn"), $("#dedup-threshold"), $("#dedup-undo-btn")];
+      controls.forEach(el => { el.disabled = true; });
+      try {
+        const result = await apiFetch("/graph/dedup/apply", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ preview_id: draft.preview_id, selected_ids: items.map(p => p.id), confirmed: true }),
+        });
+        if (active !== reviewVersion) return;
+        rememberMerge(result.undo_id);
+        box.textContent = `已合并 ${result.merged_count} 对，清理别名 ${result.cleaned_aliases_count} 对。未勾选的建议未执行。`;
+        box.classList.remove("hidden");
+        initGraphView();
+      } catch (err) {
+        if (active !== reviewVersion) return;
+        box.textContent = `提交未获确认。${err.message} 请核对图谱后重新预览。`;
+      } finally {
+        controls.forEach(el => { el.disabled = false; });
+      }
+    });
+  }
+
+  async function previewDedup() {
+    resetReview();
+    const active = reviewVersion;
+    const btn = $("#dedup-auto-btn");
+    const box = $("#dedup-auto-summary");
+    const threshold = $("#dedup-threshold").value;
+    $("#dedup-results-list").replaceChildren();
+    btn.disabled = true;
+    btn.textContent = "正在生成建议…";
+    box.classList.remove("hidden");
+    box.textContent = "模型正在核对候选，预览不会修改图谱。";
+    try {
+      const res = await apiFetch(`/graph/dedup/preview?min_similarity=${threshold}&min_confidence=0.85&max_merges=20`, { method: "POST" });
+      if (active === reviewVersion) renderReview(box, res);
+    } catch (err) {
+      if (active === reviewVersion) box.textContent = `预览失败，图谱未修改。${err.message}`;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "预览自动合并建议";
+    }
+  }
+
   function rememberMerge(id) {
+    resetReview();
     const button = $("#dedup-undo-btn");
     button.dataset.undoId = id || "";
     button.classList.toggle("hidden", !id);
@@ -1114,6 +1312,7 @@
             chunk_size: 4000,
           }),
         });
+        rememberMerge(null);
         if (res.status === "partial_success") {
           toast(`已写入 ${res.unique_entities} 个实体，${res.errors.length} 个分块抽取失败，请复核。`, "err");
           initGraphView();
@@ -1169,45 +1368,17 @@
 
     $("#dedup-scan-btn").addEventListener("click", scanDedupCandidates);
 
-    $("#dedup-auto-btn").addEventListener("click", async () => {
-      const threshold = $("#dedup-threshold").value || "0.78";
-      if (!confirm(`确定自动处理相似度 ≥ ${threshold} 的同类型候选吗？\n模型置信度达到 85% 时，系统会清理误报别名或合并实体并迁移关系。\n每次最多合并 20 对。可按倒序撤销合并，其他图谱变更会结束撤销记录。`)) {
-        return;
-      }
-      const btn = $("#dedup-auto-btn");
-      const summaryBox = $("#dedup-auto-summary");
-      btn.disabled = true;
-      btn.textContent = "大模型批量仲裁中...";
-      try {
-        const res = await apiFetch(`/graph/dedup/auto-resolve?min_similarity=${threshold}&min_confidence=0.85&max_merges=20`, {
-          method: "POST",
-        });
-        const merges = res.merges || [];
-        const cleaned = res.cleaned_aliases_count || 0;
-        summaryBox.innerHTML = `
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-            <strong style="color:var(--text-strong);">自动去重完成：扫描 ${res.scanned_candidates} 对 · 安全合并 ${res.merged_count} 对 · 自愈清理误报别名 ${cleaned} 处 · 保留人工复核 ${Math.max(0, res.skipped_count - cleaned)} 对</strong>
-            <span class="badge badge-ok">模型判定</span>
-          </div>
-          ${merges.length ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;">${merges.slice(0, 30).map((m) => `<span class="badge" title="${escapeHtml(m.reasoning || '')}">${escapeHtml(m.kept)} ← ${escapeHtml(m.merged)} (${Math.round(m.confidence * 100)}%, +${m.rels_migrated}边)</span>`).join("")}</div>` : `<div class="muted" style="margin-top:6px;">没有执行自动合并。未通过模型确认的候选仍可人工复核。</div>`}
-        `;
-        summaryBox.classList.remove("hidden");
-        if (res.merges?.length) rememberMerge(res.merges.at(-1).undo_id);
-        toast(`一键自动合并完成：合并 ${res.merged_count} 对，清理 ${cleaned} 处误报别名`);
-        refreshGraphStats();
-        await scanDedupCandidates();
-      } catch (err) {
-        toast(`自动合并失败: ${err.message}`, "err");
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "一键智能自动合并";
-      }
+    $("#dedup-auto-btn").addEventListener("click", previewDedup);
+    $("#dedup-threshold").addEventListener("change", () => {
+      resetReview();
+      $("#dedup-results-list").replaceChildren();
     });
 
     $("#clear-graph-btn").addEventListener("click", async () => {
       if (!confirm("确定清空当前租户的全部图谱数据？")) return;
       try {
         const r = await apiFetch("/graph", { method: "DELETE" });
+        rememberMerge(null);
         toast(`已清空 ${r.deleted_entities} 个实体`);
         initGraphView();
       } catch (err) { toast(err.message, "err"); }
@@ -1227,6 +1398,7 @@
         box.textContent = res.message || JSON.stringify(res, null, 2);
         box.classList.remove("hidden");
         toast(res.message || "迁移完成");
+        rememberMerge(null);
         refreshGraphStats();
         refreshGraphSources();
       } catch (err) { box.textContent = `失败: ${err.message}`; box.classList.remove("hidden"); }

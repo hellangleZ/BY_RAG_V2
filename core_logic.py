@@ -8,7 +8,7 @@ import logging
 import tempfile
 import time
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from typing import List, Optional
 
 import httpx
@@ -17,7 +17,7 @@ from openai import OpenAIError
 from dotenv import load_dotenv
 
 from metrics import metrics, track_time
-from model_config import ModelConfigError, ModelServiceError
+from model_config import ModelConfigError, ModelServiceError, OutputLimitReached
 from runtime_cache import runtime_cache
 from corpus_store import (
     RESERVED_FILES, CorpusCancelled, CorpusError, TenantPaths, check_counts, check_embedding, clear,
@@ -279,6 +279,23 @@ def reindex_database(tenant_id, vectorizer_params, *, from_sources=False, chunk_
 
 # --- Query pipeline -------------------------------------------------------
 
+# A slow optional decision call may outlive the retrieval deadline. Limit the
+# number in flight and let them finish without holding up answers.
+_ROUTE_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="query-route")
+
+
+def _elapsed_ms(start):
+    return round((time.perf_counter() - start) * 1000, 1)
+
+
+def _timed(timings, stage, fn, *args, **kwargs):
+    start = time.perf_counter()
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        timings[stage] = _elapsed_ms(start)
+
+
 def _prepare_retrieval_and_graph(
     tenant_id: str,
     user_query: str,
@@ -291,8 +308,9 @@ def _prepare_retrieval_and_graph(
 ) -> dict:
     """Run optional automatic routing, parallel hybrid+graph fan-out, and Cross-Encoder reranking."""
     from retriever import retrieve_documents
+    from vectorizer import vectorize_questions
     from reranker import is_reranker_configured, rerank_documents
-    from decision_client import is_decision_configured, route_query
+    from decision_client import is_decision_configured, select_channels
 
     paths = get_tenant_paths(tenant_id)
     try:
@@ -305,87 +323,118 @@ def _prepare_retrieval_and_graph(
     except CorpusError as exc:
         return {"error": str(exc), "status_code": 409}
 
-    effective_bm25 = bool(use_bm25)
-    effective_graph = bool(use_graph)
-    effective_rerank = is_reranker_configured() if use_rerank is None else bool(use_rerank)
-    routing_decision = None
+    timings = {}
+    limit = int(top_k or 5)
+    bm25_available = artifacts.get("bm25_model") is not None
+    if use_bm25 and not bm25_available:
+        return {"error": "Missing required files: BM25 index. Rebuild with BM25 enabled."}
 
-    if auto_route and is_decision_configured():
-        from graph_builder import is_neo4j_reachable
-        bm25_avail = artifacts.get("bm25_model") is not None
-        graph_avail, _ = is_neo4j_reachable(timeout_seconds=0.5)
-        rerank_avail = is_reranker_configured()
-        routing_decision = route_query(
-            user_query,
-            bm25_available=bm25_avail,
-            graph_available=graph_avail,
-            rerank_available=rerank_avail,
+    def choose(skip_remote=False):
+        return select_channels(
+            user_query, skip_remote=skip_remote,
+            auto=auto_route, bm25=use_bm25, graph=use_graph, rerank=use_rerank,
+            bm25_available=bm25_available, rerank_available=is_reranker_configured(),
         )
-        if routing_decision:
-            effective_bm25 = effective_bm25 or routing_decision["use_bm25"]
-            effective_graph = effective_graph or routing_decision["use_graph"]
-            effective_rerank = routing_decision["use_rerank"] if use_rerank is None else bool(use_rerank)
 
-    # Fetch wider first-stage candidate pool when second-stage neural reranking is enabled.
-    candidate_k = max(int(top_k or 5) * 3, 12) if (effective_rerank and is_reranker_configured()) else int(top_k or 5)
-
-    def _run_retrieval():
-        if effective_bm25 and artifacts.get("bm25_model") is None:
-            return {"error": "Missing required files: BM25 index. Rebuild with BM25 enabled."}
+    def route_during_embedding():
+        start = time.perf_counter()
+        route_timings = {}
+        pending = _ROUTE_POOL.submit(_timed, route_timings, "route", choose)
         try:
+            vector = _timed(timings, "embedding", vectorize_questions, [user_query], **vectorizer_params)
+            try:
+                route = pending.result(timeout=1.0)
+                timings.update(route_timings)
+            except FutureTimeout:
+                route = choose(skip_remote=True)
+                timings["route"] = _elapsed_ms(start)
+            return route, vector
+        finally:
+            pending.cancel()
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
             with track_time(metrics.retrieval_duration):
-                results = retrieve_documents(
+                if auto_route and is_decision_configured():
+                    route, vector = route_during_embedding()
+                else:
+                    route, vector = choose(), None
+                graph = None
+                if route["use_graph"]:
+                    graph = pool.submit(_timed, timings, "graph", _get_graph_context, user_query, tenant_id)
+                if vector is None:
+                    vector = _timed(timings, "embedding", vectorize_questions, [user_query], **vectorizer_params)
+                candidate_k = max(limit * 3, 12) if route["use_rerank"] else limit
+                results = _timed(
+                    timings, "retrieval", retrieve_documents,
                     user_query=user_query, documents=artifacts["documents"],
-                    vectorizer_params=vectorizer_params,
-                    bm25_model=artifacts["bm25_model"] if effective_bm25 else None,
+                    vectorizer_params=vectorizer_params, query_vector=vector,
+                    bm25_model=artifacts["bm25_model"] if route["use_bm25"] else None,
                     top_k=candidate_k, doc_by_id=artifacts["doc_by_id"],
-                    qdrant_store=get_qdrant_store(), tenant_id=tenant_id,
-                    batches=artifacts["batches"],
+                    qdrant_store=get_qdrant_store(), tenant_id=tenant_id, batches=artifacts["batches"],
                 )
-            return {"retrieval_results": results}
-        except ModelConfigError as exc:
-            return {"error": str(exc), "status_code": 503}
-        except (httpx.HTTPError, OpenAIError, ModelServiceError) as exc:
-            logger.warning("Retrieval dependency failed: %s", type(exc).__name__)
-            return {"error": "Qdrant or embedding service unavailable.", "status_code": 503}
-        except Exception:
-            logger.exception("Corpus retrieval failed")
-            return {"error": "Document retrieval failed. Check corpus consistency and embedding configuration."}
+            docs = results.get("related_documents") or []
+            if route["use_rerank"] and docs:
+                docs = _timed(timings, "rerank", rerank_documents, user_query, docs, top_n=limit)
+                route["use_rerank"] = bool(docs and all("rerank_score" in doc for doc in docs))
+                route["rerank_status"] = "applied" if route["use_rerank"] else "fallback"
+            else:
+                route["use_rerank"] = False
+                docs = docs[:limit]
+            graph_context = graph.result() if graph is not None else None
+    except ModelConfigError as exc:
+        return {"error": str(exc), "status_code": 503}
+    except (httpx.HTTPError, OpenAIError, ModelServiceError) as exc:
+        logger.warning("Retrieval dependency failed: %s", type(exc).__name__)
+        return {"error": "Qdrant or embedding service unavailable.", "status_code": 503}
+    except Exception:
+        logger.exception("Corpus retrieval failed")
+        return {"error": "Document retrieval failed. Check corpus consistency and embedding configuration."}
 
-    # Parallel fan-out: execute hybrid retrieval and graph lookup simultaneously!
-    if effective_graph:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            fut_ret = pool.submit(_run_retrieval)
-            fut_graph = pool.submit(_get_graph_context, user_query, tenant_id)
-            ret_payload = fut_ret.result()
-            graph_context = fut_graph.result() or None
+    summary = (graph_context or {}).get("summary")
+    if not route["use_graph"]:
+        route["graph_status"] = "skipped"
+    elif not graph_context:
+        route["graph_status"] = "unavailable"
     else:
-        ret_payload = _run_retrieval()
-        graph_context = None
+        route["graph_status"] = "hit" if summary else "no_match"
 
-    if "error" in ret_payload:
-        return ret_payload
-
-    retrieval_results = ret_payload["retrieval_results"]
-    related_docs = retrieval_results.get("related_documents") or []
-    related_qs = retrieval_results.get("related_questions") or []
-    graph_summary = graph_context.get("summary") if graph_context else None
-
-    # Second-stage Cross-Encoder Reranking
-    if effective_rerank and related_docs and is_reranker_configured():
-        related_docs = rerank_documents(user_query, related_docs, top_n=int(top_k or 5))
-    else:
-        related_docs = related_docs[:int(top_k or 5)]
-
-    related_docs = [dict(doc, final_rank=i) for i, doc in enumerate(related_docs, 1)]
+    logger.info("Query channels source=%s graph=%s reason=%s bm25=%s rerank=%s durations_ms=%s",
+                route["route_source"], route["graph_status"], route["graph_reason"],
+                route["use_bm25"], route["rerank_status"], timings)
     return {
-        "related_documents": related_docs,
-        "related_questions": related_qs,
-        "graph_context": graph_context,
-        "graph_summary": graph_summary,
-        "effective_graph": effective_graph,
-        "routing_decision": routing_decision,
+        "related_documents": [dict(doc, final_rank=i) for i, doc in enumerate(docs, 1)],
+        "related_questions": results.get("related_questions") or [],
+        "graph_context": graph_context or None, "graph_summary": summary,
+        "effective_graph": route["use_graph"], "routing_decision": route, "timings_ms": timings,
     }
+
+
+def retrieval_metadata(result):
+    """Public evidence format shared by retrieval, ordinary Q&A and SSE."""
+    fields = (
+        "source", "distance", "question_distance", "bm25_score", "rrf_score", "rerank_score",
+        "matched_via", "channel_ranks", "retrieval_rank", "final_rank",
+    )
+    documents = [
+        {"id": doc.get("doc_id") or doc.get("id"), "text": doc.get("text", ""),
+         **{field: doc.get(field) for field in fields}}
+        for doc in result.get("related_documents") or []
+    ]
+    graph = result.get("graph_context")
+    return {
+        "source_documents": documents, "related_questions": result.get("related_questions") or [],
+        "graph_context": graph,
+        "graph_enhanced": result.get("graph_enhanced", bool(graph and graph.get("summary"))),
+        "routing_decision": result.get("routing_decision"),
+        "timings_ms": dict(result.get("timings_ms") or {}),
+    }
+
+
+def retrieve_evidence(tenant_id, user_query, vectorizer_params, **channels):
+    """Fetch ranked evidence without invoking answer generation, verification or the answer cache."""
+    result = _prepare_retrieval_and_graph(tenant_id, user_query, vectorizer_params, **channels)
+    return result if "error" in result else retrieval_metadata(result)
 
 
 def _answer_context(docs):
@@ -412,8 +461,7 @@ def query_documents(
 
     cache_key = None
     graph_version = None
-    from decision_client import is_decision_configured
-    if use_cache and (use_graph or (auto_route and is_decision_configured())):
+    if use_cache and (use_graph or auto_route):
         graph_version = _graph_revision(tenant_id)
         if graph_version is None:
             use_cache = False
@@ -432,6 +480,7 @@ def query_documents(
         if cached is not None:
             hit = dict(cached)
             hit["cache_hit"] = True
+            hit["timings_ms"] = {}
             return hit
 
     prep = _prepare_retrieval_and_graph(
@@ -453,6 +502,7 @@ def query_documents(
     graph_summary = prep["graph_summary"]
     effective_graph = prep["effective_graph"]
     routing_decision = prep["routing_decision"]
+    timings = prep.get("timings_ms", {})
 
     if not related_docs and not related_qs and not graph_summary:
         return {
@@ -467,19 +517,22 @@ def query_documents(
 
     try:
         context = _answer_context(related_docs)
+        generation_start = time.perf_counter()
         if graph_summary:
             final_answer = generate_final_answer(context, user_query, graph_context=graph_summary)
         else:
             final_answer = generate_final_answer(context, user_query)
 
+        timings["generation"] = _elapsed_ms(generation_start)
         groundedness = None
         if check_groundedness_flag:
-            groundedness = check_groundedness(
+            groundedness = _timed(timings, "verify", check_groundedness,
                 user_query, context, final_answer, documents=related_docs, graph_summary=graph_summary,
             )
 
         response = {
             "answer": final_answer,
+            "timings_ms": timings,
             "related_documents": related_docs,
             "related_questions": related_qs,
             "cache_hit": False,
@@ -498,7 +551,10 @@ def query_documents(
                     len(graph_context.get("relations", [])),
                 )
 
-        if cache_key is not None and (not groundedness or groundedness.get("fully_checked")):
+        route = routing_decision or {}
+        degraded = (route.get("route_source") == "fallback" or route.get("graph_status") == "unavailable"
+                    or route.get("rerank_status") == "fallback")
+        if cache_key is not None and not degraded and (not groundedness or groundedness.get("fully_checked")):
             ttl = float(os.getenv("QUERY_CACHE_TTL_SECONDS", "300"))
             runtime_cache.set_query_result(cache_key, response, ttl_seconds=ttl)
 
@@ -506,6 +562,8 @@ def query_documents(
     except ModelConfigError as exc:
         return {"error": str(exc), "status_code": 503}
     except (httpx.HTTPError, OpenAIError, ModelServiceError) as exc:
+        if isinstance(exc, OutputLimitReached):
+            return {"error": "回答达到模型输出上限，内容可能不完整。请缩小问题范围或调高服务端输出上限。", "status_code": 503}
         logger.warning("Generation dependency failed: %s", type(exc).__name__)
         return {"error": "Generation service unavailable or response incomplete.", "status_code": 503}
 
@@ -521,7 +579,8 @@ def stream_query_documents(
     auto_route: bool = False,
     check_groundedness_flag: bool = False,
 ):
-    """Generator yielding structured SSE events (meta -> delta* -> done) for low TTFT."""
+    """Stream evidence, answer, optional verification and an explicit terminal event."""
+    started = time.perf_counter()
     from answer_generator import generate_final_answer_stream
     from decision_client import check_groundedness
 
@@ -541,37 +600,10 @@ def stream_query_documents(
 
     related_docs = prep["related_documents"]
     related_qs = prep["related_questions"]
-    graph_context = prep["graph_context"]
     graph_summary = prep["graph_summary"]
-    effective_graph = prep["effective_graph"]
-    routing_decision = prep["routing_decision"]
+    timings = prep.get("timings_ms", {})
 
-    yield {
-        "event": "meta",
-        "data": {
-            "source_documents": [
-                {
-                    "id": d.get("doc_id") or d.get("id"),
-                    "text": d.get("text", ""),
-                    "source": d.get("source"),
-                    "distance": d.get("distance"),
-                    "question_distance": d.get("question_distance"),
-                    "bm25_score": d.get("bm25_score"),
-                    "rrf_score": d.get("rrf_score"),
-                    "rerank_score": d.get("rerank_score"),
-                    "matched_via": d.get("matched_via"),
-                    "channel_ranks": d.get("channel_ranks"),
-                    "retrieval_rank": d.get("retrieval_rank"),
-                    "final_rank": d.get("final_rank"),
-                }
-                for d in related_docs
-            ],
-            "related_questions": related_qs,
-            "graph_context": graph_context if effective_graph else None,
-            "graph_enhanced": bool(graph_summary) if effective_graph else None,
-            "routing_decision": routing_decision,
-        },
-    }
+    yield {"event": "meta", "data": retrieval_metadata(prep)}
 
     if not related_docs and not related_qs and not graph_summary:
         msg = "No relevant documents found for your query."
@@ -581,20 +613,34 @@ def stream_query_documents(
 
     context = _answer_context(related_docs)
     full_chunks = []
+    generation_start = time.perf_counter()
     try:
         for token in generate_final_answer_stream(context, user_query, graph_context=graph_summary):
+            if not full_chunks:
+                timings["first_text"] = _elapsed_ms(started)
             full_chunks.append(token)
             yield {"event": "delta", "data": {"content": token}}
-        full_answer = "".join(full_chunks)
-        done_payload = {"answer": full_answer}
-        if check_groundedness_flag:
-            done_payload["groundedness"] = check_groundedness(
-                user_query, context, full_answer, documents=related_docs, graph_summary=graph_summary,
-            )
-        yield {"event": "done", "data": done_payload}
-    except Exception as e:
-        logger.error("Streaming answer generation failed: %s", type(e).__name__)
-        yield {"event": "error", "data": {"detail": "Answer generation failed."}}
+    except Exception as exc:
+        limited = isinstance(exc, OutputLimitReached)
+        logger.warning("Streaming stopped (%s), received_text=%s", type(exc).__name__, bool(full_chunks))
+        yield {"event": "error", "data": {
+            "code": "output_limit" if limited else "interrupted",
+            "detail": ("达到模型输出上限，请缩小问题范围或调高服务端输出上限。" if limited
+                       else "回答生成中断，请重新提问。"),
+        }}
+        return
+
+    timings["generation"] = _elapsed_ms(generation_start)
+    full_answer = "".join(full_chunks)
+    done_payload = {"answer": full_answer, "timings_ms": timings}
+    if check_groundedness_flag:
+        yield {"event": "verifying", "data": {"timings_ms": dict(timings)}}
+        done_payload["groundedness"] = _timed(
+            timings, "verify", check_groundedness,
+            user_query, context, full_answer, documents=related_docs, graph_summary=graph_summary,
+        )
+    logger.info("Answer complete durations_ms=%s", timings)
+    yield {"event": "done", "data": done_payload}
 
 
 def get_previous_questions(tenant_id):
@@ -777,7 +823,8 @@ def _get_graph_context(query: str, tenant_id: Optional[str] = None) -> dict:
             for r in unique_relations[:15]:
                 conf = r.get("confidence")
                 conf_str = f" [conf={conf:.2f}]" if isinstance(conf, (int, float)) else ""
-                summary += f"- {r.get('source')} --[{r.get('relation')}]--> {r.get('target')}{conf_str}\n"
+                description = f" · {r['description']}" if r.get("description") else ""
+                summary += f"- {r.get('source')} --[{r.get('relation')}]--> {r.get('target')}{description}{conf_str}\n"
 
         return {
             "entities": unique_entities[:10],
@@ -786,7 +833,7 @@ def _get_graph_context(query: str, tenant_id: Optional[str] = None) -> dict:
         }
 
     except Exception as e:
-        logger.warning("Graph context extraction failed: %s", e)
+        logger.warning("Graph context extraction failed: %s", type(e).__name__)
         return {}
 
 

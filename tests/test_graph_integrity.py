@@ -199,3 +199,149 @@ def test_frequent_characters_keep_exact_matches():
     pairs = q.scan_duplicate_entities(min_similarity=0.95)
     assert any(p["match_type"] == "exact" for p in pairs)
     assert any(p["match_type"] == "alias" for p in pairs)
+
+
+def test_relation_evidence_survives_higher_confidence_distractions(graph):
+    q, _, tenant = graph
+    entities = [
+        Entity("小岚", "Character", aliases=["林小岚"]), Entity("小东", "Character"),
+        Entity("老江", "Character"), Entity("无关人物", "Character", aliases=["他爸"]),
+    ]
+    rels = [
+        Relation("小东", "小岚", "SPOUSE_OR_LOVER", "两人结婚", .70),
+        Relation("小东", "老江", "FAMILY_OF", "小东是老江的儿子", .68),
+        Relation("老江", "小岚", "FAMILY_OF", "小岚是老江的儿媳", .63),
+    ] + [Relation("小东", f"活动{i}", "PARTICIPATED_IN", "其他活动", .99) for i in range(42)]
+    graph_store.write_chunk(q._get_driver(), tenant, "book", ExtractionResult(entities=entities, relations=rels), "demo")
+    context = q.context_for_query("林小岚和小东他爸是什么关系？", ["林小岚", "小东他爸"], tenant)
+    assert {e["name"] for e in context.entities} == {"小东", "小岚"}
+    assert {r["description"] for r in context.relations[:3]} == {"两人结婚", "小东是老江的儿子", "小岚是老江的儿媳"}
+    assert len(context.relations) == 15
+
+
+def test_automatic_merge_respects_graph_evidence_and_records_who_acted(graph):
+    import json
+    q, write, tenant = graph
+    write("book")
+    driver = q._get_driver()
+    before = q.revision(tenant)
+    with pytest.raises(graph_store.AutomaticMergeBlocked):
+        q.merge_entities("Alice", "Acme", tenant, automatic=True, actor_id=7)
+    assert q.revision(tenant) == before
+    write("alias", "Ally")
+    result = q.merge_entities("Alice", "Ally", tenant, automatic=True, actor_id=7)
+    assert result["success"]
+    q.undo_merge(tenant, result["undo_id"], actor_id=8)
+    q.merge_entities("Ally", "Alice", tenant, actor_id=8)
+    with driver.session() as session:
+        items = session.run("MATCH (g:ByragGraph {tenant_id:$t}) RETURN g.merge_audit AS entries",
+                            t=tenant).single()["entries"]
+        assert [(json.loads(entry)["action"], json.loads(entry)["actor_id"]) for entry in items] == [
+            ("auto", 7), ("undo", 8), ("manual", 8)
+        ]
+
+
+def test_confident_alias_decision_cannot_automatically_merge_two_hubs(monkeypatch):
+    q = GraphQuerier()
+    pair = {
+        "entity1": {"name": "甲一", "type": "Person", "rel_count": 65},
+        "entity2": {"name": "甲二", "type": "Person", "rel_count": 28, "aliases": ["甲一"]},
+        "match_type": "alias", "similarity_score": .98,
+    }
+    monkeypatch.setattr(q, "scan_duplicate_entities", lambda **kw: [pair])
+    monkeypatch.setattr(q, "confirm_duplicates_batch_with_llm",
+                        lambda *a, **kw: [{"are_duplicates": True, "confidence": 1.0}])
+    monkeypatch.setattr(q, "merge_entities", lambda *a, **kw: pytest.fail("unexpected merge"))
+    result = q.auto_resolve_duplicates("t")
+    assert not result["merges"] and len(result["review"]) == 1
+
+
+def test_reviewed_merges_only_selected_replay_guard_and_reverse_undo(graph):
+    q, write, tenant = graph
+    before = {"Alice", "Ally", "Betty", "Beth", "Other"}
+    for name in before:
+        write(name, name)
+    version = q.revision(tenant)
+    actions = [
+        {"action": "merge", "keep": "Alice", "drop": "Ally"},
+        {"action": "merge", "keep": "Betty", "drop": "Beth"},
+    ]
+    result = q.apply_reviewed(tenant, 7, version, actions)
+    assert result["merged_count"] == 2 and result["undo_id"]
+    assert {e["name"] for e in q.get_graph_data()["entities"]} == {"Alice", "Betty", "Other", "Acme"}
+    with pytest.raises(graph_store.EvidenceConflict, match="图谱已变化"):
+        q.apply_reviewed(tenant, 7, version, actions)
+    undo = q.undo_merge(tenant, result["undo_id"])
+    assert set(undo["restored"]) == {"Betty", "Beth"}
+    assert q.undo_merge(tenant, undo["undo_id"])["undo_id"] is None
+    data = q.get_graph_data()
+    assert {e["name"] for e in data["entities"]} == before | {"Acme"}
+    assert data["edge_count"] == len(before)
+
+
+def test_conflicting_or_blocked_actions_leave_entire_batch_intact(graph):
+    q, write, tenant = graph
+    write("A")
+    write("B", "Ally")
+    write("C", "Carol")
+    version = q.revision(tenant)
+    first = {"action": "merge", "keep": "Alice", "drop": "Ally"}
+    with pytest.raises(graph_store.AutomaticMergeBlocked, match="直接关系"):
+        q.apply_reviewed(tenant, 7, version, [first, {"action": "merge", "keep": "Carol", "drop": "Acme"}])
+    for conflict in (
+        {"action": "merge", "keep": "Ally", "drop": "Carol"},
+        {"action": "merge", "keep": "Carol", "drop": "Ally"},
+        {"action": "dismiss", "keep": "Carol", "drop": "Ally"},
+    ):
+        with pytest.raises(graph_store.EvidenceConflict, match="冲突"):
+            q.apply_reviewed(tenant, 7, version, [first, conflict])
+    assert q.revision(tenant) == version
+    assert q.get_graph_data()["node_count"] == 4
+    assert q.get_graph_data()["edge_count"] == 3
+
+
+def test_reviewed_dismissal_distinct_nodes_and_actual_alias_required(graph):
+    q, write, t = graph
+    write("Short", "Alice")
+    write("B", "Short alias")
+    write("C", "Alicia")
+    version = q.revision(t)
+    action = {"action": "dismiss", "keep": "Alice", "drop": "Short alias"}
+    for other in ("Alicia", "Alice", "missing"):
+        with pytest.raises(graph_store.EvidenceConflict):
+            q.apply_reviewed(t, 8, version, [dict(action, drop=other)])
+    assert q.revision(t) == version
+    result = q.apply_reviewed(t, 8, version, [action])
+    assert result["cleaned_aliases_count"] == 1
+    assert result["merged_count"] == 0 and result["undo_id"] is None
+    entities = {e["name"]: e for e in q.get_graph_data()["entities"]}
+    assert len(entities) == 4 and "Short alias" in entities
+    assert "Short alias" not in entities["Alice"]["aliases"]
+    assert entities["Short alias"]["aliases"] == ["B alias"]
+
+
+def test_preview_does_not_retry_malformed_or_missing_decisions(monkeypatch):
+    import azure_client
+    import json
+    q = GraphQuerier()
+    pairs = [{
+        "entity1": {"name": f"First{i}", "type": "Person", "rel_count": 1},
+        "entity2": {"name": f"Second{i}", "type": "Person", "rel_count": 0},
+        "match_type": "alias", "similarity_score": .99,
+    } for i in range(30)]
+    calls = []
+    monkeypatch.setattr(q, "scan_duplicate_entities", lambda **kw: pairs)
+    monkeypatch.setattr(azure_client, "is_configured", lambda: True)
+
+    def classify(*args, **kwargs):
+        calls.append(1)
+        return json.dumps([
+            {"id": 1, "confidence": 1, "are_duplicates": "yes"},
+            {"id": 3, "confidence": 1, "are_duplicates": True},
+        ])
+
+    monkeypatch.setattr(azure_client, "chat_completion", classify)
+    result = q.auto_resolve_duplicates("tenant", max_merges=1)
+    assert calls == [1]  # No per-pair retries or new batch once the preview is full.
+    assert result["proposals"][0]["keep"] == "First2"
+    assert [entry["entity1"] for entry in result["review"]] == ["First0", "First1"]

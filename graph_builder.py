@@ -590,6 +590,30 @@ async def build_graph(
 
 # --- Graph Querier, Governance, Dedup & Legacy Migration ------------------
 
+_FAMILY_TYPES = {"FAMILY_OF", "SPOUSE_OR_LOVER", "PARENT_OF", "CHILD_OF", "SPOUSE_OF"}
+
+
+def _rank_query_relations(rows, anchors, kinship):
+    """Prefer edges joining the mentions and their common neighbors over unrelated hubs."""
+    neighbors = {}
+    for row in rows:
+        for key, other in (("source", "target"), ("target", "source")):
+            if row[key] in anchors:
+                neighbors.setdefault(row[other], set()).add(row[key])
+
+    def rank(row):
+        left, right = row["source"], row["target"]
+        direct = left in anchors and right in anchors
+        bridge = any(len(neighbors.get(node, ())) > 1 for node in (left, right) if node not in anchors)
+        family = kinship and row["relation"] in _FAMILY_TYPES
+        return (
+            not family, not direct, not bridge, -row["confidence"],
+            left, right, row["relation"],
+        )
+
+    return sorted(rows, key=rank)[:15]
+
+
 class GraphQuerier:
     """Tenant-scoped Neo4j querier, deduplicator, ontology auditor, and migrator."""
 
@@ -675,14 +699,17 @@ class GraphQuerier:
             return items
 
     def context_for_query(self, query: str, keywords: List[str], tenant_id: str) -> GraphQueryResult:
-        """Rank full canonical mentions and aliases, then fetch bounded edges in one batch."""
+        """Resolve mentions and rank a bounded, tenant-scoped neighborhood."""
+        from decision_client import relationship_intent
+
+        kinship = relationship_intent(query) == "kinship"
         if not tenant_id:
             return GraphQueryResult()
         with self._get_driver().session() as session:
             rows = session.run("""
                 MATCH (e:Entity {tenant_id:$t})
                 WITH e, toLower(e.name) AS name,
-                     [a IN coalesce(e.aliases,[]) WHERE size(a)>1 | toLower(a)] AS aliases
+                     [a IN coalesce(e.aliases,[]) WHERE size(a)>1 AND NOT toLower(a) IN $generic | toLower(a)] AS aliases
                 WITH e, name, CASE
                      WHEN size(name)>1 AND $q CONTAINS name THEN 0
                      WHEN any(a IN aliases WHERE $q CONTAINS a) THEN 1
@@ -692,28 +719,38 @@ class GraphQuerier:
                 WHERE priority < 4
                 RETURN e.name AS name, coalesce(e.type,'Concept') AS type,
                        coalesce(e.description,'') AS description, coalesce(e.aliases,[]) AS aliases,
-                       e.attributes_json AS attributes_json
+                       e.attributes_json AS attributes_json, priority
                 ORDER BY priority ASC, size(e.name) DESC, e.name LIMIT 10
-                """, t=tenant_id, q=query.lower(), keys=[k.lower() for k in keywords[:6]])
+                """, t=tenant_id, q=query.lower(), keys=[k.lower() for k in keywords[:6]],
+                generic=list(_GENERIC_ROLE_ALIASES))
             entities = []
             for row in rows:
                 item = dict(row)
+                priority = item.pop("priority")
+                if entities and priority > 1 and entities[0]["mentioned"]:
+                    break
+                item["mentioned"] = priority <= 1
+                item["aliases"] = [a for a in item["aliases"] if a.casefold() not in _GENERIC_ROLE_ALIASES]
                 item["attributes"] = _parse_attrs_json(item.pop("attributes_json", None))
                 entities.append(item)
             if not entities:
                 return GraphQueryResult()
+            names = [item["name"] for item in entities]
             rows = session.run("""
                 UNWIND $names AS name
                 CALL (name) {
                     MATCH (e:Entity {tenant_id:$t, name:name})-[r:RELATES]-(o:Entity {tenant_id:$t})
-                    RETURN r ORDER BY coalesce(r.confidence,0.85) DESC, r.type, o.name LIMIT 10
+                    WHERE coalesce(r.tenant_id,$t) = $t
+                    RETURN r ORDER BY o.name IN $names DESC, r.type IN $preferred DESC,
+                        coalesce(r.confidence,0.85) DESC, r.type, o.name LIMIT 32
                 }
                 WITH DISTINCT r
                 RETURN startNode(r).name AS source, endNode(r).name AS target, r.type AS relation,
+                       left(coalesce(r.description,''),240) AS description,
                        coalesce(r.confidence,0.85) AS confidence, coalesce(r.sources,[r.source]) AS sources
-                ORDER BY confidence DESC, source, target, relation LIMIT 15
-                """, t=tenant_id, names=[item["name"] for item in entities])
-            return GraphQueryResult(entities=entities, relations=[dict(row) for row in rows])
+                """, t=tenant_id, names=names, preferred=list(_FAMILY_TYPES) if kinship else [])
+            relations = _rank_query_relations([dict(row) for row in rows], set(names), kinship)
+            return GraphQueryResult(entities=entities, relations=relations)
 
     def get_entity_relations(
         self,
@@ -1036,7 +1073,7 @@ class GraphQuerier:
                        COALESCE(e.type, 'Concept') AS type,
                        COALESCE(e.description, '') AS description,
                        COALESCE(e.aliases, []) AS aliases,
-                       count(r) AS rel_count
+                       count(r) AS rel_count, collect(DISTINCT other.name) AS neighbors
                 ORDER BY rel_count DESC, e.name ASC
                 """,
                 **extra,
@@ -1046,6 +1083,7 @@ class GraphQuerier:
         if len(entities) < 2:
             return []
 
+        neighbors = {e["name"]: set(e.pop("neighbors", ())) for e in entities}
         exact_buckets: Dict[str, List[int]] = {}
         char_buckets: Dict[str, List[int]] = {}
         for idx, ent in enumerate(entities):
@@ -1094,6 +1132,7 @@ class GraphQuerier:
                     "entity2": e2,
                     "similarity_score": score,
                     "match_type": match_type,
+                    "connected": e2["name"] in neighbors[e1["name"]],
                 })
 
         results.sort(key=lambda item: (-item["similarity_score"], -item["entity1"]["rel_count"]))
@@ -1161,7 +1200,7 @@ class GraphQuerier:
         if not is_configured():
             return [cls.confirm_duplicate_with_llm(p["entity1"], p["entity2"]) for p in pairs]
 
-        verdicts: List[Optional[dict]] = [None] * len(pairs)
+        verdicts: List[dict] = []
         for start in range(0, len(pairs), batch_size):
             chunk = pairs[start : start + batch_size]
             items = []
@@ -1222,132 +1261,96 @@ class GraphQuerier:
                         except ValueError:
                             parsed_map[idx_key] = _inconclusive()
             except Exception as e:
-                logger.warning("Batch LLM dedup confirmation failed for slice %d..%d: %s", start, start + len(chunk), e)
+                logger.warning("Batch LLM dedup confirmation failed for slice %d..%d: %s", start, start + len(chunk), type(e).__name__)
 
-            for local_idx, pair in enumerate(chunk, 1):
-                global_idx = start + local_idx - 1
-                if local_idx in parsed_map:
-                    verdicts[global_idx] = parsed_map[local_idx]
-                else:
-                    verdicts[global_idx] = cls.confirm_duplicate_with_llm(pair["entity1"], pair["entity2"])
+            # Preserve alignment. A truncated batch must not fan out into
+            # dozens of new model calls or reclassify a missing verdict.
+            verdicts.extend(parsed_map.get(i) or _inconclusive() for i in range(1, len(chunk) + 1))
 
-        return [v for v in verdicts if v is not None]
+        return verdicts
 
-    def dismiss_false_alias(self, tenant_id: str, entity1_name: str, entity2_name: str) -> dict:
-        changed = graph_store.dismiss_alias(self._get_driver(), tenant_id, entity1_name, entity2_name)
+    def dismiss_false_alias(self, tenant_id: str, entity1_name: str, entity2_name: str, *, actor_id=None) -> dict:
+        changed = graph_store.dismiss_alias(self._get_driver(), tenant_id, entity1_name, entity2_name, actor_id)
         return {"success": changed, "entity1": entity1_name, "entity2": entity2_name,
                 "message": "已移除相互误关联的别名。"}
 
     def merge_entities(self, surviving_name: str, merged_name: str, tenant_id: str,
                        merge_description: bool = True, new_name: Optional[str] = None,
-                       preview: bool = False) -> dict:
+                       preview: bool = False, *, automatic=False, actor_id=None) -> dict:
         return graph_store.merge(self._get_driver(), tenant_id, surviving_name, merged_name,
-                                 merge_description, new_name, preview)
+                                 merge_description, new_name, preview, automatic=automatic, actor_id=actor_id)
 
-    def undo_merge(self, tenant_id: str, undo_id: str) -> dict:
-        return graph_store.undo_merge(self._get_driver(), tenant_id, undo_id)
+    def undo_merge(self, tenant_id: str, undo_id: str, *, actor_id=None) -> dict:
+        return graph_store.undo_merge(self._get_driver(), tenant_id, undo_id, actor_id=actor_id)
 
     def auto_resolve_duplicates(
         self,
         tenant_id: str,
         min_similarity: float = 0.80,
         min_confidence: float = 0.85,
-        max_merges: int = 120,
+        max_merges: int = 20,
     ) -> dict:
-        """Automated post-ingestion entity resolution with batch LLM semantic disambiguation
-        and automatic self-healing of confirmed false-positive aliases."""
+        """Legacy entry point now produces a read-only preview. No implicit alias edits."""
         candidates = self.scan_duplicate_entities(
-            tenant_id=tenant_id,
-            min_similarity=min_similarity,
-            max_results=max(max_merges * 2, 100),
+            tenant_id=tenant_id, min_similarity=min_similarity, max_results=max(max_merges * 2, 100),
         )
-        merged_log = []
-        cleaned_aliases = []
-        skipped = 0
-        already_removed = set()
-
-        llm_queue = []
-        pre_verdicts: Dict[int, dict] = {}
-        for idx, pair in enumerate(candidates):
-            e1, e2 = pair["entity1"], pair["entity2"]
-            n1, n2 = e1["name"], e2["name"]
-            if n1 == n2 or (e1.get("type") and e2.get("type") and e1["type"] != e2["type"]):
-                pre_verdicts[idx] = {"skip": True}
+        proposals = []
+        review = []
+        queue = []
+        for pair in candidates:
+            left, right = pair["entity1"], pair["entity2"]
+            if left["name"] == right["name"] or left.get("type") != right.get("type"):
                 continue
-            if pair["match_type"] == "fuzzy" and e1["rel_count"] >= 15 and e2["rel_count"] >= 15:
-                pre_verdicts[idx] = {"skip": True}
+            if pair.get("connected") or min(left["rel_count"], right["rel_count"]) >= 15:
+                review.append({
+                    "entity1": left["name"], "entity2": right["name"],
+                    "reason": "两实体之间已有直接关系" if pair.get("connected") else "双方各有至少 15 条关系",
+                })
                 continue
-            llm_queue.append((idx, pair))
+            queue.append(pair)
 
-        if llm_queue:
-            batch_verdicts = self.confirm_duplicates_batch_with_llm([p for _, p in llm_queue], batch_size=20)
-            for (idx, _), verdict in zip(llm_queue, batch_verdicts):
-                pre_verdicts[idx] = verdict
+        def decisions():
+            for offset in range(0, len(queue), 20):
+                if len(proposals) >= max_merges:
+                    return
+                batch = queue[offset:offset + 20]
+                yield from zip(batch, self.confirm_duplicates_batch_with_llm(batch, batch_size=20))
 
-        # Dismissing aliases is an independent edit that invalidates earlier undo snapshots.
-        # Apply it before this group of merges, preserving this group's reverse undo order.
-        ordered = sorted(enumerate(candidates), key=lambda row: bool(
-            (pre_verdicts.get(row[0]) or {}).get("are_duplicates")
-        ))
-        for idx, pair in ordered:
-            if len(merged_log) >= max_merges:
+        for pair, verdict in decisions():
+            if len(proposals) >= max_merges:
                 break
-            e1, e2 = pair["entity1"], pair["entity2"]
-            n1, n2 = e1["name"], e2["name"]
-            if n1 in already_removed or n2 in already_removed:
+            left, right = pair["entity1"], pair["entity2"]
+            if not verdict or verdict.get("skip"):
+                review.append({
+                    "entity1": left["name"], "entity2": right["name"],
+                    "reason": "未获得有效的模型判定，请核对原文",
+                })
                 continue
-
-            verdict = pre_verdicts.get(idx) or {"skip": True}
-            if verdict.get("skip"):
-                skipped += 1
-                continue
-
-            conf = float(verdict.get("confidence", 0.0))
-            if verdict.get("are_duplicates") and conf >= min_confidence:
-                if e1["rel_count"] >= 20 and e2["rel_count"] >= 20 and conf < 0.95:
-                    skipped += 1
-                    continue
-                keep, drop = (e1, e2) if (e1["rel_count"], len(n1)) >= (e2["rel_count"], len(n2)) else (e2, e1)
-                res = self.merge_entities(
-                    surviving_name=keep["name"],
-                    merged_name=drop["name"],
-                    tenant_id=tenant_id,
-                    merge_description=True,
-                )
-                if res.get("success"):
-                    already_removed.add(drop["name"])
-                    merged_log.append({
-                        "kept": keep["name"],
-                        "merged": drop["name"],
-                        "confidence": round(conf, 3),
-                        "rels_migrated": res.get("relationships_migrated", 0),
-                        "undo_id": res.get("undo_id"),
-                        "reasoning": str(verdict.get("reasoning") or ""),
-                    })
+            confidence = verdict["confidence"]
+            if verdict["are_duplicates"] and confidence >= min_confidence:
+                action = "merge"
+                if (left["rel_count"], len(left["name"])) < (right["rel_count"], len(right["name"])):
+                    left, right = right, left
+            elif (pair["match_type"] == "alias" and not verdict["are_duplicates"] and confidence >= 0.85
+                  and (left["name"] in right.get("aliases", []) or right["name"] in left.get("aliases", []))):
+                action = "dismiss"
             else:
-                if pair.get("match_type") == "alias" and not verdict.get("are_duplicates") and conf >= 0.85:
-                    try:
-                        self.dismiss_false_alias(tenant_id, n1, n2)
-                        cleaned_aliases.append({
-                            "entity1": n1,
-                            "entity2": n2,
-                            "confidence": round(conf, 3),
-                            "reasoning": str(verdict.get("reasoning") or ""),
-                        })
-                    except Exception as e:
-                        logger.warning("Failed to self-heal false alias %s <-> %s: %s", n1, n2, e)
-                skipped += 1
-
+                continue
+            proposals.append({
+                "id": len(proposals), "action": action,
+                "keep": left["name"], "drop": right["name"],
+                "entity1": left, "entity2": right, "similarity": pair["similarity_score"],
+                "confidence": round(confidence, 3), "reason": verdict.get("reasoning", ""),
+            })
         return {
-            "scanned_candidates": len(candidates),
-            "merged_count": len(merged_log),
-            "cleaned_aliases_count": len(cleaned_aliases),
-            "skipped_count": skipped,
-            "merges": merged_log,
-            "cleaned_aliases": cleaned_aliases,
+            "preview": True, "scanned_candidates": len(candidates),
+            "proposals": proposals, "review": review,
+            "merged_count": 0, "cleaned_aliases_count": 0, "merges": [], "cleaned_aliases": [],
+            "skipped_count": len(candidates),
         }
 
-    # --- Ontology Compliance Audit ----------------------------------------
+    def apply_reviewed(self, tenant_id, actor_id, revision_id, actions):
+        return graph_store.apply_reviewed(self._get_driver(), tenant_id, actor_id, revision_id, actions)
 
     def audit_ontology(self, tenant_id: str, ontology: Optional[Ontology] = None) -> dict:
         """Audit the tenant's Neo4j graph against its active Ontology schema."""

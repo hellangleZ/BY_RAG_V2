@@ -36,6 +36,7 @@ _NOISE_ENTITY_NAMES = {
 # Generic kinship / role / honorific terms that must NEVER be stored as entity aliases
 # (otherwise unrelated people sharing "老汉" / "阿公" / "俺爸" falsely collide in dedup).
 _GENERIC_ROLE_ALIASES = _NOISE_ENTITY_NAMES | {
+    "他爸", "她爸", "他爹", "她爹", "他大", "她妈", "他娘", "她娘", "干大", "儿媳", "儿媳妇",
     "老汉", "阿公", "俺爸", "你爸", "我爸", "咱爸", "父亲", "家父", "先父", "令尊", "老子",
     "母亲", "俺妈", "他妈", "老伴", "婆婆", "阿婆", "爷爷", "你爷", "奶奶", "媳妇", "女儿",
     "姐夫", "大姐夫", "姑父", "姑夫", "大姑父", "大伯", "大哥", "二哥", "三哥", "老三", "小弟",
@@ -319,6 +320,12 @@ class Ontology:
 
             for a in aliases:
                 alias_to_canonical.setdefault(a.casefold(), set()).add(name)
+
+        # If the extractor returned two distinct entities in this chunk, a
+        # competing canonical name cannot safely double as an alias.
+        canonical = {n.casefold() for n in norm_entities}
+        for entity in norm_entities.values():
+            entity["aliases"] = [a for a in entity["aliases"] if a.casefold() not in canonical]
 
         def resolve_endpoint(raw):
             if raw in norm_entities:

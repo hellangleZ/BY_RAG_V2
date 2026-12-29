@@ -623,6 +623,24 @@ input:focus, textarea:focus, select:focus {
 .schema-chips { display: flex; flex-wrap: wrap; gap: 5px; margin: 6px 0 10px; }
 .json-editor { font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.5; min-height: 290px; }
 
+#gtab-dedup .panel-header, #gtab-dedup .inline-form { flex-wrap: wrap; }
+#dedup-review-note {
+  background: var(--warn-soft); border-left: 3px solid var(--warn);
+  border-radius: 6px; padding: 12px 14px; line-height: 1.65; font-size: 13px;
+}
+#dedup-review-note strong, .review-choice strong { color: var(--text-strong); }
+#dedup-review-note p { margin: 5px 0 0; }
+#dedup-auto-summary { margin-top: 14px; overflow-wrap: anywhere; }
+#dedup-auto-summary .dedup-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch; }
+#dedup-auto-summary .dedup-entity { line-height: 1.65; }
+.review-choice {
+  display: flex; align-items: center; gap: 9px; cursor: pointer; line-height: 1.6;
+}
+.review-choice input { width: 16px; height: 16px; accent-color: var(--accent); flex-shrink: 0; }
+.review-footer {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 12px 0; flex-wrap: wrap; background: var(--surface);
+}
 .dedup-card {
   background: var(--bg-subtle); border: 1px solid var(--border);
   border-radius: 10px; padding: 13px 15px; margin-bottom: 10px;
@@ -680,7 +698,7 @@ input:focus, textarea:focus, select:focus {
 @media (max-width: 960px) {
   .app-shell { grid-template-columns: 1fr; }
   .sidebar { display: none; }
-  .two-col, .dedup-pair { grid-template-columns: 1fr; }
+  .two-col, .dedup-pair, #dedup-auto-summary .dedup-pair { grid-template-columns: 1fr; }
   .kg-drawer { width: calc(100% - 24px); }
 }
 
@@ -688,3 +706,8 @@ input:focus, textarea:focus, select:focus {
 .ground-checks summary { cursor: pointer; }
 .ground-checks li { margin: .5rem 0; }
 #corpus-maintenance-info { padding: .2rem 0 .8rem; font-size: .85rem; }
+
+.toggle-pill input:indeterminate + span::after { content: " · 自动"; color: var(--muted); }
+.msg-meta .route-result, .msg-meta .badge-warn { white-space: normal; line-height: 1.5; }
+.query-times { margin-top: 10px; font-size: 12px; line-height: 1.7; color: var(--muted); }
+.query-times summary { cursor: pointer; }

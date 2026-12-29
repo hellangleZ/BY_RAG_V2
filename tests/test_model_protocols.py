@@ -365,3 +365,62 @@ def test_server_model_diagnostics_and_profile(wire, monkeypatch):
     report = inspect_models(True)
     assert "private service reply" not in json.dumps(report)
     assert not report["checks"]["stream"]["ok"]
+
+
+@pytest.mark.parametrize("provider", ["responses", "chat", "azure_openai", "claude"])
+def test_answer_budget_is_optional_except_messages(monkeypatch, provider):
+    from answer_generator import _answer_limit
+
+    monkeypatch.setenv("LLM_PROVIDER", provider)
+    monkeypatch.setenv("LLM_REASONING_EFFORT", "low")
+    monkeypatch.setenv("LLM_MIN_OUTPUT_TOKENS", "1024")
+    monkeypatch.delenv("ANSWER_MAX_TOKENS", raising=False)
+    monkeypatch.setenv("ANTHROPIC_MAX_TOKENS", "5432")
+    for stream in [True, False]:
+        _, request = azure_client._operation(llm_config(), MESSAGES, _answer_limit(), 0.3, None, stream)
+        if provider == "claude":
+            assert request["max_tokens"] == 5432
+        else:
+            assert not ({"max_output_tokens", "max_tokens", "max_completion_tokens"} & request.keys())
+
+    monkeypatch.setenv("ANSWER_MAX_TOKENS", "2345")
+    _, request = azure_client._operation(llm_config(), MESSAGES, _answer_limit(), 0.3, None, True)
+    assert request["max_output_tokens" if provider == "responses" else "max_tokens"] == 2345
+
+
+@pytest.mark.parametrize("body", [
+    {"status": "completed", "usage": {"output_tokens": 1024}},
+    {"status": "completed", "max_output_tokens": 90, "usage": {"output_tokens": 90}},
+    {"incomplete_details": {"reason": "max_output_tokens"}},
+    {"output": [{"type": "message", "status": "incomplete"}]},
+])
+def test_responses_does_not_accept_truncated_completion(wire, monkeypatch, body):
+    from model_config import ModelServiceError
+
+    monkeypatch.setenv("LLM_PROVIDER", "responses")
+    body["output_text"] = "part"
+    wire[1].append(httpx.Response(200, json=body))
+    wire[1].append(_sse([{"type": "response.output_text.delta", "delta": "part"},
+                          {"type": "response.completed", "response": body}]))
+    with pytest.raises(ModelServiceError):
+        azure_client.chat_completion(MESSAGES)
+    stream = azure_client.chat_completion_stream(MESSAGES)
+    assert next(stream) == "part"
+    with pytest.raises(ModelServiceError):
+        list(stream)
+
+
+def test_final_response_reconciles_text_and_requires_a_terminal_status(wire, monkeypatch):
+    from model_config import ModelServiceError
+
+    monkeypatch.setenv("LLM_PROVIDER", "responses")
+    wire[1].append(_sse([
+        {"type": "response.output_text.delta", "delta": "ab"},
+        {"type": "response.completed", "response": {"status": "completed", "output_text": "abc"}},
+    ]))
+    assert "".join(azure_client.chat_completion_stream(MESSAGES)) == "abc"
+    wire[1].append(httpx.Response(
+        200, content='data: {"type":"response.output_text.delta","delta":"abc"}\n\ndata: [DONE]\n\n',
+    ))
+    with pytest.raises(ModelServiceError):
+        list(azure_client.chat_completion_stream(MESSAGES))

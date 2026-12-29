@@ -7,16 +7,19 @@ in model_config, never in a prompt, browser request or model-name heuristic.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 
 import httpx
+from service_http import ServiceTransport
 from openai import AzureOpenAI, OpenAI
 
 from metrics import metrics, track_time
-from model_config import LLMConfig, ModelConfigError, ModelServiceError, llm_config
+from model_config import LLMConfig, ModelConfigError, ModelServiceError, OutputLimitReached, llm_config
 
 _JSON_RULE = "Return one valid JSON object, without Markdown fences or commentary."
+logger = logging.getLogger(__name__)
 _client_lock = threading.Lock()
 _clients = {}
 
@@ -45,7 +48,7 @@ def _client_for(cfg: LLMConfig):
             client = OpenAI(
                 api_key=cfg.api_key or "EMPTY", base_url=cfg.base_url,
                 timeout=timeout, max_retries=retries,
-                http_client=httpx.Client(timeout=timeout, trust_env=False),
+                http_client=httpx.Client(timeout=timeout, trust_env=False, transport=ServiceTransport()),
             )
         else:
             headers = {}
@@ -57,7 +60,7 @@ def _client_for(cfg: LLMConfig):
                 headers["Authorization"] = f"Bearer {cfg.api_key}"
             client = httpx.Client(
                 base_url=cfg.base_url, headers=headers, timeout=timeout, trust_env=False,
-                transport=httpx.HTTPTransport(retries=retries),
+                transport=ServiceTransport(retries=retries),
             )
         _clients[cfg] = client
         return client
@@ -96,10 +99,9 @@ def _messages_to_responses_payload(messages, model, max_tokens, temperature, res
     instructions, turns = _split_messages(messages, response_format)
     if effort is None:
         effort = llm_config().reasoning_effort
-    payload = {
-        "model": model, "input": turns, "stream": stream,
-        "max_output_tokens": _budget(max_tokens, 1024 if effort else 1),
-    }
+    payload = {"model": model, "input": turns, "stream": stream}
+    if max_tokens is not None:
+        payload["max_output_tokens"] = _budget(max_tokens, 1024 if effort else 1)
     if instructions:
         payload["instructions"] = instructions
     if effort:
@@ -117,6 +119,9 @@ def _operation(cfg, messages, max_tokens, temperature, response_format, stream):
         )
     if cfg.provider == "anthropic":
         system, turns = _split_messages(messages, response_format)
+        # Messages requires max_tokens even for answers with no application limit.
+        if max_tokens is None:
+            max_tokens = os.getenv("ANTHROPIC_MAX_TOKENS") or "4096"
         payload = {
             "model": cfg.model, "messages": turns, "max_tokens": _budget(max_tokens), "stream": stream,
         }
@@ -129,9 +134,9 @@ def _operation(cfg, messages, max_tokens, temperature, response_format, stream):
     token_field = os.getenv("LLM_CHAT_TOKEN_FIELD", "max_tokens").strip()
     if token_field not in {"max_tokens", "max_completion_tokens"}:
         raise ModelConfigError("LLM_CHAT_TOKEN_FIELD must be max_tokens or max_completion_tokens.")
-    payload = {
-        "model": cfg.model, "messages": messages, token_field: _budget(max_tokens), "stream": stream,
-    }
+    payload = {"model": cfg.model, "messages": messages, "stream": stream}
+    if max_tokens is not None:
+        payload[token_field] = _budget(max_tokens)
     if _temperature_enabled(token_field == "max_tokens"):
         payload["temperature"] = temperature
     if response_format:
@@ -145,21 +150,49 @@ def _require_text(value):
     return value.strip()
 
 
-def _extract_responses_text(body):
-    if body.get("error") or body.get("status") in {"failed", "incomplete", "cancelled"}:
-        raise ModelServiceError("Responses API did not complete the answer.")
+def _response_text(body):
     if isinstance(body.get("output_text"), str) and body["output_text"].strip():
-        return body["output_text"].strip()
-    return _require_text("".join(
+        return body["output_text"]
+    return "".join(
         part.get("text", "")
         for item in body.get("output") or [] if item.get("type") == "message"
         for part in item.get("content") or [] if part.get("type") in {"output_text", "text"}
-    ))
+    )
 
 
 def _check_stop(reason):
-    if reason in {"length", "max_tokens", "model_context_window_exceeded", "content_filter", "refusal"}:
+    if reason in {"length", "max_tokens", "max_output_tokens", "max_completion_tokens"}:
+        raise OutputLimitReached("The answer reached the configured output limit.")
+    if reason in {"model_context_window_exceeded", "content_filter", "refusal", "incomplete"}:
         raise ModelServiceError("The generation service stopped before finishing the answer.")
+
+
+def _validate_response(body, limit=None):
+    details = body.get("incomplete_details") or {}
+    usage = body.get("usage") or {}
+    tokens = usage.get("output_tokens")
+    upstream_limit = body.get("max_output_tokens")
+    if type(upstream_limit) is int and upstream_limit > 0:
+        limit = min(limit, upstream_limit) if limit else upstream_limit
+    _check_stop(details.get("reason"))
+    _check_stop(body.get("finish_reason"))
+    if body.get("error") or body.get("status") in {"failed", "cancelled"}:
+        raise ModelServiceError("Responses API failed.")
+    # Some gateways emit response.completed even when all tokens were spent
+    # (reasoning tokens count too). Never cache or verify such an answer.
+    if limit and type(tokens) is int and tokens >= limit:
+        logger.warning("Responses output limit reached (used=%d, limit=%d)", tokens, limit)
+        raise OutputLimitReached("The answer reached the configured output limit.")
+    if details or body.get("status") in {"incomplete", "in_progress", "queued"} or any(
+        item.get("status") in {"incomplete", "failed", "cancelled", "in_progress"}
+        for item in body.get("output") or []
+    ):
+        raise ModelServiceError("Responses API did not complete the answer.")
+
+
+def _extract_responses_text(body, limit=None):
+    _validate_response(body, limit)
+    return _require_text(_response_text(body))
 
 
 def _record_usage(usage):
@@ -183,7 +216,7 @@ def _completion(client, path, payload):
     body = response.json()
     _record_usage(body.get("usage") or {})
     if path == "/responses":
-        return _extract_responses_text(body)
+        return _extract_responses_text(body, payload.get("max_output_tokens"))
     if body.get("error") or body.get("type") == "error":
         raise ModelServiceError("Claude Messages returned an error.")
     _check_stop(body.get("stop_reason"))
@@ -210,24 +243,36 @@ def _events(response):
 
 def _stream_http(client, path, payload):
     usage = {}
+    received = []
+    complete = False
     with client.stream("POST", path, json=payload) as response:
         response.raise_for_status()
         for name, raw in _events(response):
+            # Consume the final HTTP chunk on success so HTTPX can reuse the
+            # gateway connection. A bare [DONE] cannot certify completeness.
+            if complete:
+                continue
             if raw.strip() == "[DONE]" and path == "/responses":
-                return
+                raise ModelServiceError("Missing Responses completion status.")
             evt = json.loads(raw)
             kind = evt.get("type") or name
-            if kind in {"error", "response.failed", "response.incomplete", "response.cancelled"} or evt.get("error"):
+            if kind in {"error", "response.failed", "response.cancelled"} or evt.get("error"):
                 raise ModelServiceError("Generation failed during streaming.")
             if path == "/responses":
                 if kind == "response.output_text.delta" and evt.get("delta"):
+                    received.append(evt["delta"])
                     yield evt["delta"]
-                elif kind == "response.completed":
+                elif kind in {"response.completed", "response.incomplete"}:
                     final = evt.get("response") or {}
-                    if final.get("error") or final.get("status") in {"failed", "incomplete", "cancelled"}:
-                        raise ModelServiceError("Responses API did not complete the answer.")
                     _record_usage(final.get("usage") or {})
-                    return
+                    text = _response_text(final)
+                    streamed = "".join(received)
+                    if text and text.startswith(streamed) and len(text) > len(streamed):
+                        yield text[len(streamed):]
+                    _validate_response(final, payload.get("max_output_tokens"))
+                    if kind == "response.incomplete" or (text and not text.startswith(streamed)):
+                        raise ModelServiceError("The final text did not match a completed answer.")
+                    complete = True
             elif kind == "message_start":
                 usage.update((evt.get("message") or {}).get("usage") or {})
             elif kind == "content_block_start":
@@ -243,8 +288,9 @@ def _stream_http(client, path, payload):
                 usage.update(evt.get("usage") or {})
             elif kind == "message_stop":
                 _record_usage(usage)
-                return
-    raise ModelServiceError("The model stream ended without a completion event.")
+                complete = True
+    if not complete:
+        raise ModelServiceError("The model stream ended without a completion event.")
 
 
 def _stream_chat(client, payload):
@@ -257,11 +303,11 @@ def _stream_chat(client, payload):
             if not chunk.choices:
                 continue
             choice = chunk.choices[0]
+            if choice.delta and choice.delta.content:
+                yield choice.delta.content
             _check_stop(choice.finish_reason)
             if choice.finish_reason:
                 finished = True
-            if choice.delta and choice.delta.content:
-                yield choice.delta.content
     finally:
         stream.close()
     if not finished:

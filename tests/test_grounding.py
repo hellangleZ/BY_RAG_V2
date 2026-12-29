@@ -75,3 +75,10 @@ def test_both_pipelines_show_the_same_grounding(judge, monkeypatch):
     assert sync["groundedness"]["verdict"] == "grounded"
     assert sync["groundedness"] == stream[-1]["data"]["groundedness"]
     assert len(judge) == 4
+
+
+def test_citation_spacing_keeps_verification_scoped_to_graph(judge):
+    result = client.check_groundedness("question", "wrong", "Fact. [ G ]", graph_summary="needle")
+    assert result["verdict"] == "grounded"
+    assert len(judge) == 1 and "wrong" not in judge[0]
+    assert result["checks"][0]["citations"] == ["G"]

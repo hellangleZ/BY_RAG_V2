@@ -393,3 +393,32 @@ def test_maintenance_rollback_and_signed_state(qdrant_stub, monkeypatch, pipelin
     with pytest.raises(CorpusError):
         maintenance.maintain("t1", apply=True)
     assert qdrant_stub.store.counts("t1") == {"documents": 2, "questions": 2}
+
+
+def test_retrieve_only_uses_published_passages_and_matches_stream_sources(
+        pipeline, qdrant_stub, client, auth_headers, monkeypatch):
+    import json
+    import answer_generator
+    from conftest import register_and_login
+
+    tenant = client.get("/api/me", headers=auth_headers).json()["tenant_id"]
+    pipeline("source.txt", "Public park near the library.", tenant)
+    pipeline("other.txt", "Different collection.", "another")
+    req = {"question": "Where is the park?", "use_bm25": True, "auto_route": False, "top_k": 1}
+    monkeypatch.setattr(answer_generator, "generate_final_answer", lambda *a, **kw: pytest.fail("generated text"))
+    response = client.post("/api/retrieve", json=req, headers=auth_headers)
+    assert response.status_code == 200
+    data = response.json()
+    assert "answer" not in data
+    assert data["source_documents"][0]["text"] == "Public park near the library."
+    assert data["source_documents"][0]["source"] == "source.txt"
+    assert data["routing_decision"]["use_bm25"]
+    assert data["routing_decision"]["graph_status"] == "skipped"
+    other, _ = register_and_login(client, "other")
+    assert client.post("/api/retrieve", json=req, headers=other).status_code == 400
+
+    monkeypatch.setattr(answer_generator, "generate_final_answer_stream", lambda *a, **kw: iter(["near the library"]))
+    stream = client.post("/api/query/stream", json=req, headers=auth_headers)
+    meta = json.loads(next(line[6:] for line in stream.text.splitlines() if line.startswith("data: ")))
+    for key in ("source_documents", "related_questions", "graph_context", "graph_enhanced", "routing_decision"):
+        assert data[key] == meta[key]

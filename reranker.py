@@ -8,11 +8,13 @@ cross-attention between query and passage text.
 from __future__ import annotations
 
 import logging
+import math
 import os
 from functools import lru_cache
 from typing import Dict, List, Optional
 
 import httpx
+from service_http import ServiceTransport
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -33,7 +35,7 @@ def get_reranker_info() -> dict:
 
 @lru_cache(maxsize=4)
 def _get_rerank_client(base_url: str, api_key: str) -> httpx.Client:
-    timeout = float(os.getenv("RERANK_TIMEOUT", "15"))
+    timeout = float(os.getenv("RERANK_TIMEOUT", "4"))
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -42,6 +44,7 @@ def _get_rerank_client(base_url: str, api_key: str) -> httpx.Client:
         headers=headers,
         timeout=timeout,
         trust_env=False,
+        transport=ServiceTransport(),
     )
 
 
@@ -72,27 +75,31 @@ def rerank_documents(
 
     try:
         client = _get_rerank_client(url, key)
-        payload = {"query": query, "documents": texts, "top_n": limit}
-        if model_name:
-            payload["model"] = model_name
-        resp = client.post("/rerank", json=payload)
-        resp.raise_for_status()
-        payload = resp.json()
-        ranked_items = payload.get("results") or []
-        if not ranked_items:
-            return documents[:limit]
-
-        reranked: List[Dict] = []
-        seen_idx = set()
-        for item in ranked_items:
-            idx = int(item.get("index", -1))
-            if 0 <= idx < len(documents) and idx not in seen_idx:
-                seen_idx.add(idx)
-                enriched = dict(documents[idx])
-                enriched["rerank_score"] = round(float(item.get("relevance_score", 0.0)), 6)
-                reranked.append(enriched)
-
-        return reranked[:limit] if reranked else documents[:limit]
-    except Exception as e:
-        logger.warning("Reranker call failed (%s); falling back to RRF ranking", e)
+        # Request the local top N per batch. Any global top N document must
+        # be present in that union. Scores are pointwise cross-encoder scores.
+        batch_size = max(1, min(60, int(os.getenv("RERANK_BATCH_SIZE", "8"))))
+        scores = {}
+        for start in range(0, len(texts), batch_size):
+            batch = texts[start:start + batch_size]
+            count = min(limit, len(batch))
+            payload = {"query": query, "documents": batch, "top_n": count}
+            if model_name:
+                payload["model"] = model_name
+            response = client.post("/rerank", json=payload)
+            response.raise_for_status()
+            ranked = response.json().get("results") or []
+            if len(ranked) < count:
+                raise ValueError("Incomplete reranking batch")
+            for item in ranked:
+                index = item["index"]
+                score = float(item["relevance_score"])
+                if (type(index) is not int or not 0 <= index < len(batch)
+                        or not math.isfinite(score) or start + index in scores):
+                    raise ValueError("Invalid reranking result")
+                scores[start + index] = score
+        order = sorted(scores, key=lambda i: (-scores[i], i))
+        return [dict(documents[i], rerank_score=round(scores[i], 6)) for i in order[:limit]]
+    except (httpx.HTTPError, KeyError, ValueError, TypeError, AttributeError) as exc:
+        # A partially reranked set would exclude candidates from failed batches.
+        logger.warning("Reranker call failed (%s), using RRF for all candidates", type(exc).__name__)
         return documents[:limit]

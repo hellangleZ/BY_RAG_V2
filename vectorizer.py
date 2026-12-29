@@ -1,4 +1,5 @@
 import httpx
+from service_http import ServiceTransport
 import numpy as np
 import logging
 from concurrent.futures import ThreadPoolExecutor
@@ -30,6 +31,7 @@ def _get_cached_http_client(base_url: str, api_key: str) -> httpx.Client:
         headers=headers,
         timeout=timeout,
         trust_env=False,
+        transport=ServiceTransport(),
     )
 
 

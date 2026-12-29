@@ -9,10 +9,15 @@ from __future__ import annotations
 
 import json
 import uuid
+from datetime import datetime, timezone
 
 
 class EvidenceConflict(ValueError):
     """An ambiguous legacy record or stale undo must not be destructively guessed."""
+
+
+class AutomaticMergeBlocked(EvidenceConflict):
+    """A candidate needs human review even if a model endorsed the match."""
 
 
 def _json(value):
@@ -118,21 +123,25 @@ def revision(driver, tenant_id):
         row = session.run(
             "MATCH (g:ByragGraph {tenant_id:$t}) RETURN g.version AS version", t=tenant_id,
         ).single(strict=False)
-        return row["version"] if row else "initial"
+        return row["version"] if row and row["version"] else "initial"
 
 
-def _lock(tx, tenant, *, invalidate_undo=True):
+def _lock(tx, tenant, *, invalidate_undo=True, expected_revision=None):
     if not tenant:
         raise ValueError("A graph mutation requires a tenant.")
     # Direct property dependency takes the Neo4j write lock before reading.
     state = tx.run("""
         MERGE (g:ByragGraph {tenant_id:$t})
-        SET g.generation = coalesce(g.generation, 0) + 1, g.version = randomUUID()
-        RETURN g.undo AS undo
+        SET g.generation = coalesce(g.generation, 0) + 1
+        WITH g, coalesce(g.version, 'initial') AS previous
+        SET g.version = randomUUID()
+        RETURN g.undo AS undo, previous
         """, t=tenant).single(strict=True)
+    if expected_revision is not None and state["previous"] != expected_revision:
+        raise EvidenceConflict("图谱已变化，本次未写入。请重新预览并审核。")
     if invalidate_undo and state["undo"]:
         tx.run("MATCH (g:ByragGraph {tenant_id:$t}) REMOVE g.undo", t=tenant).consume()
-    return state["undo"] or []
+    return [] if invalidate_undo else (state["undo"] or [])
 
 
 def _nodes(tx, tenant, names):
@@ -266,6 +275,7 @@ def remove_source(driver, tenant, source):
 def clear_graph(driver, tenant):
     def apply(tx):
         _lock(tx, tenant)
+        tx.run("MATCH (g:ByragGraph {tenant_id:$t}) REMOVE g.merge_audit", t=tenant).consume()
         return tx.run("""
             MATCH (e:Entity {tenant_id:$t}) DETACH DELETE e RETURN count(*) AS n
             """, t=tenant).single(strict=True)["n"]
@@ -273,21 +283,33 @@ def clear_graph(driver, tenant):
         return {"tenant_id": tenant, "deleted_entities": session.execute_write(apply)}
 
 
-def dismiss_alias(driver, tenant, left, right):
+def _dismiss_tx(tx, tenant, left, right):
+    old = _nodes(tx, tenant, [left, right])
+    if len(old) != 2:
+        raise EvidenceConflict("请重新核对两个独立实体，别名未修改。")
+    updates = {}
+    for name, props in old.items():
+        reject = right if name == left else left
+        if reject not in (props.get("aliases") or []):
+            continue
+        rows = _evidence(props)
+        for r in rows:
+            r["aliases"] = [a for a in r.get("aliases", []) if a != reject]
+            if r.get("name") == reject:
+                r["name"] = name
+        updates[name] = _projection(rows, name=name)
+    if not updates:
+        raise EvidenceConflict("两实体没有相互引用的别名，请重新预览。")
+    _save(tx, tenant, updates, {})
+
+
+def dismiss_alias(driver, tenant, left, right, actor_id=None):
     def apply(tx):
         _lock(tx, tenant)
-        old = _nodes(tx, tenant, [left, right])
-        updates = {}
-        for name, props in old.items():
-            reject = right if name == left else left
-            rows = _evidence(props)
-            for r in rows:
-                r["aliases"] = [a for a in r.get("aliases", []) if a != reject]
-                if r.get("name") == reject:
-                    r["name"] = name
-            updates[name] = _projection(rows, name=name)
-        _save(tx, tenant, updates, {})
-        return bool(old)
+        _dismiss_tx(tx, tenant, left, right)
+        _merge_audit(tx, tenant, "dismiss", actor_id, None, [left, right])
+        return True
+
     with driver.session() as session:
         return session.execute_write(apply)
 
@@ -317,74 +339,131 @@ def _restore(props):
     return props
 
 
-def merge(driver, tenant, keep, drop, combine_description=True, new_name=None, preview=False):
+def _merge_audit(tx, tenant, action, actor_id, undo_id, names):
+    # Keep a small transaction-local history separate from full undo snapshots.
+    entry = _json({"at": datetime.now(timezone.utc).isoformat(), "action": action,
+                   "actor_id": actor_id, "id": undo_id, "names": names})
+    tx.run("""
+        MATCH (g:ByragGraph {tenant_id:$t})
+        SET g.merge_audit = (coalesce(g.merge_audit, []) + [$entry])[-200..]
+        """, t=tenant, entry=entry).consume()
+
+
+def _merge_tx(tx, tenant, keep, drop, history, combine_description=True, new_name=None,
+              preview=False, automatic=False, actor_id=None):
     final = (new_name or "").strip() or keep
     if not tenant or not keep or not drop or keep == drop:
         raise ValueError("Select two distinct entities.")
 
+    nodes = _nodes(tx, tenant, set((keep, drop, final)))
+    if keep not in nodes or drop not in nodes:
+        return {"success": False, "message": "未找到指定实体。"}
+    if final not in (keep, drop) and final in nodes:
+        raise ValueError("合并后的名称已被其他实体使用。")
+
+    edges = _incident(tx, tenant, [keep, drop])
+    if automatic:
+        # Recheck under the tenant lock. Candidates can go stale during model calls.
+        if any({left, right} == {keep, drop} for left, right, kind in edges):
+            raise AutomaticMergeBlocked("两实体之间存在直接关系，请人工复核。")
+        if all(sum(name in key[:2] for key in edges) >= 15 for name in (keep, drop)):
+            raise AutomaticMergeBlocked("两个实体各自都有较多关系，请人工复核。")
+        if nodes[keep].get("type") != nodes[drop].get("type"):
+            raise AutomaticMergeBlocked("实体类型不同，请人工复核。")
+    rows = _evidence(nodes[keep])
+    removed = _evidence(nodes[drop])
+    if not combine_description:
+        for row in removed:
+            row["hide_description"] = True
+    rows = _combine(rows, removed)
+    attrs = _projection(rows, name=final)
+    attrs["aliases"] = _unique(attrs["aliases"] + [n for n in (keep, drop) if n != final])
+    merged = {}
+    moved = collapsed = 0
+    for (a, b, kind), props in edges.items():
+        source = final if a in (keep, drop) else a
+        target = final if b in (keep, drop) else b
+        if source == target and a != b:
+            collapsed += 1
+            continue
+        moved += int(drop in (a, b))
+        k = (source, target, kind)
+        evidence = _evidence(props, edge=True)
+        for row in evidence:
+            row.setdefault("origin", _json([a, b, kind]))
+        merged[k] = _combine(merged.get(k, []), evidence)
+    conflicts = {k: v for k, v in json.loads(attrs["attributes_json"]).items() if isinstance(v, list)}
+    result = {
+        "success": True, "surviving_name": final, "merged_name": drop,
+        "relationships_migrated": moved, "internal_edges": collapsed,
+        "attribute_conflicts": conflicts, "sources": attrs["sources"],
+        "preview": preview,
+        "message": f"合并「{drop}」到「{final}」，迁移 {moved} 条关系，保留 {len(conflicts)} 组属性冲突。",
+    }
+    if preview:
+        return result
+
+    undo_id = uuid.uuid4().hex
+    archive = _json({
+        "id": undo_id, "final": final,
+        "nodes": {name: _archive(p) for name, p in nodes.items()},
+        "edges": [[a, b, kind, _archive(p)] for (a, b, kind), p in edges.items()],
+    })
+    _remove_nodes(tx, tenant, [drop])
+    if final != keep:
+        tx.run("MATCH (e:Entity {tenant_id:$t, name:$old}) SET e.name=$new",
+               t=tenant, old=keep, new=final).consume()
+    _save(tx, tenant, {final: attrs}, {k: _projection(rs) for k, rs in merged.items()})
+    history[:] = [*history[-19:], archive]
+    tx.run("MATCH (g:ByragGraph {tenant_id:$t}) SET g.undo=$history",
+           t=tenant, history=history).consume()
+    _merge_audit(tx, tenant, "auto" if automatic else "manual", actor_id, undo_id, [keep, drop, final])
+    result["undo_id"] = undo_id
+    return result
+
+
+def merge(driver, tenant, keep, drop, combine_description=True, new_name=None, preview=False,
+          *, automatic=False, actor_id=None):
     def plan(tx):
         history = [] if preview else _lock(tx, tenant, invalidate_undo=False)
-        nodes = _nodes(tx, tenant, set((keep, drop, final)))
-        if keep not in nodes or drop not in nodes:
-            return {"success": False, "message": "未找到指定实体。"}
-        if final not in (keep, drop) and final in nodes:
-            raise ValueError("合并后的名称已被其他实体使用。")
-
-        edges = _incident(tx, tenant, [keep, drop])
-        rows = _evidence(nodes[keep])
-        removed = _evidence(nodes[drop])
-        if not combine_description:
-            for row in removed:
-                row["hide_description"] = True
-        rows = _combine(rows, removed)
-        attrs = _projection(rows, name=final)
-        attrs["aliases"] = _unique(attrs["aliases"] + [n for n in (keep, drop) if n != final])
-        merged = {}
-        moved = collapsed = 0
-        for (a, b, kind), props in edges.items():
-            source = final if a in (keep, drop) else a
-            target = final if b in (keep, drop) else b
-            if source == target and a != b:
-                collapsed += 1
-                continue
-            moved += int(drop in (a, b))
-            k = (source, target, kind)
-            evidence = _evidence(props, edge=True)
-            for row in evidence:
-                row.setdefault("origin", _json([a, b, kind]))
-            merged[k] = _combine(merged.get(k, []), evidence)
-        conflicts = {k: v for k, v in json.loads(attrs["attributes_json"]).items() if isinstance(v, list)}
-        result = {
-            "success": True, "surviving_name": final, "merged_name": drop,
-            "relationships_migrated": moved, "internal_edges": collapsed,
-            "attribute_conflicts": conflicts, "sources": attrs["sources"],
-            "preview": preview,
-            "message": f"合并「{drop}」到「{final}」，迁移 {moved} 条关系，保留 {len(conflicts)} 组属性冲突。",
-        }
-        if preview:
-            return result
-
-        undo_id = uuid.uuid4().hex
-        archive = _json({
-            "id": undo_id, "final": final,
-            "nodes": {name: _archive(p) for name, p in nodes.items()},
-            "edges": [[a, b, kind, _archive(p)] for (a, b, kind), p in edges.items()],
-        })
-        _remove_nodes(tx, tenant, [drop])
-        if final != keep:
-            tx.run("MATCH (e:Entity {tenant_id:$t, name:$old}) SET e.name=$new",
-                   t=tenant, old=keep, new=final).consume()
-        _save(tx, tenant, {final: attrs}, {k: _projection(rs) for k, rs in merged.items()})
-        tx.run("MATCH (g:ByragGraph {tenant_id:$t}) SET g.undo=$history",
-               t=tenant, history=[*history[-19:], archive]).consume()
-        result["undo_id"] = undo_id
-        return result
+        return _merge_tx(tx, tenant, keep, drop, history, combine_description, new_name, preview,
+                         automatic=automatic, actor_id=actor_id)
 
     with driver.session() as session:
         return session.execute_read(plan) if preview else session.execute_write(plan)
 
 
-def undo_merge(driver, tenant, undo_id):
+def apply_reviewed(driver, tenant, actor_id, revision_id, actions):
+    """Apply one reviewed selection atomically, retaining reverse merge order for undo."""
+    if not revision_id or not 1 <= len(actions) <= 20:
+        raise EvidenceConflict("请选择本次预览中的 1 到 20 项。")
+    merges = [(a["keep"], a["drop"]) for a in actions if a["action"] == "merge"]
+    dismissals = [(a["keep"], a["drop"]) for a in actions if a["action"] == "dismiss"]
+    removed = {drop for keep, drop in merges}
+    if (len(merges) + len(dismissals) != len(actions) or len(removed) != len(merges)
+            or removed.intersection(keep for keep, drop in merges)
+            or any(removed.intersection(pair) for pair in dismissals)):
+        raise EvidenceConflict("选中项有冲突。请取消重复、连锁或涉及被移除实体的操作。")
+
+    def apply(tx):
+        history = _lock(tx, tenant, invalidate_undo=bool(dismissals), expected_revision=revision_id)
+        for left, right in dismissals:
+            _dismiss_tx(tx, tenant, left, right)
+            _merge_audit(tx, tenant, "dismiss", actor_id, None, [left, right])
+        results = []
+        for keep, drop in merges:
+            result = _merge_tx(tx, tenant, keep, drop, history, automatic=True, actor_id=actor_id)
+            if not result["success"]:
+                raise EvidenceConflict("候选实体已变化，请重新预览。")
+            results.append(result)
+        return {"success": True, "merged_count": len(merges), "cleaned_aliases_count": len(dismissals),
+                "undo_id": results[-1]["undo_id"] if results else None}
+
+    with driver.session() as session:
+        return session.execute_write(apply)
+
+
+def undo_merge(driver, tenant, undo_id, *, actor_id=None):
     def apply(tx):
         history = _lock(tx, tenant, invalidate_undo=False)
         item = json.loads(history[-1]) if history else None
@@ -396,6 +475,7 @@ def undo_merge(driver, tenant, undo_id):
         _save(tx, tenant, nodes, edges)
         tx.run("MATCH (g:ByragGraph {tenant_id:$t}) SET g.undo=$history",
                t=tenant, history=history[:-1]).consume()
+        _merge_audit(tx, tenant, "undo", actor_id, undo_id, list(nodes))
         return {"success": True, "restored": list(nodes),
                 "undo_id": json.loads(history[-2])["id"] if len(history) > 1 else None}
 

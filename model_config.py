@@ -21,6 +21,10 @@ class ModelServiceError(ValueError):
     """A model failed to produce a usable result."""
 
 
+class OutputLimitReached(ModelServiceError):
+    """The upstream model exhausted its output budget, possibly after sending partial text."""
+
+
 def _value(name, default=""):
     return (os.getenv(name) or default).strip()
 
@@ -148,11 +152,12 @@ def embedding_info() -> dict:
 def answer_cache_tag():
     cfg = llm_config()
     return (
-        "citations-v1", cfg.provider, cfg.model, cfg.base_url, cfg.version, cfg.reasoning_effort,
+        "routed-evidence-v2", cfg.provider, cfg.model, cfg.base_url, cfg.version, cfg.reasoning_effort,
         *(_value(k) for k in (
-            "ANSWER_MAX_TOKENS", "LLM_MIN_OUTPUT_TOKENS", "LLM_SEND_TEMPERATURE",
+            "ANSWER_MAX_TOKENS", "ANTHROPIC_MAX_TOKENS", "LLM_MIN_OUTPUT_TOKENS", "LLM_SEND_TEMPERATURE",
             "LLM_CHAT_TOKEN_FIELD", "RERANK_MODEL", "RERANK_BASE_URL",
             "DECISION_MODEL", "DECISION_API_URL", "QDRANT_URL", "GROUNDING_MAX_CALLS",
+            "RERANK_BATCH_SIZE",
         )),
     )
 

@@ -95,7 +95,7 @@ def _resolve_mapped_doc_ids(mapped) -> List[str]:
 
 def retrieve_documents(
     user_query, documents, vectorizer_params, *, tenant_id, qdrant_store,
-    batches, bm25_model=None, top_k=5, doc_by_id=None,
+    batches, bm25_model=None, top_k=5, doc_by_id=None, query_vector=None,
 ):
     """Fuse Qdrant question and passage hits with optional bilingual BM25."""
     top_k = max(1, min(int(top_k or 5), 60))
@@ -112,7 +112,8 @@ def retrieve_documents(
     doc_vec_ranked: List[dict] = []
     bm25_ranked: List[dict] = []
 
-    query_vector = vectorize_questions([user_query], **vectorizer_params)
+    if query_vector is None:
+        query_vector = vectorize_questions([user_query], **vectorizer_params)
     seen_q2q_docs = set()
     question_hits = qdrant_store.search_questions(
         tenant_id, query_vector, limit=channel_k, batches=batches,

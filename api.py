@@ -23,7 +23,7 @@ from fastapi.security import OAuth2PasswordRequestForm
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
 
 from dotenv import load_dotenv
 from redis.exceptions import RedisError
@@ -53,6 +53,8 @@ from core_logic import (
     clear_tenant_corpus,
     get_previous_questions,
     stream_query_documents,
+    retrieve_evidence,
+    retrieval_metadata,
 )
 from graph_store import EvidenceConflict
 from job_queue import job_queue, NODE_ID, QueueUnavailable
@@ -105,6 +107,8 @@ async def lifespan(app: FastAPI):
         from azure_client import reset_client
         reset_client()
         close_all_neo4j_drivers()
+        from service_http import close_service_pool
+        close_service_pool()
     except Exception:
         pass
 
@@ -192,15 +196,14 @@ class HealthResponse(BaseModel):
     core_logic_report: List[str] = []
 
 
-class QueryRequest(BaseModel):
+class RetrieveRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     question: str = Field(..., min_length=1, max_length=4000)
     use_bm25: Optional[bool] = False
     use_graph: Optional[bool] = False
     use_rerank: Optional[bool] = None
-    auto_route: Optional[bool] = False
-    check_groundedness: Optional[bool] = False
+    auto_route: bool = True
     top_k: Optional[int] = Field(default=None, ge=1, le=20)
 
     @field_validator("question")
@@ -210,6 +213,11 @@ class QueryRequest(BaseModel):
         if not cleaned:
             raise ValueError("Question must not be blank.")
         return cleaned
+
+
+class QueryRequest(RetrieveRequest):
+    auto_route: Optional[bool] = False
+    check_groundedness: Optional[bool] = False
 
 
 class DocumentSource(BaseModel):
@@ -227,16 +235,20 @@ class DocumentSource(BaseModel):
     final_rank: Optional[int] = None
 
 
-class QueryResponse(BaseModel):
-    answer: str
+class RetrieveResponse(BaseModel):
     source_documents: List[DocumentSource] = []
     related_questions: Optional[List[Dict]] = None
     graph_context: Optional[Dict] = None
     graph_enhanced: Optional[bool] = None
     routing_decision: Optional[Dict] = None
+    timings_ms: Optional[Dict[str, float]] = None
+    latency_ms: Optional[float] = None
+
+
+class QueryResponse(RetrieveResponse):
+    answer: str
     groundedness: Optional[Dict] = None
     cache_hit: Optional[bool] = None
-    latency_ms: Optional[float] = None
     error: Optional[str] = None
 
 
@@ -263,6 +275,27 @@ class DedupMergeRequest(BaseModel):
     merge_description: bool = True
     new_name: Optional[str] = None
     preview: bool = False
+
+
+class DedupApplyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    preview_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    selected_ids: List[StrictInt] = Field(min_length=1, max_length=20)
+    confirmed: StrictBool
+
+    @field_validator("confirmed")
+    @classmethod
+    def _confirmed(cls, value):
+        if not value:
+            raise ValueError("请先确认已逐对审核。")
+        return value
+
+    @field_validator("selected_ids")
+    @classmethod
+    def _selection(cls, values):
+        if min(values) < 0 or len(set(values)) != len(values):
+            raise ValueError("勾选项必须属于本次预览且不能重复。")
+        return values
 
 
 class DedupUndoRequest(BaseModel):
@@ -455,6 +488,44 @@ def clear_corpus_endpoint(current_user: UserPublic = Depends(get_current_user)):
 
 
 # --- Query (auth + tenant scoped) -----------------------------------------
+def _raise_query_error(result):
+    if not result.get("error"):
+        return
+    detail = result["error"]
+    if result.get("status_code") in (409, 503):
+        raise HTTPException(status_code=result["status_code"], detail=detail)
+    if "Missing required files" in detail:
+        raise HTTPException(status_code=400, detail=detail)
+    error_id = _generate_error_id()
+    logger.error("[%s] Query processing failed", error_id)
+    raise _safe_error_response(500, error_id, "Query processing failed")
+
+
+@app.post("/api/retrieve", response_model=RetrieveResponse)
+@_rate_limit("60/minute")
+def retrieve_endpoint(
+    request: Request,
+    payload: RetrieveRequest,
+    current_user: UserPublic = Depends(get_current_user),
+):
+    """Retrieve tenant-scoped passages, graph evidence and channel decisions without generating text."""
+    start = time.perf_counter()
+    with track_request_time("retrieve"):
+        try:
+            result = retrieve_evidence(
+                current_user.tenant_id, payload.question, embedding_params(),
+                use_bm25=bool(payload.use_bm25), use_graph=bool(payload.use_graph),
+                use_rerank=payload.use_rerank, auto_route=payload.auto_route, top_k=payload.top_k or 5,
+            )
+        except Exception:
+            error_id = _generate_error_id()
+            logger.exception("[%s] Evidence retrieval failed", error_id)
+            raise _safe_error_response(500, error_id, "Evidence retrieval failed")
+        _raise_query_error(result)
+        metrics.retrieval_results_count.observe(len(result["source_documents"]))
+        return RetrieveResponse(**result, latency_ms=round((time.perf_counter() - start) * 1000, 1))
+
+
 @app.post("/api/query", response_model=QueryResponse)
 @_rate_limit("60/minute")
 def query_endpoint(
@@ -491,48 +562,13 @@ def query_endpoint(
             # track_request_time counts the error once on raised exception.
             raise _safe_error_response(500, error_id, "An internal error occurred")
 
-        if result.get("error"):
-            error_msg = result["error"]
-            if result.get("status_code") in (409, 503):
-                raise HTTPException(status_code=result["status_code"], detail=error_msg)
-            if "Missing required files" in error_msg:
-                raise HTTPException(status_code=400, detail=error_msg)
-            error_id = _generate_error_id()
-            logger.error("[%s] Query error: %s", error_id, error_msg)
-            raise _safe_error_response(500, error_id, "Query processing failed")
-
-        source_docs_api = []
-        for doc_data in result.get("related_documents", []) or []:
-            source_docs_api.append(
-                DocumentSource(
-                    id=doc_data.get("doc_id") or doc_data.get("id"),
-                    text=doc_data.get("text", ""),
-                    source=doc_data.get("source"),
-                    distance=doc_data.get("distance"),
-                    question_distance=doc_data.get("question_distance"),
-                    bm25_score=doc_data.get("bm25_score"),
-                    rrf_score=doc_data.get("rrf_score"),
-                    rerank_score=doc_data.get("rerank_score"),
-                    matched_via=doc_data.get("matched_via"),
-                    channel_ranks=doc_data.get("channel_ranks"),
-                    retrieval_rank=doc_data.get("retrieval_rank"),
-                    final_rank=doc_data.get("final_rank"),
-                )
-            )
-
-        metrics.retrieval_results_count.observe(len(source_docs_api))
-        latency_ms = round((time.perf_counter() - q_start) * 1000, 1)
-
+        _raise_query_error(result)
+        evidence = retrieval_metadata(result)
+        metrics.retrieval_results_count.observe(len(evidence["source_documents"]))
         return QueryResponse(
-            answer=result.get("answer", "No answer found."),
-            source_documents=source_docs_api,
-            related_questions=result.get("related_questions"),
-            graph_context=result.get("graph_context"),
-            graph_enhanced=result.get("graph_enhanced"),
-            routing_decision=result.get("routing_decision"),
-            groundedness=result.get("groundedness"),
-            cache_hit=result.get("cache_hit"),
-            latency_ms=latency_ms,
+            **evidence, answer=result.get("answer", "No answer found."),
+            groundedness=result.get("groundedness"), cache_hit=result.get("cache_hit"),
+            latency_ms=round((time.perf_counter() - q_start) * 1000, 1),
         )
 
 
@@ -1329,7 +1365,7 @@ async def merge_dedup_endpoint(
                     tenant_id=current_user.tenant_id,
                     merge_description=payload.merge_description,
                     new_name=payload.new_name,
-                    preview=payload.preview,
+                    preview=payload.preview, actor_id=current_user.id,
                 )
 
         result = await asyncio.to_thread(_run)
@@ -1355,7 +1391,7 @@ def undo_dedup_endpoint(payload: DedupUndoRequest, current_user: UserPublic = De
 
     try:
         with GraphQuerier(*_NEO4J_DEFAULTS(), tenant_id=current_user.tenant_id) as q:
-            return q.undo_merge(current_user.tenant_id, payload.undo_id)
+            return q.undo_merge(current_user.tenant_id, payload.undo_id, actor_id=current_user.id)
     except EvidenceConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -1376,41 +1412,83 @@ async def dismiss_dedup_alias_endpoint(
                     tenant_id=current_user.tenant_id,
                     entity1_name=payload.entity1_name,
                     entity2_name=payload.entity2_name,
+                    actor_id=current_user.id,
                 )
 
         return await asyncio.to_thread(_run)
+    except EvidenceConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception:
         error_id = _generate_error_id()
         logger.exception("[%s] Dismiss false alias failed", error_id)
         raise _safe_error_response(500, error_id, "Dismiss false alias failed")
 
 
-@app.post("/graph/dedup/auto-resolve", tags=["deduplication"])
-async def auto_resolve_dedup_endpoint(
+_REVIEW_SECONDS = 900
+
+
+def _review_key(user, preview_id):
+    return f"byrag:dedup:{user.tenant_id}:{user.id}:{preview_id}"
+
+
+@app.post("/graph/dedup/preview", tags=["deduplication"])
+@app.post("/graph/dedup/auto-resolve", tags=["deduplication"], deprecated=True)
+def auto_resolve_dedup_endpoint(
     min_similarity: float = Query(default=0.80, ge=0.6, le=1.0),
     min_confidence: float = Query(default=0.85, ge=0.5, le=1.0),
-    max_merges: int = Query(default=100, ge=1, le=300),
+    max_merges: int = Query(default=20, ge=1, le=300),
     current_user: UserPublic = Depends(get_current_user),
 ):
-    """Run automated model-verified entity deduplication across the tenant's graph."""
+    """Preview candidate merges and alias corrections without modifying the graph."""
     from graph_builder import GraphQuerier
 
-    uri, user, pwd = _NEO4J_DEFAULTS()
+    tenant = current_user.tenant_id
     try:
-        def _run():
-            with GraphQuerier(uri, user, pwd, tenant_id=current_user.tenant_id) as querier:
-                return querier.auto_resolve_duplicates(
-                    tenant_id=current_user.tenant_id,
-                    min_similarity=min_similarity,
-                    min_confidence=min_confidence,
-                    max_merges=max_merges,
-                )
-
-        return await asyncio.to_thread(_run)
+        with GraphQuerier(*_NEO4J_DEFAULTS(), tenant_id=tenant) as graph:
+            revision = graph.revision(tenant)
+            preview = graph.auto_resolve_duplicates(
+                tenant_id=tenant, min_similarity=min_similarity,
+                min_confidence=min_confidence, max_merges=max_merges,
+            )
+            if graph.revision(tenant) != revision:
+                raise EvidenceConflict("预览期间图谱已变化，请重新预览。")
+        if preview["proposals"]:
+            preview_id = uuid.uuid4().hex
+            actions = [{k: p[k] for k in ("action", "keep", "drop")} for p in preview["proposals"]]
+            runtime_cache.set_query_result(_review_key(current_user, preview_id), {
+                "revision": revision, "actions": actions, "expires": time.time() + _REVIEW_SECONDS,
+            }, ttl_seconds=_REVIEW_SECONDS)
+            preview.update(preview_id=preview_id, expires_in=_REVIEW_SECONDS)
+        return preview
+    except EvidenceConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception:
         error_id = _generate_error_id()
-        logger.exception("[%s] Auto entity resolution failed", error_id)
-        raise _safe_error_response(500, error_id, "Automated entity resolution failed")
+        logger.exception("[%s] Entity preview failed", error_id)
+        raise _safe_error_response(500, error_id, "Entity preview failed")
+
+
+@app.post("/graph/dedup/apply", tags=["deduplication"])
+def apply_dedup_endpoint(payload: DedupApplyRequest, current_user: UserPublic = Depends(get_current_user)):
+    """Apply only the reviewed server-side actions in one graph transaction."""
+    from graph_builder import GraphQuerier
+
+    draft = runtime_cache.get_query_result(_review_key(current_user, payload.preview_id))
+    if not draft or draft["expires"] <= time.time():
+        raise HTTPException(status_code=409, detail="预览已失效，请重新生成并审核。")
+    if max(payload.selected_ids) >= len(draft["actions"]):
+        raise HTTPException(status_code=422, detail="选择超出本次预览范围。")
+    selected = [draft["actions"][idx] for idx in sorted(payload.selected_ids)]
+    tenant = current_user.tenant_id
+    try:
+        with GraphQuerier(*_NEO4J_DEFAULTS(), tenant_id=tenant) as graph:
+            return graph.apply_reviewed(tenant, current_user.id, draft["revision"], selected)
+    except EvidenceConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception:
+        error_id = _generate_error_id()
+        logger.exception("[%s] Applying reviewed actions failed", error_id)
+        raise _safe_error_response(500, error_id, "Reviewed batch could not be applied")
 
 
 @app.post("/graph/migrate-legacy", tags=["graph"])

@@ -14,6 +14,7 @@ import uuid
 from functools import lru_cache
 
 import httpx
+from service_http import ServiceTransport
 import numpy as np
 
 LEGACY_BATCH = "legacy"
@@ -60,7 +61,9 @@ class QdrantVectorStore:
         self.questions_collection = f"{self.prefix}_questions"
         key = api_key if api_key is not None else os.getenv("QDRANT_API_KEY", "")
         headers = {"api-key": key, "Authorization": f"Bearer {key}"} if key else {}
-        self._client = httpx.Client(base_url=self.url, headers=headers, timeout=timeout, trust_env=False)
+        self._client = httpx.Client(
+            base_url=self.url, headers=headers, timeout=timeout, trust_env=False, transport=ServiceTransport(),
+        )
         self._lock = threading.Lock()
 
     def close(self):

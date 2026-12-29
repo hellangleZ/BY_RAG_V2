@@ -26,7 +26,7 @@ python -m uvicorn api:app --host 127.0.0.1 --port 8000
 
 ## 全站统一模型
 
-只有服务端选择协议、地址、密钥和模型。API 和所有 worker 使用同一份配置，变更后一起重启。控制台「集群与监控」显示配置状态和模型名，不发起付费连通性探测。`/api/query` 和 `/api/query/stream` 收到 `model`、`provider` 或 `vectorizer_params` 等额外字段时返回 HTTP 422。前端可选择检索策略。
+只有服务端选择协议、地址、密钥和模型。API 和所有 worker 使用同一份配置，变更后一起重启。控制台「集群与监控」显示配置状态和模型名，不发起付费连通性探测。`/api/retrieve`、`/api/query` 和 `/api/query/stream` 收到 `model`、`provider` 或 `vectorizer_params` 等额外字段时返回 HTTP 422。前端可选择检索策略。
 
 ### 生成模型
 
@@ -50,7 +50,9 @@ ANTHROPIC_VERSION=2023-06-01
 
 - 官方服务可以留空 `LLM_BASE_URL`。自建网关建议填写包含版本的根地址。只写主机时自动添加 `/v1`，也可填完整操作 URL。切换服务时同步替换地址、密钥和模型名，避免沿用旧服务的配置。
 - `openai_responses`、`openai_compatible` 和 `anthropic` 仍可用。未填写通用密钥时，OpenAI 读取 `OPENAI_API_KEY`，Claude 读取 `ANTHROPIC_API_KEY`。Claude 也支持 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_MODEL`。
-- Responses 只在配置 `LLM_REASONING_EFFORT` 时传推理强度。Chat 可用 `LLM_CHAT_TOKEN_FIELD=max_completion_tokens` 切换令牌参数。上游不支持温度时设置 `LLM_SEND_TEMPERATURE=0`。`LLM_MIN_OUTPUT_TOKENS` 可调整请求的输出预算下限。
+- Responses 只在配置 `LLM_REASONING_EFFORT` 时传推理强度。Chat 可用 `LLM_CHAT_TOKEN_FIELD=max_completion_tokens` 切换令牌参数。上游不支持温度时设置 `LLM_SEND_TEMPERATURE=0`。`LLM_MIN_OUTPUT_TOKENS` 仅在请求传入令牌额度时调整下限。
+- `ANSWER_MAX_TOKENS` 默认留空。普通和流式问答使用 Responses、Chat 或 Azure 时省略输出上限，模型服务自身的限制仍然生效。Claude Messages 要求 `max_tokens`，留空时读取 `ANTHROPIC_MAX_TOKENS`（默认 4096）。建库阶段的问题生成和图谱抽取有独立额度。
+- 部分 Responses 网关会在消耗全部输出额度时仍报告完成。服务发现用量达到已知额度、明确截断或缺少完成事件时，会把回答视为可能不完整，跳过核验和缓存。流式客户端应保留已收到的 `delta`，显示 `error`，仅将 `done` 视为完整成功。
 - 已有 Azure 部署使用 `LLM_PROVIDER=azure_openai`、`AZURE_OPENAI_ENDPOINT`、`AZURE_OPENAI_API_KEY`、`AZURE_OPENAI_API_VERSION`。生成部署名优先使用 `LLM_MODEL`，留空时读取 `DEPLOYMENT_NAME`。
 - 只更换生成模型无需重建文档向量。原有检索问题会保留，新问题和新回答使用新模型。答案缓存按协议、模型、服务地址、知识库版本等区分。
 
@@ -73,6 +75,23 @@ ANTHROPIC_VERSION=2023-06-01
 `python check_models.py` 只输出模型配置状态和配置标识。`python check_models.py --probe` 会用合成问题调用普通生成、流式生成、JSON 输出和向量接口，报告各步骤耗时及向量维度，可能产生费用。遇到缺失配置或调用失败时退出码为 1。脚本不打印返回正文和密钥。
 
 修改代码或环境变量后重启 API 和所有 worker。原来的 Uvicorn 进程可能继续使用旧模块，直到首次查询时才加载新检索函数。更新后用 `/api/health`、`/openapi.json` 和一次真实问答确认版本，再刷新浏览器。「集群与监控」对比 API 和 worker 的模型配置标识。标识不纳入密钥，不用于判断密钥是否有效。
+
+### 外部应用只取检索证据
+
+`POST /api/retrieve` 使用登录用户所属租户的已发布知识库，默认开启智能路由。它会调用向量服务以及选中的检索通道，跳过答案生成、答案缓存和忠实度核验。外部应用可将证据交给自己的模型，生成额度由该应用和上游模型控制。需要本服务生成答案时使用 `POST /api/query` 或 `POST /api/query/stream`。
+
+```bash
+curl -sS "$BASE_URL/api/retrieve" \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"question":"甲与乙的父亲是什么关系？","top_k":5,"auto_route":true}'
+```
+
+- `source_documents` 按最终排序返回分块正文、来源、分数和排名。`related_questions` 返回相似检索问题。`graph_context` 包含命中实体、关系方向、关系描述和摘要。`graph_enhanced` 表示有可用的图谱上下文。
+- `routing_decision.route_source` 指明由模型选择、手动设置、决策失败回退或本地判断。`graph_reason` 描述选择依据，`graph_status` 为 `hit`、`no_match`、`unavailable` 或 `skipped`。精排成功时 `rerank_status` 为 `applied`，精排失败时为 `fallback`，整组候选恢复为 RRF 排序。`timings_ms` 分项记录耗时，并行步骤有重叠。
+- 智能路由与向量化并行。向量化完成后最多再等待路由 1 秒。决策服务缺失、失败或漏判时，明确的亲属和关系问题仍可启用图谱。`use_graph=true` 可主动要求查图。要固定关闭图谱，同时传 `auto_route=false` 和 `use_graph=false`。`use_rerank=false` 可关闭精排。两个问答接口为兼容现有调用，仍需显式传 `auto_route=true` 才开启智能路由。
+- `RERANK_BATCH_SIZE` 默认 8，适用于不同批次的相关性分值可以直接比较的精排模型。按各批候选的分数统一选出全局前 K 名。`RERANK_TIMEOUT` 默认 4 秒，`DECISION_TIMEOUT` 默认 7.5 秒。它们控制单次上游网络操作。
+- SSE 返回 `meta` 证据和 `delta` 正文。启用核验时，`verifying` 表示正文已生成，随后 `done` 给出核验结果和包含首字时间的耗时明细。客户端收到 `error` 或连接提前终止时应标记未完成。
 
 ### 依据核验与独立评估
 
@@ -123,6 +142,19 @@ python corpus_maintenance.py --tenant TENANT_ID --apply
 
 ### 图谱来源、合并与撤销
 
+**合并前请逐对核对原文。** 同名、别名、共用的称谓和很高的模型置信度都不能证明实体相同。误合并会移除一个独立节点，把它的关系接到保留节点上，影响后续检索和回答。控制台在「知识图谱 → 实体去重」提供两种操作。
+
+- 「预览自动合并建议」按名称、别名相似度筛选同类型候选，区分字面相似度和模型置信度。模型置信度达到 85% 才会列出合并或错误别名清理建议。合并默认保留关系数多的一方，关系数相同时优先较长名称。两实体有直接关系或双方各有至少 15 条关系时，只列入 `review` 供人工复核。批量判定缺失或格式无效时，相关候选只供人工复核。
+- 「扫描候选」支持单对人工复核。可对调保留方向并预览属性冲突。清理错误别名会保留两个实体，但该操作不可撤销，之前的合并撤销记录也会失效。
+
+预览不会改动图谱。勾选框默认全部为空。请核对两个实体的描述、别名和关系数量，再勾选并确认要执行的操作。
+
+1. 带登录凭证调用 `POST /graph/dedup/preview?min_similarity=0.78&min_confidence=0.85&max_merges=20`。`proposals` 中的 `id` 只在本次预览有效，`merge` 表示将 `drop` 合入 `keep`，`dismiss` 仅清除它们相互引用的错误别名。旧的 `POST /graph/dedup/auto-resolve` 已弃用，也只返回预览。
+2. 在 15 分钟内由同一租户同一账号调用 `POST /graph/dedup/apply`。请求体形如 `{"preview_id":"<本次预览返回的标识>","selected_ids":[0,2],"confirmed":true}`。只提交已核实的编号，每批 1 到 20 项。服务端从预览中读取操作，拒绝重复编号和冲突方向。
+3. 确认时在同一事务内复核图谱版本、类型和关系，先清理勾选的别名，再合并勾选的实体。任一项冲突整批回滚。图谱已变动、预览过期或缓存丢失会返回 HTTP 409，请重新预览并逐对审核。
+
+同一分块中抽取出的不同规范名称不会互相作为别名。`ByragGraph.merge_audit` 保存最近 200 次合并、清理别名和撤销的时间、操作类别、账号 ID 和实体名称，清空图谱时一并清除。旧数据没有历史操作人的信息。
+
 每次图谱写入、合并、撤销、清空和按来源删除都在租户事务中更新图谱版本。查询缓存按该版本隔离。实体和关系保存来源、分块、抽取文本版本及本体依据。按来源删除只撤回该来源的证据。旧图谱中无法区分多来源的关系会阻止删除，返回 HTTP 409。先备份并从原文补充各来源证据。
 
 `POST /graph/dedup/merge` 传 `preview=true` 可先查看属性冲突和关系变更。正式合并保留来源、原始属性、别名和最强关系置信度，返回 `undo_id`。用该标识调用 `POST /graph/dedup/undo` 可按倒序撤销最近 20 次连续合并。其他图谱写入会使撤销记录失效。最短路径返回真实起点、终点和遍历方向。
@@ -148,10 +180,11 @@ Redis 任务使用独立心跳、可续期的租约和结果确认。`JOB_LEASE_
 | --- | --- |
 | 控制台 & 监控 | `GET /`, `GET /api/health`, `GET /api/metrics`, `GET /metrics`, `GET /api/cluster/status` |
 | 认证 & 租户 | `POST /api/auth/register`, `POST /api/auth/token`, `GET /api/me`, `GET/POST /api/tenant/users` |
+| 只取检索证据 | `POST /api/retrieve` |
 | 混合问答 | `POST /api/query`, `POST /api/query/stream` (SSE) |
 | 知识库 & 任务 | `POST /api/build`, `POST /api/build-url`, `POST /api/jobs/build`, `POST /api/jobs/graph-build`, `GET /api/jobs`, `GET /api/jobs/{id}`, `GET /api/corpus/stats`, `GET /api/questions`, `DELETE /api/corpus`, `GET /api/consistency` |
 | Ontology 本体 | `GET/PUT /graph/ontology`, `GET /graph/ontology/presets`, `POST /graph/ontology/presets/{name}`, `POST /graph/ontology/suggest`, `GET /graph/ontology/audit` |
-| 知识图谱 & 去重 | `GET /graph/health`, `GET /graph/data`, `GET /graph/stats`, `POST /graph/build`, `POST /graph/build-file`, `GET /graph/search`, `GET /graph/entity/{name}/relations`, `GET /graph/entity/{name}/neighbors`, `GET /graph/path`, `GET /graph/documents`, `DELETE /graph/documents/{source}`, `DELETE /graph`, `GET /graph/dedup/candidates`, `POST /graph/dedup/confirm`, `POST /graph/dedup/merge`, `POST /graph/migrate-legacy` |
+| 知识图谱 & 去重 | `GET /graph/health`, `GET /graph/data`, `GET /graph/stats`, `POST /graph/build`, `POST /graph/build-file`, `GET /graph/search`, `GET /graph/entity/{name}/relations`, `GET /graph/entity/{name}/neighbors`, `GET /graph/path`, `GET /graph/documents`, `DELETE /graph/documents/{source}`, `DELETE /graph`, `GET /graph/dedup/candidates`, `POST /graph/dedup/confirm`, `POST /graph/dedup/merge`, `POST /graph/dedup/dismiss`, `POST /graph/dedup/preview`, `POST /graph/dedup/apply`, `POST /graph/dedup/auto-resolve`, `POST /graph/dedup/undo`, `POST /graph/migrate-legacy` |
 
 ## 运行测试
 

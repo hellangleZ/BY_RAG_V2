@@ -348,20 +348,26 @@
             <div class="panel-header">
               <div>
                 <h3>实体去重与合并</h3>
-                <div class="muted">按名称和别名查找候选。模型判定不明确时，保留原实体供人工复核。</div>
+                <div class="muted">扫描候选可手动处理单对实体。预览建议可逐对审核，最多选 20 项。</div>
               </div>
               <div class="inline-form">
-                <select id="dedup-threshold" style="width:130px;">
+                <select id="dedup-threshold" aria-label="名称和别名相似度阈值" style="width:130px;">
                   <option value="0.70">阈值 0.70</option>
                   <option value="0.78" selected>阈值 0.78</option>
                   <option value="0.88">阈值 0.88</option>
                 </select>
                 <button id="dedup-undo-btn" class="btn btn-ghost btn-sm hidden" type="button">撤销上次合并</button>
                 <button id="dedup-scan-btn" class="btn btn-ghost btn-sm" type="button">扫描候选</button>
-                <button id="dedup-auto-btn" class="btn btn-primary btn-sm" type="button">一键智能自动合并</button>
+                <button id="dedup-auto-btn" class="btn btn-primary btn-sm" type="button" aria-describedby="dedup-review-note">预览自动合并建议</button>
               </div>
             </div>
-            <div id="dedup-auto-summary" class="audit-panel hidden"></div>
+            <div id="dedup-review-note" role="note">
+              <strong>合并前请逐对认真审核，模型可能误判。</strong>
+              合并会移除被并入的节点，把关系迁到保留节点。误合并会影响检索和回答。请对照原文，核实身份和保留方向。
+              <p>系统按名称和别名相似度筛选同类型候选，模型置信度达到 85% 才列出建议。已有直接关系或双方各有至少 15 条关系的实体仅供人工复核。</p>
+              <p>预览不会修改图谱。默认不勾选，确认后才执行。最近 20 次连续合并可倒序撤销。清理别名不可撤销，也会清除之前的撤销记录。</p>
+            </div>
+            <div id="dedup-auto-summary" class="hidden"></div>
             <div id="dedup-results-list" style="margin-top:12px;">
               <div class="muted">点击「扫描候选」检测当前租户图谱中的疑似重复实体。</div>
             </div>

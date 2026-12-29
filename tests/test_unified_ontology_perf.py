@@ -457,9 +457,8 @@ def test_contextual_section_chunking_and_qdrant_plugin(monkeypatch):
     assert post_call[2]["filter"]["must"][0] == {"key": "tenant_id", "match": {"value": "t_alpha"}}
 
 
-def test_batch_llm_dedup_and_false_alias_self_healing(monkeypatch):
-    """Verify batch LLM disambiguation merges true duplicates (keeping higher-degree entity)
-    and auto-cleans confirmed false-positive aliases."""
+def test_batch_llm_proposes_merges_and_alias_cleanup_without_writing(monkeypatch):
+    """Both merging and alias cleanup require an explicit selection."""
     import json
     import azure_client
     from graph_builder import GraphQuerier
@@ -483,8 +482,8 @@ def test_batch_llm_dedup_and_false_alias_self_healing(monkeypatch):
             "match_type": "alias",
         },
         {
-            "entity1": {"name": "白鹿村", "type": "Place", "rel_count": 150, "description": "村庄"},
-            "entity2": {"name": "白鹿镇", "type": "Place", "rel_count": 28, "description": "位于白鹿村西边的小镇"},
+            "entity1": {"name": "白鹿村", "type": "Place", "rel_count": 150, "description": "村庄", "aliases": ["白鹿镇"]},
+            "entity2": {"name": "白鹿镇", "type": "Place", "rel_count": 8, "description": "位于白鹿村西边的小镇"},
             "similarity_score": 0.98,
             "match_type": "alias",
         },
@@ -496,7 +495,7 @@ def test_batch_llm_dedup_and_false_alias_self_healing(monkeypatch):
     monkeypatch.setattr(
         gq,
         "merge_entities",
-        lambda surviving_name, merged_name, tenant_id, merge_description=True: (
+        lambda surviving_name, merged_name, tenant_id, merge_description=True, **kwargs: (
             merged_calls.append((surviving_name, merged_name)) or {"success": True, "relationships_migrated": 8}
         ),
     )
@@ -507,10 +506,11 @@ def test_batch_llm_dedup_and_false_alias_self_healing(monkeypatch):
     )
 
     res = gq.auto_resolve_duplicates("tenant_test", min_similarity=0.78, min_confidence=0.85)
-    assert res["merged_count"] == 1
-    assert res["cleaned_aliases_count"] == 1
-    assert merged_calls == [("朱先生", "朱失生")]
-    assert dismissed_calls == [("白鹿村", "白鹿镇")]
+    assert res["preview"] and res["merged_count"] == res["cleaned_aliases_count"] == 0
+    assert not merged_calls and not dismissed_calls
+    assert [(a["action"], a["keep"], a["drop"]) for a in res["proposals"]] == [
+        ("merge", "朱先生", "朱失生"), ("dismiss", "白鹿村", "白鹿镇")
+    ]
 
 
 def test_decision_client_requires_clear_margin(monkeypatch):

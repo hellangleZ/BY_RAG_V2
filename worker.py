@@ -48,6 +48,8 @@ def main() -> None:
         job_queue.run_redis_worker_loop(stop_event=stop_event)
     finally:
         close_all_neo4j_drivers()
+        from service_http import close_service_pool
+        close_service_pool()
         logger.info("Worker %s exited cleanly.", NODE_ID)
 
 

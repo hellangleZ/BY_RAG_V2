@@ -366,3 +366,59 @@ def test_graph_stats_graceful_fallback_when_neo4j_offline(client, auth_headers):
     body = resp.json()
     assert body["neo4j_available"] is False
     assert body["total_entities"] == 0
+
+
+def test_dedup_preview_is_read_only_and_requires_own_confirmed_selection(client, auth_headers, monkeypatch):
+    from graph_builder import GraphQuerier
+    from runtime_cache import runtime_cache
+
+    actor = client.get("/api/me", headers=auth_headers).json()
+    other, _ = register_and_login(client, username="other")
+    actions = [
+        {"action": "merge", "keep": "Ally", "drop": "Alice"},
+        {"action": "dismiss", "keep": "Bo", "drop": "Bo Jr"},
+    ]
+    monkeypatch.setattr(GraphQuerier, "revision", lambda self, t: "v1")
+    monkeypatch.setattr(GraphQuerier, "auto_resolve_duplicates", lambda self, **kw: {
+        "preview": True, "merged_count": 0, "proposals": [dict(a, id=i) for i, a in enumerate(actions)],
+    })
+    writes = []
+
+    def apply(self, tenant, who, version, approved):
+        writes.append((tenant, who, version, approved))
+        return {"success": True}
+
+    monkeypatch.setattr(GraphQuerier, "apply_reviewed", apply)
+    for endpoint in ("auto-resolve", "preview"):
+        result = client.post("/graph/dedup/" + endpoint, headers=auth_headers)
+        assert result.status_code == 200 and result.json()["merged_count"] == 0
+        assert result.json()["preview"] and result.json()["expires_in"] == 900
+    payload = {"preview_id": result.json()["preview_id"], "selected_ids": [1], "confirmed": True}
+    url = "/graph/dedup/apply"
+    assert client.post(url, json=payload, headers=other).status_code == 409
+    # A preview also belongs to the reviewer within the same tenant.
+    import secrets
+    member = {"username": "reviewer", "password": secrets.token_hex(10) + "A1b"}
+    assert client.post("/api/tenant/users", json=member, headers=auth_headers).status_code == 201
+    token = client.post("/api/auth/token", data=member).json()["access_token"]
+    same_tenant = {"Authorization": f"Bearer {token}"}
+    assert client.post(url, json=payload, headers=same_tenant).status_code == 409
+    for bad in ({"confirmed": False}, {"confirmed": "true"}, {"keep": "changed"},
+                {"selected_ids": []}, {"selected_ids": [0, 0]}, {"selected_ids": [False]},
+                {"selected_ids": [-1]}, {"selected_ids": [2]}, {"selected_ids": list(range(21))}):
+        assert client.post(url, json={**payload, **bad}, headers=auth_headers).status_code == 422
+    assert not writes
+    assert client.post(url, json=payload, headers=auth_headers).status_code == 200
+    assert writes == [(actor["tenant_id"], actor["id"], "v1", actions[1:])]
+    monkeypatch.setattr(runtime_cache, "get_query_result", lambda key: {"expires": 0})
+    assert client.post(url, json=payload, headers=auth_headers).status_code == 409
+    assert len(writes) == 1
+
+
+def test_dedup_discards_preview_if_graph_changed_during_inference(client, auth_headers, monkeypatch):
+    from graph_builder import GraphQuerier
+
+    versions = iter(("one", "two"))
+    monkeypatch.setattr(GraphQuerier, "revision", lambda self, t: next(versions))
+    monkeypatch.setattr(GraphQuerier, "auto_resolve_duplicates", lambda self, **kw: {"proposals": []})
+    assert client.post("/graph/dedup/preview", headers=auth_headers).status_code == 409

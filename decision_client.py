@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from functools import lru_cache
 from typing import Any, Dict, Optional
 
 import httpx
+from service_http import ServiceTransport
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -28,11 +30,11 @@ def get_decision_info() -> dict:
 
 @lru_cache(maxsize=4)
 def _get_decision_client(api_key: str) -> httpx.Client:
-    timeout = float(os.getenv("DECISION_TIMEOUT", "4.5"))
+    timeout = float(os.getenv("DECISION_TIMEOUT", "7.5"))
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    return httpx.Client(headers=headers, timeout=timeout, trust_env=False)
+    return httpx.Client(headers=headers, timeout=timeout, trust_env=False, transport=ServiceTransport())
 
 
 def _post_decide(state: Any, questions: Dict[str, dict]) -> Optional[dict]:
@@ -114,7 +116,59 @@ def route_query(
             }
             for k, v in ans.items()
         },
-        "decision_ms": data.get("ms"),
+        "decision_ms": data.get("ms") if type(data.get("ms")) in (int, float) else None,
+    }
+
+
+_KINSHIP = re.compile(
+    r"父亲|母亲|爸|爹|娘亲|亲属|亲戚|姻亲|儿媳|媳妇|岳父|岳母|女婿|公公|婆婆|丈夫|妻子|夫妻|婚姻|"
+    r"儿子|女儿|子女|兄弟|姐妹|兄妹|亲子|父子|母子|祖父|祖母|爷爷|奶奶|"
+    r"\b(?:father|mother|parents?|daughter|son|siblings?|brother|sister|spouse|wife|husband|in-laws?|kinship)\b",
+    re.I,
+)
+_RELATION = re.compile(
+    r"什么关系|什么联系|有何关联|有何关系|之间的?关系|关系如何|关系是|关系[吗呢？?]|"
+    r"谁和谁|从属|隶属|上下级|上级是谁|依赖关系|关联路径|共同(?:认识|参与|创办)|"
+    r"\b(?:relationship[s]?|related to|connection between|connected to|reports? to|depends? on|links? between)\b",
+    re.I,
+)
+
+
+def relationship_intent(question):
+    """Fallback for explicit relationship requests, independent of a specific corpus."""
+    if _KINSHIP.search(question):
+        return "kinship"
+    return "relationship" if _RELATION.search(question) else None
+
+
+def select_channels(question, *, auto, bm25, graph, rerank, bm25_available, rerank_available, skip_remote=False):
+    """Keep model recommendations separate from overrides and observed channel results."""
+    decision = None
+    intent = None
+    source = "manual"
+    if auto:
+        intent = relationship_intent(question)
+        source = "unconfigured"
+        if is_decision_configured():
+            # Reachability and evidence are checked by the graph lookup itself.
+            if not skip_remote:
+                decision = route_query(question, bm25_available, True, rerank_available)
+            source = "model" if decision else "fallback"
+    model = decision or {}
+    if graph:
+        graph_reason = "manual"
+    elif model.get("use_graph"):
+        graph_reason = "model"
+    else:
+        graph_reason = intent or "skipped"
+    auto_bm25 = model.get("use_bm25", bool(intent)) or bool(intent)
+    want_rerank = model.get("use_rerank", rerank_available) if rerank is None else rerank
+    return {
+        **model, "route_source": source, "graph_reason": graph_reason,
+        "use_graph": graph_reason != "skipped",
+        "use_bm25": bool(bm25 or (auto_bm25 and bm25_available)),
+        "use_rerank": bool(want_rerank and rerank_available),
+        "rerank_status": "unavailable" if want_rerank and not rerank_available else "skipped",
     }
 
 
