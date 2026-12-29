@@ -217,7 +217,13 @@ class RetrieveRequest(BaseModel):
 
 class QueryRequest(RetrieveRequest):
     auto_route: Optional[bool] = False
-    check_groundedness: Optional[bool] = False
+    check_groundedness: Optional[bool] = Field(
+        default=False,
+        description=(
+            "忠实度核验。开启后，已配置的决策服务会在回答生成后逐句检查原文或图谱是否支持回答。"
+            "核验会增加等待时间，结果见 groundedness。它不会改写回答，也无法保证资料本身正确。"
+        ),
+    )
 
 
 class DocumentSource(BaseModel):

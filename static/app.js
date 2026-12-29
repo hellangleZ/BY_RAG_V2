@@ -372,7 +372,11 @@
         <div class="answer-body">${renderMarkdown(data.answer)}</div>
         <div class="citations-slot"></div>
         ${timingDetails(data.timings_ms)}
-        ${checks ? `<details class="ground-checks"><summary>查看逐条核验依据</summary><ol>${checks}</ol></details>` : ""}
+        ${checks ? `<details class="ground-checks">
+          <summary>查看逐条核验依据</summary>
+          <p>核验进度按「已检查语句数 / 总语句数」显示。「已核验」表示本次检索到的资料支持这条说法。资料本身仍可能有误。</p>
+          <ol>${checks}</ol>
+        </details>` : ""}
       </div>
     `;
     mountCitations(container, data);

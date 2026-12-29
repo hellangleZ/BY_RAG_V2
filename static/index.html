@@ -176,7 +176,7 @@
               <label class="toggle-pill"><input type="checkbox" id="opt-rerank" checked /><span>精排</span></label>
               <label class="toggle-pill"><input type="checkbox" id="opt-graph" /><span>知识图谱</span></label>
               <label class="toggle-pill"><input type="checkbox" id="opt-autoroute" checked /><span>智能路由</span></label>
-              <label class="toggle-pill"><input type="checkbox" id="opt-grounded" checked /><span>忠实度核验</span></label>
+              <label class="toggle-pill"><input type="checkbox" id="opt-grounded" aria-describedby="groundedness-note" checked /><span>忠实度核验</span></label>
               <label class="toggle-pill"><input type="checkbox" id="opt-stream" checked /><span>SSE 流式</span></label>
               <label class="select-pill">
                 <span>Top-K</span>
@@ -187,6 +187,7 @@
                   <option value="12">12</option>
                 </select>
               </label>
+              <p id="groundedness-note" role="note"><strong>忠实度核验</strong>会在回答生成后逐句检查原文或图谱是否支持回答。核验需要额外时间，不会改写回答。资料本身仍可能有误。</p>
             </div>
 
             <div class="composer-row">

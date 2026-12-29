@@ -464,6 +464,8 @@ input:focus, textarea:focus, select:focus {
   padding: 8px 10px; margin-bottom: 8px; border-radius: 8px;
   background: var(--bg-subtle); border: 1px solid var(--border);
 }
+#groundedness-note { flex-basis: 100%; font-size: 12px; line-height: 1.6; color: var(--text); }
+#groundedness-note strong { color: var(--text-strong); }
 .toggle-pill, .select-pill {
   display: inline-flex; align-items: center; gap: 6px;
   padding: 3px 9px; border-radius: 6px;
