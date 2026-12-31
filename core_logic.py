@@ -787,11 +787,10 @@ def stream_query_documents(
     from decision_client import check_groundedness
 
     if vectorizer_params.get("model_type") == "azure_openai":
-        vectorizer_params = dict(vectorizer_params)
-        vectorizer_params["api_key"] = vectorizer_params.get("api_key") or os.getenv("AZURE_OPENAI_API_KEY")
-        vectorizer_params["api_base"] = vectorizer_params.get("api_base") or os.getenv("AZURE_OPENAI_ENDPOINT")
-        if not all(vectorizer_params.get(k) for k in ["api_key", "api_base", "api_version", "embedding_model"]):
-            yield {"event": "error", "data": {"detail": "Missing Azure OpenAI configuration details."}}
+        try:
+            vectorizer_params = _resolve_azure_vectorizer_config(vectorizer_params)
+        except ValueError as e:
+            yield {"event": "error", "data": {"detail": str(e)}}
             return
 
     prep = _prepare_retrieval_and_graph(
@@ -1010,6 +1009,22 @@ def verify_data_consistency_core(tenant_id):
 
 # --- Orchestration helpers (thin wrappers used by the API layer) ----------
 
+def _resolve_azure_vectorizer_config(vectorizer_config: dict) -> dict:
+    """Return a copy of ``vectorizer_config`` for Azure embeddings.
+
+    Server credentials are only filled in when the config carries no endpoint of its
+    own: a config that overrides ``api_base`` must never be paired with the server's
+    ``AZURE_OPENAI_API_KEY`` (that would leak the key to the overridden endpoint).
+    """
+    cfg = dict(vectorizer_config)
+    if not cfg.get("api_base"):
+        cfg["api_key"] = cfg.get("api_key") or os.getenv("AZURE_OPENAI_API_KEY")
+        cfg["api_base"] = os.getenv("AZURE_OPENAI_ENDPOINT")
+    if not all(cfg.get(k) for k in ["api_key", "api_base", "api_version", "embedding_model"]):
+        raise ValueError("Missing Azure OpenAI configuration details in vectorizer_params.")
+    return cfg
+
+
 def handle_document_processing_pipeline(tenant_id, uploaded_file_paths_list,
                                         chunk_sizes_list, vectorizer_config,
                                         build_bm25_flag):
@@ -1017,11 +1032,10 @@ def handle_document_processing_pipeline(tenant_id, uploaded_file_paths_list,
     logger.info("[tenant=%s] Process documents: %d file(s)", tenant_id, len(uploaded_file_paths_list))
 
     if vectorizer_config.get("model_type") == "azure_openai":
-        vectorizer_config = dict(vectorizer_config)
-        vectorizer_config["api_key"] = vectorizer_config.get("api_key") or os.getenv("AZURE_OPENAI_API_KEY")
-        vectorizer_config["api_base"] = vectorizer_config.get("api_base") or os.getenv("AZURE_OPENAI_ENDPOINT")
-        if not all(vectorizer_config.get(k) for k in ["api_key", "api_base", "api_version", "embedding_model"]):
-            return {"error": "Missing Azure OpenAI configuration details in vectorizer_params."}
+        try:
+            vectorizer_config = _resolve_azure_vectorizer_config(vectorizer_config)
+        except ValueError as e:
+            return {"error": str(e)}
 
     result = build_or_update_database(
         tenant_id=tenant_id,
@@ -1049,11 +1063,10 @@ def handle_query_pipeline(
     logger.info("[tenant=%s] Query: %s", tenant_id, user_query_text[:100])
 
     if vectorizer_config.get("model_type") == "azure_openai":
-        vectorizer_config = dict(vectorizer_config)
-        vectorizer_config["api_key"] = vectorizer_config.get("api_key") or os.getenv("AZURE_OPENAI_API_KEY")
-        vectorizer_config["api_base"] = vectorizer_config.get("api_base") or os.getenv("AZURE_OPENAI_ENDPOINT")
-        if not all(vectorizer_config.get(k) for k in ["api_key", "api_base", "api_version", "embedding_model"]):
-            return {"error": "Missing Azure OpenAI configuration details in vectorizer_params."}
+        try:
+            vectorizer_config = _resolve_azure_vectorizer_config(vectorizer_config)
+        except ValueError as e:
+            return {"error": str(e)}
 
     result = query_documents(
         tenant_id=tenant_id,

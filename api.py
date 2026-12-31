@@ -22,7 +22,7 @@ from fastapi.security import OAuth2PasswordRequestForm
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from dotenv import load_dotenv
 
@@ -177,8 +177,11 @@ class HealthResponse(BaseModel):
 
 
 class QueryRequest(BaseModel):
+    # Unknown fields (e.g. legacy ``vectorizer_params``) are rejected outright so a
+    # client can never inject embedding endpoints or API keys (SSRF / key exfiltration).
+    model_config = ConfigDict(extra="forbid")
+
     question: str = Field(..., min_length=1, max_length=4000)
-    vectorizer_params: Optional[Dict] = None
     use_bm25: Optional[bool] = False
     use_graph: Optional[bool] = False
     use_rerank: Optional[bool] = None
@@ -312,11 +315,12 @@ def _default_openai_compatible_embedding_params() -> Dict:
     }
 
 
-def resolve_vectorizer_params(requested: Optional[Dict]) -> Dict:
-    """Returns the vectorizer params to use, applying defaults when omitted."""
-    if requested:
-        return requested
+def resolve_vectorizer_params() -> Dict:
+    """Returns the server-configured vectorizer params.
 
+    Endpoint / credential fields are never accepted from clients; only the
+    server's own environment configuration is used.
+    """
     # Prefer explicit OpenAI-compatible remote embedding server (e.g., Jina v5)
     if os.getenv("EMBEDDING_BASE_URL"):
         return _default_openai_compatible_embedding_params()
@@ -475,7 +479,7 @@ def query_endpoint(
     """Submits a question against the authenticated tenant's corpus."""
     q_start = time.perf_counter()
     with track_request_time("query"):
-        vectorizer_params = resolve_vectorizer_params(payload.vectorizer_params)
+        vectorizer_params = resolve_vectorizer_params()
 
         pipeline_kwargs = {
             "tenant_id": current_user.tenant_id,
@@ -549,7 +553,7 @@ def query_stream_endpoint(
     current_user: UserPublic = Depends(get_current_user),
 ):
     """Low-TTFT Server-Sent Events (SSE) streaming Q&A endpoint."""
-    vectorizer_params = resolve_vectorizer_params(payload.vectorizer_params)
+    vectorizer_params = resolve_vectorizer_params()
     top_k = payload.top_k if payload.top_k is not None else 5
 
     def _event_generator():
@@ -647,7 +651,7 @@ async def build_endpoint(
                         out.write(chunk)
                 saved_paths.append(dest)
 
-            vectorizer_params = resolve_vectorizer_params(None)
+            vectorizer_params = resolve_vectorizer_params()
 
             # Offload heavy sync ingestion/vectorization so the asyncio event loop stays responsive.
             result = await asyncio.to_thread(
@@ -724,7 +728,7 @@ async def build_from_url_endpoint(
         with open(dest, "w", encoding="utf-8") as f:
             f.write(f"# {title}\nSource: {payload.url}\n\n{extracted_text}")
 
-        vectorizer_params = resolve_vectorizer_params(None)
+        vectorizer_params = resolve_vectorizer_params()
         result = await asyncio.to_thread(
             handle_document_processing_pipeline,
             tenant_id=current_user.tenant_id,
@@ -803,7 +807,7 @@ async def submit_async_build_job(
                     out.write(chunk)
             saved_paths.append(dest)
 
-        vectorizer_params = resolve_vectorizer_params(None)
+        vectorizer_params = resolve_vectorizer_params()
         record = job_queue.submit(
             job_type="build_corpus",
             tenant_id=current_user.tenant_id,
@@ -871,7 +875,7 @@ async def cluster_status_endpoint(current_user: UserPublic = Depends(get_current
 
     uri, _, _ = _NEO4J_DEFAULTS()
     neo4j_ok, neo4j_err = await asyncio.to_thread(is_neo4j_reachable, uri, 0.8)
-    vec_defaults = resolve_vectorizer_params(None)
+    vec_defaults = resolve_vectorizer_params()
     return {
         "node_id": NODE_ID,
         "node_role": os.getenv("NODE_ROLE", "hybrid"),

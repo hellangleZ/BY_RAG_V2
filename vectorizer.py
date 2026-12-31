@@ -261,8 +261,13 @@ def _vectorize_texts(texts, model_type='local', label="向量", is_query=False, 
         )
         vectors = np.asarray(vectors)
     elif model_type == 'openai_compatible':
-        api_key = kwargs.get('api_key') or os.getenv('EMBEDDING_API_KEY', '')
-        api_base = kwargs.get('api_base') or os.getenv('EMBEDDING_BASE_URL')
+        api_base = kwargs.get('api_base')
+        if api_base:
+            # An explicit endpoint override must never receive the server's API key.
+            api_key = kwargs.get('api_key') or ''
+        else:
+            api_base = os.getenv('EMBEDDING_BASE_URL')
+            api_key = kwargs.get('api_key') or os.getenv('EMBEDDING_API_KEY', '')
         embedding_model = kwargs.get('embedding_model') or os.getenv('EMBEDDING_MODEL', 'jinaai/jina-embeddings-v5-omni-small')
         vectors = generate_openai_compatible_embeddings_batch(
             prepared_texts,
