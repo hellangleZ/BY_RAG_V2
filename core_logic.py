@@ -62,6 +62,9 @@ _TENANT_CACHE: "OrderedDict[str, dict]" = OrderedDict()
 _STATS_CACHE: "OrderedDict[str, dict]" = OrderedDict()
 _TENANT_CACHE_MAX_SIZE = int(os.getenv("TENANT_CACHE_MAX_SIZE", "16"))
 
+# Upper bound on new chunks (== LLM question-generation calls) produced by one build.
+MAX_CHUNKS_PER_BUILD = int(os.getenv("MAX_CHUNKS_PER_BUILD", "5000"))
+
 
 def _get_tenant_lock(tenant_id: str) -> threading.RLock:
     with _TENANT_LOCKS_GUARD:
@@ -149,7 +152,6 @@ class TenantPaths:
         "index_questions",
         "index_documents",
         "mapping_file",
-        "previous_questions_file",
         "questions_file",
         "documents_file",
         "bm25_model_file",
@@ -164,7 +166,6 @@ class TenantPaths:
         self.index_questions = os.path.join(self.tenant_dir, "vector_index_questions.faiss")
         self.index_documents = os.path.join(self.tenant_dir, "vector_index_documents.faiss")
         self.mapping_file = os.path.join(self.tenant_dir, "question_to_doc_mapping.pkl")
-        self.previous_questions_file = os.path.join(self.tenant_dir, "previous_questions.pkl")
         self.questions_file = os.path.join(self.tenant_dir, "questions.pkl")
         self.documents_file = os.path.join(self.tenant_dir, "documents.pkl")
         self.bm25_model_file = os.path.join(self.tenant_dir, "bm25_model.pkl")
@@ -241,6 +242,15 @@ def process_documents_and_questions(documents_list, generate_questions_func):
     return questions, question_to_doc_mapping
 
 
+def _remove_files_quietly(file_paths) -> None:
+    """Best-effort removal of files created by a build that did not complete."""
+    for file_path in file_paths:
+        try:
+            os.remove(file_path)
+        except OSError as e:
+            logger.warning("Failed to remove staged document %s: %s", os.path.basename(file_path), e)
+
+
 def generate_file_hash(file_path):
     """Generates the SHA256 hash of a file."""
     sha256_hash = hashlib.sha256()
@@ -290,6 +300,7 @@ def build_or_update_database(tenant_id, uploaded_file_paths, chunk_sizes,
 
         new_files_to_process_info = []
         batch_hashes = set()
+        created_paths: List[str] = []
 
         for uploaded_file_path in uploaded_file_paths:
             # Hash BEFORE copying so duplicate uploads never overwrite or delete
@@ -315,6 +326,8 @@ def build_or_update_database(tenant_id, uploaded_file_paths, chunk_sizes,
                     stem, ext = os.path.splitext(file_name)
                     file_name = f"{stem}_{file_hash[:8]}{ext}"
                     dest_path = os.path.join(paths.documents_dir, file_name)
+                if not os.path.exists(dest_path):
+                    created_paths.append(dest_path)
                 shutil.copy2(uploaded_file_path, dest_path)
 
             new_files_to_process_info.append(
@@ -324,137 +337,155 @@ def build_or_update_database(tenant_id, uploaded_file_paths, chunk_sizes,
         if not new_files_to_process_info:
             return {"status": "No new documents to process."}
 
-        existing_questions = _safe_load_existing_pickle(paths.questions_file, [], "Questions file")
-        existing_documents = _safe_load_existing_pickle(paths.documents_file, [], "Documents file")
-        existing_mapping = _safe_load_existing_pickle(paths.mapping_file, {}, "Mapping file")
+        build_succeeded = False
+        try:
+            existing_questions = _safe_load_existing_pickle(paths.questions_file, [], "Questions file")
+            existing_documents = _safe_load_existing_pickle(paths.documents_file, [], "Documents file")
+            existing_mapping = _safe_load_existing_pickle(paths.mapping_file, {}, "Mapping file")
 
-        newly_loaded_documents = load_documents(
-            paths.documents_dir,
-            chunk_sizes=chunk_sizes,
-            specific_files=[info["path"] for info in new_files_to_process_info],
-        )
+            newly_loaded_documents = load_documents(
+                paths.documents_dir,
+                chunk_sizes=chunk_sizes,
+                specific_files=[info["path"] for info in new_files_to_process_info],
+            )
 
-        if not newly_loaded_documents:
-            return {"status": "No new documents were successfully loaded or extracted."}
+            if not newly_loaded_documents:
+                return {"status": "No new documents were successfully loaded or extracted."}
 
-        generate_questions_fn = get_generate_questions_func()
-        new_questions, new_question_to_doc_mapping = process_documents_and_questions(
-            newly_loaded_documents, generate_questions_fn
-        )
-
-        if not new_questions:
-            return {"status": "No new questions generated from the new documents."}
-
-        all_documents = existing_documents + newly_loaded_documents
-        all_questions = existing_questions + new_questions
-        all_question_to_doc_mapping = dict(existing_mapping)
-        for q, mapped in new_question_to_doc_mapping.items():
-            if isinstance(mapped, list):
-                for did in mapped:
-                    _merge_question_mapping(all_question_to_doc_mapping, q, did)
-            else:
-                _merge_question_mapping(all_question_to_doc_mapping, q, mapped)
-
-        # Incremental vectorization: if existing FAISS indexes match existing lists,
-        # only embed the newly added questions & documents and append to the indexes!
-        incremental_used = False
-        indices = None
-
-        if (
-            existing_questions
-            and existing_documents
-            and os.path.exists(paths.index_questions)
-            and os.path.exists(paths.index_documents)
-        ):
-            try:
-                existing_idx_q = faiss.read_index(paths.index_questions)
-                existing_idx_d = faiss.read_index(paths.index_documents)
-                if (
-                    existing_idx_q.ntotal == len(existing_questions)
-                    and existing_idx_d.ntotal == len(existing_documents)
-                ):
-                    logger.info(
-                        "Incremental vectorization: embedding %d new questions and %d new chunks...",
-                        len(new_questions),
-                        len(newly_loaded_documents),
+            if len(newly_loaded_documents) > MAX_CHUNKS_PER_BUILD:
+                return {
+                    "error": (
+                        f"Build would create {len(newly_loaded_documents)} chunks, exceeding the limit of "
+                        f"{MAX_CHUNKS_PER_BUILD}. Use larger chunk sizes or upload fewer/smaller files."
                     )
-                    new_q_vecs = vectorize_questions(new_questions, **vectorizer_params)
-                    if new_q_vecs.size == 0:
-                        return {"error": "No question vectors were generated."}
+                }
 
-                    new_d_vecs = vectorize_documents(newly_loaded_documents, **vectorizer_params)
-                    if new_d_vecs.size == 0:
-                        return {"error": "No document vectors were generated."}
+            generate_questions_fn = get_generate_questions_func()
+            new_questions, new_question_to_doc_mapping = process_documents_and_questions(
+                newly_loaded_documents, generate_questions_fn
+            )
 
-                    if new_q_vecs.shape[1] != new_d_vecs.shape[1]:
-                        return {"error": "Question and document vector dimensions do not match."}
+            if not new_questions:
+                return {"status": "No new questions generated from the new documents."}
 
-                    if new_q_vecs.shape[1] == existing_idx_q.d and new_d_vecs.shape[1] == existing_idx_d.d:
-                        existing_idx_q.add(new_q_vecs)
-                        existing_idx_d.add(new_d_vecs)
-                        indices = {"questions": existing_idx_q, "documents": existing_idx_d}
-                        incremental_used = True
-                    else:
+            all_documents = existing_documents + newly_loaded_documents
+            all_questions = existing_questions + new_questions
+            all_question_to_doc_mapping = dict(existing_mapping)
+            for q, mapped in new_question_to_doc_mapping.items():
+                if isinstance(mapped, list):
+                    for did in mapped:
+                        _merge_question_mapping(all_question_to_doc_mapping, q, did)
+                else:
+                    _merge_question_mapping(all_question_to_doc_mapping, q, mapped)
+
+            # Incremental vectorization: if existing FAISS indexes match existing lists,
+            # only embed the newly added questions & documents and append to the indexes!
+            incremental_used = False
+            indices = None
+
+            if (
+                existing_questions
+                and existing_documents
+                and os.path.exists(paths.index_questions)
+                and os.path.exists(paths.index_documents)
+            ):
+                try:
+                    existing_idx_q = faiss.read_index(paths.index_questions)
+                    existing_idx_d = faiss.read_index(paths.index_documents)
+                    if (
+                        existing_idx_q.ntotal == len(existing_questions)
+                        and existing_idx_d.ntotal == len(existing_documents)
+                    ):
                         logger.info(
-                            "Embedding dimension changed (%d -> %d); performing full rebuild.",
-                            existing_idx_d.d,
-                            new_d_vecs.shape[1],
+                            "Incremental vectorization: embedding %d new questions and %d new chunks...",
+                            len(new_questions),
+                            len(newly_loaded_documents),
                         )
-            except Exception as e:
-                logger.warning("Incremental index load failed, falling back to full rebuild: %s", e)
+                        new_q_vecs = vectorize_questions(new_questions, **vectorizer_params)
+                        if new_q_vecs.size == 0:
+                            return {"error": "No question vectors were generated."}
 
-        if not incremental_used:
-            logger.info("Vectorizing all %d questions...", len(all_questions))
-            question_vectors = vectorize_questions(all_questions, **vectorizer_params)
-            if question_vectors.size == 0:
-                return {"error": "No question vectors were generated."}
+                        new_d_vecs = vectorize_documents(newly_loaded_documents, **vectorizer_params)
+                        if new_d_vecs.size == 0:
+                            return {"error": "No document vectors were generated."}
 
-            logger.info("Vectorizing all %d documents...", len(all_documents))
-            document_vectors = vectorize_documents(all_documents, **vectorizer_params)
-            if document_vectors.size == 0:
-                return {"error": "No document vectors were generated."}
+                        if new_q_vecs.shape[1] != new_d_vecs.shape[1]:
+                            return {"error": "Question and document vector dimensions do not match."}
 
-            if question_vectors.shape[1] != document_vectors.shape[1]:
-                return {"error": "Question and document vector dimensions do not match."}
+                        if new_q_vecs.shape[1] == existing_idx_q.d and new_d_vecs.shape[1] == existing_idx_d.d:
+                            existing_idx_q.add(new_q_vecs)
+                            existing_idx_d.add(new_d_vecs)
+                            indices = {"questions": existing_idx_q, "documents": existing_idx_d}
+                            incremental_used = True
+                        else:
+                            logger.info(
+                                "Embedding dimension changed (%d -> %d); performing full rebuild.",
+                                existing_idx_d.d,
+                                new_d_vecs.shape[1],
+                            )
+                except Exception as e:
+                    logger.warning("Incremental index load failed, falling back to full rebuild: %s", e)
 
-            indices = build_vector_db(question_vectors, document_vectors)
+            if not incremental_used:
+                logger.info("Vectorizing all %d questions...", len(all_questions))
+                question_vectors = vectorize_questions(all_questions, **vectorizer_params)
+                if question_vectors.size == 0:
+                    return {"error": "No question vectors were generated."}
 
-        _atomic_write_faiss(indices["questions"], paths.index_questions)
-        _atomic_write_faiss(indices["documents"], paths.index_documents)
+                logger.info("Vectorizing all %d documents...", len(all_documents))
+                document_vectors = vectorize_documents(all_documents, **vectorizer_params)
+                if document_vectors.size == 0:
+                    return {"error": "No document vectors were generated."}
 
-        secure_pickle_dump(all_question_to_doc_mapping, paths.mapping_file)
-        secure_pickle_dump(all_questions, paths.questions_file)
-        secure_pickle_dump(all_documents, paths.documents_file)
-        secure_pickle_dump(all_questions, paths.previous_questions_file)
+                if question_vectors.shape[1] != document_vectors.shape[1]:
+                    return {"error": "Question and document vector dimensions do not match."}
 
-        for info in new_files_to_process_info:
-            processed_files_names.add(info["name"])
-            processed_hashes.add(info["hash"])
+                indices = build_vector_db(question_vectors, document_vectors)
 
-        _atomic_write_lines(paths.processed_files_path, processed_files_names)
-        _atomic_write_lines(paths.processed_hashes_path, processed_hashes)
+            _atomic_write_faiss(indices["questions"], paths.index_questions)
+            _atomic_write_faiss(indices["documents"], paths.index_documents)
 
-        if use_bm25:
-            logger.info("Building bilingual BM25 model...")
-            bm25_model = build_bm25_model(all_documents)
-            secure_pickle_dump(bm25_model, paths.bm25_model_file)
-            logger.info("BM25 model built and saved.")
-        elif os.path.exists(paths.bm25_model_file):
-            os.remove(paths.bm25_model_file)
-            logger.info("BM25 model file removed as per 'use_bm25=False'.")
+            secure_pickle_dump(all_question_to_doc_mapping, paths.mapping_file)
+            secure_pickle_dump(all_questions, paths.questions_file)
+            secure_pickle_dump(all_documents, paths.documents_file)
 
-        invalidate_tenant_cache(tenant_id)
+            for info in new_files_to_process_info:
+                processed_files_names.add(info["name"])
+                processed_hashes.add(info["hash"])
 
-        return {
-            "status": "Vector database built/updated successfully.",
-            "total_questions": len(all_questions),
-            "total_documents": len(all_documents),
-            "faiss_questions_count": indices["questions"].ntotal,
-            "faiss_documents_count": indices["documents"].ntotal,
-            "new_files_processed_count": len(new_files_to_process_info),
-            "incremental": incremental_used,
-            "bm25_enabled": bool(use_bm25),
-        }
+            _atomic_write_lines(paths.processed_files_path, processed_files_names)
+            _atomic_write_lines(paths.processed_hashes_path, processed_hashes)
+
+            # Point of no return: the uploads are now tracked, so they must be kept even
+            # if a later optional step (BM25) fails.
+            build_succeeded = True
+            invalidate_tenant_cache(tenant_id)
+
+            if use_bm25:
+                logger.info("Building bilingual BM25 model...")
+                bm25_model = build_bm25_model(all_documents)
+                secure_pickle_dump(bm25_model, paths.bm25_model_file)
+                logger.info("BM25 model built and saved.")
+            elif os.path.exists(paths.bm25_model_file):
+                os.remove(paths.bm25_model_file)
+                logger.info("BM25 model file removed as per 'use_bm25=False'.")
+
+            return {
+                "status": "Vector database built/updated successfully.",
+                "total_questions": len(all_questions),
+                "total_documents": len(all_documents),
+                "faiss_questions_count": indices["questions"].ntotal,
+                "faiss_documents_count": indices["documents"].ntotal,
+                "new_files_processed_count": len(new_files_to_process_info),
+                "incremental": incremental_used,
+                "bm25_enabled": bool(use_bm25),
+            }
+        finally:
+            if not build_succeeded:
+                # Early return, error or exception before the uploads were recorded:
+                # never leave orphan copies behind (processed_hashes is only updated on
+                # success, so a retry would otherwise create a new duplicate each time).
+                _remove_files_quietly(created_paths)
 
 
 # --- Query pipeline -------------------------------------------------------

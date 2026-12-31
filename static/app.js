@@ -656,7 +656,7 @@
       try {
         const fd = new FormData();
         state.selectedFiles.forEach((f) => fd.append("files", f));
-        fd.append("chunk_sizes", $("#build-chunk-sizes").value.trim() || "1000");
+        fd.append("chunk_sizes", $("#build-chunk-sizes").value.trim().slice(0, 64) || "1000");
         fd.append("use_bm25", $("#build-use-bm25").checked ? "true" : "false");
 
         if (asyncMode) {
@@ -715,7 +715,7 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             url: $("#url-input").value.trim(),
-            chunk_sizes: $("#build-chunk-sizes").value.trim() || "1000",
+            chunk_sizes: $("#build-chunk-sizes").value.trim().slice(0, 64) || "1000",
             use_bm25: $("#build-use-bm25").checked,
             also_build_graph: $("#url-also-graph").checked,
           }),

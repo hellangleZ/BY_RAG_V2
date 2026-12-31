@@ -4,7 +4,7 @@ import csv
 import socket
 import ipaddress
 import logging
-from typing import Tuple
+from typing import Optional, Tuple
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
@@ -212,6 +212,29 @@ def fetch_url_content(url: str, timeout: float = 15.0, max_bytes: int = 5 * 1024
         raise ValueError("Unable to extract readable text from the provided URL.")
 
     return title, extracted.strip()
+
+
+# Upper bound on chunks per knowledge-graph extraction request (one LLM call per chunk).
+MAX_GRAPH_CHUNKS = int(os.getenv("MAX_GRAPH_CHUNKS", "500"))
+
+
+def enforce_graph_chunk_limit(text: str, chunk_size: int, limit: Optional[int] = None) -> int:
+    """Return the number of chunks ``text`` yields; raise ``ValueError`` above ``limit``.
+
+    Graph extraction issues one LLM call (up to 4000 output tokens) per chunk, so
+    tiny ``chunk_size`` values on large texts must be rejected before any call is made.
+    The count mirrors ``GraphBuilder``'s default overlap (200).
+    """
+    effective_limit = MAX_GRAPH_CHUNKS if limit is None else int(limit)
+    # Text is bounded to 200000 characters and chunk_size >= 100, so this is at most
+    # a few thousand chunks: cheap enough to count exactly (never estimate).
+    count = len(chunk_text(text, chunk_size, overlap=200))
+    if count > effective_limit:
+        raise ValueError(
+            f"Graph build would create {count} chunks, exceeding the limit of {effective_limit}. "
+            "Use a larger chunk_size or shorter text."
+        )
+    return count
 
 
 def chunk_text(text, chunk_size=2000, overlap=None):

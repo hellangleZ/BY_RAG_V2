@@ -71,7 +71,7 @@ def execute_job_payload(job_type: str, tenant_id: str, payload: dict, progress_c
             graph_summaries = []
             if also_build_graph:
                 progress_cb(70, "向量库构建完成，正在按本体同步抽取知识图谱...")
-                from data_loader import load_documents
+                from data_loader import enforce_graph_chunk_limit, load_documents
                 from graph_builder import GraphBuilder
 
                 uri = os.getenv("NEO4J_URI", "bolt://localhost:7687")
@@ -85,6 +85,12 @@ def execute_job_payload(job_type: str, tenant_id: str, payload: dict, progress_c
                 by_source: Dict[str, List[str]] = {}
                 for doc in loaded:
                     by_source.setdefault(doc.get("source") or "doc", []).append(doc["text"])
+
+                for src_name, texts in by_source.items():
+                    try:
+                        enforce_graph_chunk_limit("\n\n".join(texts), 4000)
+                    except ValueError as e:
+                        raise RuntimeError(f"{src_name}: {e}") from e
 
                 with GraphBuilder(uri, user, pwd, chunk_size=4000) as builder:
                     for src_name, texts in by_source.items():

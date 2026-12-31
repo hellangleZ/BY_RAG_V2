@@ -8,6 +8,7 @@ metrics, and an integrated zero-build Web Console served at ``/``.
 import asyncio
 import json
 import os
+import re
 import shutil
 import tempfile
 import logging
@@ -225,7 +226,7 @@ class QueryResponse(BaseModel):
 
 class UrlBuildRequest(BaseModel):
     url: str = Field(..., min_length=8, max_length=2048)
-    chunk_sizes: str = "1000"
+    chunk_sizes: str = Field(default="1000", max_length=64)
     use_bm25: bool = True
     also_build_graph: bool = False
 
@@ -595,6 +596,81 @@ def query_stream_endpoint(
 
 # --- Build / ingest (auth + tenant scoped) --------------------------------
 _SUPPORTED_EXTENSIONS = {".csv", ".pdf", ".docx", ".txt", ".md"}
+# Extensions whose file size bounds the extracted text size (PDF/DOCX are compressed).
+_PLAIN_TEXT_EXTENSIONS = {".csv", ".txt", ".md"}
+
+# Chunking bounds: each size must be an ASCII integer within [MIN, MAX] and at most
+# MAX_CHUNK_SIZES distinct sizes are accepted per request. The total number of new
+# chunks per build (each costs one LLM question-generation call) is additionally
+# capped by core_logic.MAX_CHUNKS_PER_BUILD (env: MAX_CHUNKS_PER_BUILD).
+MIN_CHUNK_SIZE = 100
+MAX_CHUNK_SIZE = 50000
+MAX_CHUNK_SIZES = 3
+_CHUNK_SIZE_RE = re.compile(r"[0-9]{1,9}")
+
+
+def enforce_graph_chunk_cap(text: str, chunk_size: int) -> None:
+    """Reject graph extraction requests that would fan out into too many LLM calls (422)."""
+    from data_loader import enforce_graph_chunk_limit
+    try:
+        enforce_graph_chunk_limit(text, chunk_size)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
+def enforce_chunk_estimate(text_bytes: int, chunk_sizes: List[int]) -> None:
+    """Reject a build whose plain-text size alone already exceeds the chunk budget (422).
+
+    A guaranteed lower bound on the chunk count (one LLM question-generation call per
+    chunk): a character is at most 4 UTF-8 bytes, so characters >= bytes / 4 and
+    chunks >= characters / chunk_size. Never over-counts (only pass bytes of
+    plain-text content, never compressed PDF/DOCX files); the exact count is enforced
+    by ``core_logic`` after extraction and chunking.
+    """
+    from core_logic import MAX_CHUNKS_PER_BUILD
+    estimated_chunks = text_bytes // (4 * min(chunk_sizes))
+    if estimated_chunks > MAX_CHUNKS_PER_BUILD:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Upload would create at least ~{estimated_chunks} chunks, exceeding the limit of "
+                f"{MAX_CHUNKS_PER_BUILD}. Use larger chunk sizes or upload fewer/smaller files."
+            ),
+        )
+
+
+def parse_chunk_sizes(raw: Optional[str]) -> List[int]:
+    """Strictly parse a comma-separated ``chunk_sizes`` string.
+
+    Raises ``HTTPException`` (422) for non-numeric, out-of-range, oversized or
+    too many entries instead of silently dropping them or raising a 500.
+    """
+    parts = [part.strip() for part in (raw or "").split(",") if part.strip()]
+    if not parts:
+        raise HTTPException(status_code=422, detail="No valid chunk_sizes provided.")
+    if len(parts) > MAX_CHUNK_SIZES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"At most {MAX_CHUNK_SIZES} chunk sizes are allowed (got {len(parts)}).",
+        )
+
+    sizes: List[int] = []
+    for part in parts:
+        # Length is bounded by the regex so int() can never raise (e.g. "²" or >4300 digits).
+        if not _CHUNK_SIZE_RE.fullmatch(part):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid chunk size '{part[:32]}': must be a positive integer.",
+            )
+        size = int(part)
+        if not MIN_CHUNK_SIZE <= size <= MAX_CHUNK_SIZE:
+            raise HTTPException(
+                status_code=422,
+                detail=f"chunk size {size} is out of range [{MIN_CHUNK_SIZE}, {MAX_CHUNK_SIZE}].",
+            )
+        if size not in sizes:
+            sizes.append(size)
+    return sizes
 
 
 @app.post("/api/build", response_model=BuildResponse)
@@ -610,16 +686,12 @@ async def build_endpoint(
     build_start = time.perf_counter()
 
     with track_request_time("build"):
-        parsed_chunk_sizes = [
-            int(s.strip()) for s in chunk_sizes.split(",")
-            if s.strip().isdigit() and int(s.strip()) > 0
-        ]
-        if not parsed_chunk_sizes:
-            raise HTTPException(status_code=422, detail="No valid chunk_sizes provided.")
+        parsed_chunk_sizes = parse_chunk_sizes(chunk_sizes)
 
         tmp_dir = tempfile.mkdtemp(prefix="upload_")
         saved_paths = []
         seen_names = set()
+        text_bytes = 0
         try:
             for upload in files:
                 ext = os.path.splitext(upload.filename or "")[1].lower()
@@ -650,6 +722,9 @@ async def build_endpoint(
                             )
                         out.write(chunk)
                 saved_paths.append(dest)
+                if ext in _PLAIN_TEXT_EXTENSIONS:
+                    text_bytes += file_size
+            enforce_chunk_estimate(text_bytes, parsed_chunk_sizes)
 
             vectorizer_params = resolve_vectorizer_params()
 
@@ -673,6 +748,8 @@ async def build_endpoint(
 
         if result.get("error"):
             error_msg = result["error"]
+            if "exceeding the limit" in error_msg:
+                raise HTTPException(status_code=422, detail=error_msg)
             if any(msg in error_msg for msg in ["dimensions do not match", "No new documents"]):
                 raise HTTPException(status_code=400, detail=error_msg)
             error_id = _generate_error_id()
@@ -705,12 +782,7 @@ async def build_from_url_endpoint(
     """Fetch a public web page (SSRF-protected) and ingest into corpus (+ optional graph)."""
     from data_loader import fetch_url_content
 
-    parsed_chunk_sizes = [
-        int(s.strip()) for s in payload.chunk_sizes.split(",")
-        if s.strip().isdigit() and int(s.strip()) > 0
-    ]
-    if not parsed_chunk_sizes:
-        raise HTTPException(status_code=422, detail="No valid chunk_sizes provided.")
+    parsed_chunk_sizes = parse_chunk_sizes(payload.chunk_sizes)
 
     try:
         title, extracted_text = await asyncio.to_thread(fetch_url_content, payload.url)
@@ -722,6 +794,7 @@ async def build_from_url_endpoint(
         raise _safe_error_response(400, error_id, "Failed to fetch or parse URL")
 
     safe_slug = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in title)[:48].strip("_") or "webpage"
+    enforce_chunk_estimate(len(extracted_text.encode("utf-8")), parsed_chunk_sizes)
     tmp_dir = tempfile.mkdtemp(prefix="url_upload_")
     dest = os.path.join(tmp_dir, f"{safe_slug}.txt")
     try:
@@ -738,7 +811,8 @@ async def build_from_url_endpoint(
             build_bm25_flag=payload.use_bm25,
         )
         if result.get("error"):
-            raise HTTPException(status_code=400, detail=result["error"])
+            status_code = 422 if "exceeding the limit" in result["error"] else 400
+            raise HTTPException(status_code=status_code, detail=result["error"])
 
         detail = dict(result)
         detail["title"] = title
@@ -781,12 +855,7 @@ async def submit_async_build_job(
     current_user: UserPublic = Depends(get_current_user),
 ):
     """Submit a non-blocking document build (+ optional graph) job to local or Redis workers."""
-    parsed_chunk_sizes = [
-        int(s.strip()) for s in chunk_sizes.split(",")
-        if s.strip().isdigit() and int(s.strip()) > 0
-    ]
-    if not parsed_chunk_sizes:
-        raise HTTPException(status_code=422, detail="No valid chunk_sizes provided.")
+    parsed_chunk_sizes = parse_chunk_sizes(chunk_sizes)
 
     # Store staged uploads under shared TENANT_DATA_ROOT so remote Redis workers can read them!
     from core_logic import get_tenant_paths
@@ -795,6 +864,7 @@ async def submit_async_build_job(
     tmp_dir = tempfile.mkdtemp(prefix="job_", dir=staging_root)
     saved_paths = []
     seen_names = set()
+    text_bytes = 0
     try:
         for upload in files:
             ext = os.path.splitext(upload.filename or "")[1].lower()
@@ -813,6 +883,10 @@ async def submit_async_build_job(
                         raise HTTPException(status_code=413, detail=f"File {safe_name} exceeds limit")
                     out.write(chunk)
             saved_paths.append(dest)
+            if ext in _PLAIN_TEXT_EXTENSIONS:
+                text_bytes += file_size
+
+        enforce_chunk_estimate(text_bytes, parsed_chunk_sizes)
 
         vectorizer_params = resolve_vectorizer_params()
         record = job_queue.submit(
@@ -1027,6 +1101,7 @@ async def build_graph_from_text(
     current_user: UserPublic = Depends(get_current_user),
 ):
     """Build a tenant-scoped, ontology-validated knowledge graph from text."""
+    enforce_graph_chunk_cap(payload.text, payload.chunk_size)
     try:
         from graph_builder import GraphBuilder
         uri, user, pwd = _NEO4J_DEFAULTS()
@@ -1124,6 +1199,7 @@ async def build_graph_from_file(
 
         if not text or not text.strip():
             raise HTTPException(status_code=400, detail="Unable to extract readable text from file.")
+        enforce_graph_chunk_cap(text, chunk_size)
 
         uri, user, pwd = _NEO4J_DEFAULTS()
         with GraphBuilder(
