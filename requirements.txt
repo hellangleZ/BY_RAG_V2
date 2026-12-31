@@ -15,8 +15,8 @@ rank-bm25==0.2.2
 # Rate limiting
 slowapi>=0.1.9
 
-# Structured logging (optional but recommended)
-structlog>=23.0.0
+# Local embeddings (model_type=local, the default when no remote embedding endpoint is
+# configured) additionally need: pip install sentence-transformers
 
 # Direct imports used by the API and vectorizer
 python-dotenv==1.2.4

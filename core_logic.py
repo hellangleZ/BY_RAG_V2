@@ -58,6 +58,8 @@ _TENANT_LOCKS: Dict[str, threading.RLock] = {}
 # Mtime-validated LRU cache of loaded FAISS indexes & pickled tenant artifacts.
 _TENANT_CACHE_LOCK = threading.Lock()
 _TENANT_CACHE: "OrderedDict[str, dict]" = OrderedDict()
+# Same, for lightweight corpus metadata (counts + question list) used by status polls.
+_STATS_CACHE: "OrderedDict[str, dict]" = OrderedDict()
 _TENANT_CACHE_MAX_SIZE = int(os.getenv("TENANT_CACHE_MAX_SIZE", "16"))
 
 
@@ -75,6 +77,7 @@ def invalidate_tenant_cache(tenant_id: str) -> None:
     paths = get_tenant_paths(tenant_id)
     with _TENANT_CACHE_LOCK:
         _TENANT_CACHE.pop(paths.tenant_dir, None)
+        _STATS_CACHE.pop(paths.tenant_dir, None)
     runtime_cache.bump_corpus_version(tenant_id)
 
 
@@ -862,16 +865,48 @@ def stream_query_documents(
         yield {"event": "error", "data": {"detail": "Answer generation failed."}}
 
 
+def _load_tenant_metadata(paths: TenantPaths) -> dict:
+    """Return ``{"total_documents", "questions"}`` for a tenant.
+
+    Mtime-validated and cached, so status polls (``/api/corpus/stats`` every 2 s
+    per open console) never re-deserialize the full document/question pickles.
+    """
+    sig = (_file_signature(paths.documents_file), _file_signature(paths.questions_file))
+
+    with _TENANT_CACHE_LOCK:
+        entry = _STATS_CACHE.get(paths.tenant_dir)
+        if entry is not None and entry["sig"] == sig:
+            _STATS_CACHE.move_to_end(paths.tenant_dir)
+            return entry
+
+    total_documents = 0
+    questions: List[str] = []
+
+    if os.path.exists(paths.documents_file):
+        try:
+            total_documents = len(secure_pickle_load(paths.documents_file))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Failed reading documents count for %s: %s", paths.tenant_id, e)
+
+    if os.path.exists(paths.questions_file):
+        try:
+            questions = list(secure_pickle_load(paths.questions_file))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Failed reading questions for %s: %s", paths.tenant_id, e)
+
+    entry = {"sig": sig, "total_documents": total_documents, "questions": questions}
+    with _TENANT_CACHE_LOCK:
+        _STATS_CACHE[paths.tenant_dir] = entry
+        _STATS_CACHE.move_to_end(paths.tenant_dir)
+        while len(_STATS_CACHE) > _TENANT_CACHE_MAX_SIZE:
+            _STATS_CACHE.popitem(last=False)
+    return entry
+
+
 def get_previous_questions(tenant_id):
     """Loads and returns a tenant's list of previously generated questions."""
     paths = get_tenant_paths(tenant_id)
-    if os.path.exists(paths.previous_questions_file):
-        try:
-            return secure_pickle_load(paths.previous_questions_file)
-        except ValueError as e:
-            logger.warning("Previous questions file integrity check failed: %s", e)
-            return []
-    return []
+    return list(_load_tenant_metadata(paths)["questions"])
 
 
 def get_tenant_corpus_stats(tenant_id: str) -> dict:
@@ -891,24 +926,10 @@ def get_tenant_corpus_stats(tenant_id: str) -> dict:
                 if f not in meta and os.path.isfile(os.path.join(paths.documents_dir, f))
             )
 
-        total_documents = 0
-        total_questions = 0
-        sample_questions: List[str] = []
-
-        if os.path.exists(paths.documents_file):
-            try:
-                docs = secure_pickle_load(paths.documents_file)
-                total_documents = len(docs)
-            except Exception as e:
-                logger.warning("Failed reading documents count for %s: %s", tenant_id, e)
-
-        if os.path.exists(paths.questions_file):
-            try:
-                qs = secure_pickle_load(paths.questions_file)
-                total_questions = len(qs)
-                sample_questions = list(qs[:12])
-            except Exception as e:
-                logger.warning("Failed reading questions count for %s: %s", tenant_id, e)
+        meta = _load_tenant_metadata(paths)
+        total_documents = meta["total_documents"]
+        total_questions = len(meta["questions"])
+        sample_questions = list(meta["questions"][:12])
 
         has_index = (
             os.path.exists(paths.index_questions)

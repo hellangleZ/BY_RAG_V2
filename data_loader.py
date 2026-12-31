@@ -7,8 +7,6 @@ import logging
 from typing import Tuple
 from urllib.parse import urlparse
 
-import pypdf
-
 logger = logging.getLogger(__name__)
 
 _ENCODINGS_TO_TRY = ("utf-8-sig", "utf-8", "gb18030", "gbk", "latin-1")
@@ -69,6 +67,11 @@ def load_documents_from_csv(file_path):
 
 def load_documents_from_pdf(file_path):
     """Load documents from a PDF file, joining pages with paragraph breaks."""
+    try:
+        import pypdf  # optional: imported lazily so text/CSV ingestion works without it
+    except ImportError as e:
+        raise ValueError("PDF support requires pypdf (`pip install pypdf`).") from e
+
     documents = []
     basename = os.path.basename(file_path)
     with open(file_path, "rb") as pdf_file:

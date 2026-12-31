@@ -50,7 +50,14 @@ def _get_cached_http_client(base_url: str, api_key: str) -> httpx.Client:
 @lru_cache(maxsize=4)
 def _load_local_model(model_name: str, device: str):
     """Load and cache a local SentenceTransformer model to avoid reloading per request."""
-    from sentence_transformers import SentenceTransformer
+    try:
+        from sentence_transformers import SentenceTransformer
+    except ImportError as e:
+        raise RuntimeError(
+            "Local embeddings require the optional 'sentence-transformers' package "
+            "(`pip install sentence-transformers`), or configure a remote embedding "
+            "provider (EMBEDDING_BASE_URL / AZURE_OPENAI_ENDPOINT)."
+        ) from e
     logger.info("Loading local SentenceTransformer model=%s device=%s", model_name, device)
     return SentenceTransformer(model_name, device=device)
 

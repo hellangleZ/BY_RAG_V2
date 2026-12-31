@@ -105,37 +105,6 @@ def secure_pickle_load(filepath: str) -> Any:
 
     return pickle.loads(payload)
 
-
-def migrate_pickle_file(filepath: str) -> bool:
-    """Migrate an old (unsigned) pickle file to secure format.
-
-    Args:
-        filepath: Path to pickle file
-
-    Returns:
-        True if migration was performed, False if already secure or failed
-    """
-    if not os.path.exists(filepath):
-        return False
-
-    try:
-        # Try loading as secure pickle first
-        secure_pickle_load(filepath)
-        return False  # Already secure
-    except ValueError:
-        pass  # Not secure, need to migrate
-    except Exception:
-        pass  # Other error, try migration
-
-    try:
-        # Load as regular pickle
-        with open(filepath, "rb") as f:
-            obj = pickle.load(f)
-
-        # Save as secure pickle
-        secure_pickle_dump(obj, filepath)
-        logger.info(f"Migrated {filepath} to secure format")
-        return True
-    except Exception as e:
-        logger.error(f"Failed to migrate {filepath}: {e}")
-        return False
+# NOTE: there is deliberately no "migrate unsigned pickle" helper. Loading an
+# unsigned pickle would bypass the HMAC check, so legacy unsigned artifacts must be
+# rebuilt (re-upload the source documents) rather than migrated.

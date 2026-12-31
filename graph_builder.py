@@ -306,7 +306,6 @@ class GraphBuilder:
         self.max_concurrency = max(1, int(max_concurrency))
         self.ontology = ontology
         self._driver = None
-        self._owns_driver = False
 
     def __enter__(self):
         return self
@@ -316,10 +315,10 @@ class GraphBuilder:
 
     def _get_neo4j_driver(self):
         if self._driver is None:
+            # Drivers are pooled process-wide; this instance never owns (and never closes) one.
             self._driver = get_shared_neo4j_driver(
                 self.neo4j_uri, self.neo4j_user, self.neo4j_password
             )
-            self._owns_driver = False
         return self._driver
 
     def chunk_text(self, text: str) -> List[str]:
@@ -588,8 +587,8 @@ class GraphBuilder:
         )
 
     def close(self):
-        if self._driver and self._owns_driver:
-            self._driver.close()
+        # Only release this instance's reference; the pooled driver is closed by
+        # close_all_neo4j_drivers() at shutdown.
         self._driver = None
 
 
@@ -626,7 +625,6 @@ class GraphQuerier:
         self.neo4j_password = neo4j_password
         self.tenant_id = tenant_id
         self._driver = None
-        self._owns_driver = False
 
     def __enter__(self):
         return self
@@ -636,10 +634,10 @@ class GraphQuerier:
 
     def _get_driver(self):
         if self._driver is None:
+            # Drivers are pooled process-wide; this instance never owns (and never closes) one.
             self._driver = get_shared_neo4j_driver(
                 self.neo4j_uri, self.neo4j_user, self.neo4j_password
             )
-            self._owns_driver = False
         return self._driver
 
     def _tenant_filter(self, alias: str, tenant_id: Optional[str]) -> Tuple[str, dict]:
@@ -1477,6 +1475,6 @@ class GraphQuerier:
         }
 
     def close(self):
-        if self._driver and self._owns_driver:
-            self._driver.close()
+        # Only release this instance's reference; the pooled driver is closed by
+        # close_all_neo4j_drivers() at shutdown.
         self._driver = None
