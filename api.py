@@ -765,6 +765,13 @@ async def build_from_url_endpoint(
 
 
 # --- Distributed Async Jobs & Cluster Status ------------------------------
+class GraphBuildRequest(BaseModel):
+    """Request to build knowledge graph from text."""
+    text: str = Field(..., min_length=1, max_length=200000)
+    source: str = Field(default="unknown", max_length=256)
+    chunk_size: int = Field(default=4000, ge=100, le=50000)
+
+
 @app.post("/api/jobs/build", status_code=202, tags=["jobs"])
 async def submit_async_build_job(
     files: List[UploadFile] = File(...),
@@ -828,7 +835,8 @@ async def submit_async_build_job(
 
 @app.post("/api/jobs/graph-build", status_code=202, tags=["jobs"])
 async def submit_async_graph_job(
-    payload: "GraphBuildRequest",
+    request: Request,
+    payload: GraphBuildRequest,
     current_user: UserPublic = Depends(get_current_user),
 ):
     """Submit a non-blocking ontology-guided graph extraction job."""
@@ -988,13 +996,6 @@ async def audit_ontology_endpoint(current_user: UserPublic = Depends(get_current
 
 
 # --- Graph Building & Query Endpoints (auth + tenant scoped) --------------
-
-class GraphBuildRequest(BaseModel):
-    """Request to build knowledge graph from text."""
-    text: str = Field(..., min_length=1)
-    source: str = "unknown"
-    chunk_size: int = Field(default=4000, ge=100, le=50000)
-
 
 class GraphBuildResponse(BaseModel):
     """Response from graph building."""
