@@ -30,6 +30,10 @@ logger = logging.getLogger(__name__)
 
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
+# Entity colors are interpolated into the graph SVG, so only strict #RRGGBB is accepted.
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+DEFAULT_ENTITY_COLOR = "#38bdf8"
+
 
 @dataclass
 class EntityTypeDef:
@@ -50,13 +54,18 @@ class EntityTypeDef:
         if not name:
             raise ValueError("Entity type name must not be empty.")
         label = str(data.get("label") or name).strip()
+        color = str(data.get("color") or DEFAULT_ENTITY_COLOR).strip() or DEFAULT_ENTITY_COLOR
+        if not _HEX_COLOR_RE.match(color):
+            raise ValueError(
+                f"Entity type '{name}' has invalid color {color[:64]!r}; expected #RRGGBB."
+            )
         return cls(
             name=name,
             label=label,
             description=str(data.get("description") or "").strip(),
             aliases=[str(a).strip() for a in (data.get("aliases") or []) if str(a).strip()],
             properties=[str(p).strip() for p in (data.get("properties") or []) if str(p).strip()],
-            color=str(data.get("color") or "#38bdf8").strip() or "#38bdf8",
+            color=color,
         )
 
 
