@@ -585,8 +585,13 @@ def _prepare_retrieval_and_graph(
             effective_graph = effective_graph or routing_decision["use_graph"]
             effective_rerank = routing_decision["use_rerank"] if use_rerank is None else bool(use_rerank)
 
-    # Fetch wider first-stage candidate pool when second-stage neural reranking is enabled.
-    candidate_k = max(int(top_k or 5) * 3, 12) if (effective_rerank and is_reranker_configured()) else int(top_k or 5)
+    # Fetch a wider first-stage candidate pool when second-stage neural reranking is enabled
+    # (bounded by the retriever's MAX_CANDIDATE_K), then cut to top_k after reranking.
+    candidate_k = (
+        min(max(int(top_k or 5) * 3, 12), 100)
+        if (effective_rerank and is_reranker_configured())
+        else int(top_k or 5)
+    )
 
     def _run_retrieval():
         with tenant_lock:
