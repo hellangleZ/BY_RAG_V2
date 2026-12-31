@@ -465,7 +465,10 @@ def suggested_questions_endpoint(
 
 @app.delete("/api/corpus")
 def clear_corpus_endpoint(current_user: UserPublic = Depends(get_current_user)):
-    """Clears all indexed vectors, BM25 models, and uploaded files for the caller's tenant."""
+    """Clears the caller's indexed vectors, BM25 model, and uploaded files.
+
+    The tenant's Ontology (``ontology.json``) and in-flight job staging are kept.
+    """
     return clear_tenant_corpus(current_user.tenant_id)
 
 

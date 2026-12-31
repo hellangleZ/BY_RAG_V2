@@ -981,14 +981,33 @@ def get_tenant_corpus_stats(tenant_id: str) -> dict:
 
 
 def clear_tenant_corpus(tenant_id: str) -> dict:
-    """Remove all indexed artifacts and uploaded documents for a single tenant."""
+    """Remove the indexed corpus of a single tenant.
+
+    Deletes only the corpus artifacts: the ``documents/`` directory (uploaded files
+    plus ``processed_files.txt`` / ``processed_hashes.txt``) and every ``*.faiss`` /
+    ``*.pkl`` file directly inside the tenant directory. The tenant's
+    ``ontology.json`` and in-flight ``.job_staging`` uploads are preserved.
+    """
     paths = get_tenant_paths(tenant_id)
     tenant_lock = _get_tenant_lock(tenant_id)
 
     with tenant_lock:
-        existed = os.path.exists(paths.tenant_dir)
-        if existed:
-            shutil.rmtree(paths.tenant_dir, ignore_errors=True)
+        removed: List[str] = []
+        if os.path.isdir(paths.documents_dir):
+            shutil.rmtree(paths.documents_dir, ignore_errors=True)
+            removed.append(os.path.basename(paths.documents_dir))
+
+        if os.path.isdir(paths.tenant_dir):
+            for name in sorted(os.listdir(paths.tenant_dir)):
+                full_path = os.path.join(paths.tenant_dir, name)
+                if name.endswith((".faiss", ".pkl")) and os.path.isfile(full_path):
+                    try:
+                        os.remove(full_path)
+                        removed.append(name)
+                    except OSError as e:
+                        logger.warning("Failed to remove corpus artifact %s: %s", name, e)
+
+        existed = bool(removed)
         invalidate_tenant_cache(tenant_id)
 
     return {
