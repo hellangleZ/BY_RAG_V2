@@ -53,7 +53,7 @@ from core_logic import (
     get_previous_questions,
     stream_query_documents,
 )
-from job_queue import job_queue, NODE_ID
+from job_queue import JobQueueFullError, job_queue, NODE_ID
 from metrics import metrics, track_request_time
 from ontology import (
     Ontology,
@@ -892,18 +892,21 @@ async def submit_async_build_job(
         enforce_chunk_estimate(text_bytes, parsed_chunk_sizes)
 
         vectorizer_params = resolve_vectorizer_params()
-        record = job_queue.submit(
-            job_type="build_corpus",
-            tenant_id=current_user.tenant_id,
-            payload={
-                "saved_paths": saved_paths,
-                "tmp_dir": tmp_dir,
-                "chunk_sizes": parsed_chunk_sizes,
-                "vectorizer_params": vectorizer_params,
-                "use_bm25": use_bm25,
-                "also_build_graph": also_build_graph,
-            },
-        )
+        try:
+            record = job_queue.submit(
+                job_type="build_corpus",
+                tenant_id=current_user.tenant_id,
+                payload={
+                    "saved_paths": saved_paths,
+                    "tmp_dir": tmp_dir,
+                    "chunk_sizes": parsed_chunk_sizes,
+                    "vectorizer_params": vectorizer_params,
+                    "use_bm25": use_bm25,
+                    "also_build_graph": also_build_graph,
+                },
+            )
+        except JobQueueFullError as e:
+            raise HTTPException(status_code=429, detail=str(e))
         return record
     except Exception:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -917,15 +920,19 @@ async def submit_async_graph_job(
     current_user: UserPublic = Depends(get_current_user),
 ):
     """Submit a non-blocking ontology-guided graph extraction job."""
-    return job_queue.submit(
-        job_type="build_graph",
-        tenant_id=current_user.tenant_id,
-        payload={
-            "text": payload.text,
-            "source": payload.source,
-            "chunk_size": payload.chunk_size,
-        },
-    )
+    enforce_graph_chunk_cap(payload.text, payload.chunk_size)
+    try:
+        return job_queue.submit(
+            job_type="build_graph",
+            tenant_id=current_user.tenant_id,
+            payload={
+                "text": payload.text,
+                "source": payload.source,
+                "chunk_size": payload.chunk_size,
+            },
+        )
+    except JobQueueFullError as e:
+        raise HTTPException(status_code=429, detail=str(e))
 
 
 @app.get("/api/jobs", tags=["jobs"])

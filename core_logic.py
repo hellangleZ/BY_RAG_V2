@@ -26,6 +26,7 @@ import hashlib
 import logging
 import tempfile
 import threading
+import weakref
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional
@@ -52,8 +53,12 @@ TENANTS_ROOT = os.path.join(BASE_DIR, "tenant_data")
 _VALID_TENANT_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 # Per-tenant reentrant locks to prevent concurrent build/query/clear races.
+# Held only through weak references, so a lock disappears as soon as no caller is
+# using it: public registration can create unlimited tenants without growing this
+# registry, while a lock that is currently held always stays alive (its holder
+# keeps a strong reference), so concurrent callers of one tenant still share it.
 _TENANT_LOCKS_GUARD = threading.Lock()
-_TENANT_LOCKS: Dict[str, threading.RLock] = {}
+_TENANT_LOCKS: "weakref.WeakValueDictionary[str, threading.RLock]" = weakref.WeakValueDictionary()
 
 # Mtime-validated LRU cache of loaded FAISS indexes & pickled tenant artifacts.
 _TENANT_CACHE_LOCK = threading.Lock()
