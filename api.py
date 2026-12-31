@@ -93,6 +93,10 @@ _NEO4J_DEFAULTS = lambda: (  # noqa: E731
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Refuse unsafe multi-worker launches before serving anything.
+    from startup_guards import enforce_multi_process_safety
+    enforce_multi_process_safety()
+
     # Ensure the auth tables exist before any request is served.
     auth.init_db()
     try:

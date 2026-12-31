@@ -15,6 +15,9 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 # Fix the signing secret before anything imports `auth` (32+ bytes for HS256).
 os.environ.setdefault("AUTH_SECRET_KEY", "test-secret-key-with-at-least-32-bytes!!")
 os.environ.setdefault("DISABLE_RATE_LIMIT", "1")
+# Never let an ambient worker-count setting trip the multi-process startup guard.
+for _k in ("WEB_CONCURRENCY", "API_WORKERS"):
+    os.environ.pop(_k, None)
 # Ensure no stray Azure env vars push the default vectorizer onto the Azure path
 # during API default-param tests unless a test sets them explicitly.
 for _k in ("AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_API_KEY"):
