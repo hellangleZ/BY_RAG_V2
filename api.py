@@ -36,6 +36,11 @@ try:
 except ImportError:
     RATE_LIMITING_ENABLED = False
 
+    def get_remote_address(request: Request) -> str:
+        """Minimal stand-in for slowapi's helper when the package is not installed."""
+        client = getattr(request, "client", None)
+        return getattr(client, "host", None) or "127.0.0.1"
+
 import auth
 from auth import (
     Token,
@@ -111,8 +116,26 @@ app = FastAPI(
 
 # Setup rate limiting if available (can be disabled via DISABLE_RATE_LIMIT=1)
 _rate_limit_active = RATE_LIMITING_ENABLED and os.getenv("DISABLE_RATE_LIMIT", "0") != "1"
+def _rate_limit_key(request: Request) -> str:
+    """Rate-limit key: the authenticated tenant when a valid JWT is present, else the client IP.
+
+    Keying by tenant avoids throttling every user behind one NAT/proxy IP, while
+    unauthenticated endpoints (register / login) still fall back to the IP.
+    """
+    header = request.headers.get("Authorization") or ""
+    if header.lower().startswith("bearer "):
+        try:
+            payload = auth.decode_access_token(header[7:].strip())
+            tenant_id = payload.get("tenant_id")
+            if tenant_id:
+                return f"tenant:{tenant_id}"
+        except Exception:  # noqa: BLE001 - invalid/expired token -> fall back to IP
+            pass
+    return f"ip:{get_remote_address(request)}"
+
+
 if _rate_limit_active:
-    limiter = Limiter(key_func=get_remote_address)
+    limiter = Limiter(key_func=_rate_limit_key)
     app.state.limiter = limiter
     app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
     logger.info("Rate limiting enabled")
@@ -363,7 +386,9 @@ def register(request: Request, payload: UserCreate):
 
 
 @app.post("/api/tenant/users", response_model=UserPublic, status_code=201)
-def add_tenant_user(payload: TenantUserCreate,
+@_rate_limit("20/minute")
+def add_tenant_user(request: Request,
+                    payload: TenantUserCreate,
                     current_user: UserPublic = Depends(get_current_user)):
     """Adds a new user to the authenticated caller's own tenant."""
     try:
@@ -850,7 +875,9 @@ class GraphBuildRequest(BaseModel):
 
 
 @app.post("/api/jobs/build", status_code=202, tags=["jobs"])
+@_rate_limit("15/minute")
 async def submit_async_build_job(
+    request: Request,
     files: List[UploadFile] = File(...),
     chunk_sizes: str = Form("1000"),
     use_bm25: bool = Form(True),
@@ -914,6 +941,7 @@ async def submit_async_build_job(
 
 
 @app.post("/api/jobs/graph-build", status_code=202, tags=["jobs"])
+@_rate_limit("10/minute")
 async def submit_async_graph_job(
     request: Request,
     payload: GraphBuildRequest,
@@ -1006,7 +1034,9 @@ def get_tenant_ontology_endpoint(current_user: UserPublic = Depends(get_current_
 
 
 @app.put("/graph/ontology", tags=["ontology"])
+@_rate_limit("30/minute")
 def update_tenant_ontology_endpoint(
+    request: Request,
     payload: Dict[str, Any],
     current_user: UserPublic = Depends(get_current_user),
 ):
@@ -1039,7 +1069,9 @@ def apply_ontology_preset_endpoint(
 
 
 @app.post("/graph/ontology/suggest", tags=["ontology"])
+@_rate_limit("10/minute")
 async def suggest_ontology_endpoint(
+    request: Request,
     payload: OntologySuggestRequest,
     current_user: UserPublic = Depends(get_current_user),
 ):
@@ -1106,7 +1138,9 @@ async def graph_health_endpoint(current_user: UserPublic = Depends(get_current_u
 
 
 @app.post("/graph/build", response_model=GraphBuildResponse, tags=["graph"])
+@_rate_limit("10/minute")
 async def build_graph_from_text(
+    request: Request,
     payload: GraphBuildRequest,
     current_user: UserPublic = Depends(get_current_user),
 ):
@@ -1152,7 +1186,9 @@ async def build_graph_from_text(
 
 
 @app.post("/graph/build-file", response_model=GraphBuildResponse, tags=["graph"])
+@_rate_limit("10/minute")
 async def build_graph_from_file(
+    request: Request,
     file: UploadFile = File(...),
     chunk_size: int = Form(default=4000),
     current_user: UserPublic = Depends(get_current_user),
@@ -1313,7 +1349,9 @@ async def list_graph_documents_endpoint(current_user: UserPublic = Depends(get_c
 
 
 @app.delete("/graph/documents/{source:path}", tags=["graph"])
+@_rate_limit("30/minute")
 async def delete_graph_document_endpoint(
+    request: Request,
     source: str,
     current_user: UserPublic = Depends(get_current_user),
 ):
@@ -1334,7 +1372,9 @@ async def delete_graph_document_endpoint(
 
 
 @app.delete("/graph", tags=["graph"])
-async def clear_graph_endpoint(current_user: UserPublic = Depends(get_current_user)):
+@_rate_limit("10/minute")
+async def clear_graph_endpoint(request: Request,
+                               current_user: UserPublic = Depends(get_current_user)):
     """Clear all knowledge graph entities and relations for the caller's tenant."""
     from graph_builder import GraphQuerier
 
@@ -1353,7 +1393,9 @@ async def clear_graph_endpoint(current_user: UserPublic = Depends(get_current_us
 
 # --- Entity Deduplication & Legacy Migration Endpoints --------------------
 @app.get("/graph/dedup/candidates", tags=["deduplication"])
+@_rate_limit("10/minute")
 async def scan_dedup_candidates_endpoint(
+    request: Request,
     min_similarity: float = Query(default=0.78, ge=0.5, le=1.0),
     max_results: int = Query(default=50, ge=1, le=200),
     current_user: UserPublic = Depends(get_current_user),
@@ -1384,7 +1426,9 @@ async def scan_dedup_candidates_endpoint(
 
 
 @app.post("/graph/dedup/confirm", tags=["deduplication"])
+@_rate_limit("20/minute")
 async def confirm_dedup_endpoint(
+    request: Request,
     payload: DedupConfirmRequest,
     current_user: UserPublic = Depends(get_current_user),
 ):
@@ -1402,7 +1446,9 @@ async def confirm_dedup_endpoint(
 
 
 @app.post("/graph/dedup/merge", tags=["deduplication"])
+@_rate_limit("20/minute")
 async def merge_dedup_endpoint(
+    request: Request,
     payload: DedupMergeRequest,
     current_user: UserPublic = Depends(get_current_user),
 ):
@@ -1436,7 +1482,9 @@ async def merge_dedup_endpoint(
 
 
 @app.post("/graph/migrate-legacy", tags=["graph"])
+@_rate_limit("5/minute")
 async def migrate_legacy_graph_endpoint(
+    request: Request,
     payload: LegacyMigrateRequest,
     current_user: UserPublic = Depends(get_current_user),
 ):
