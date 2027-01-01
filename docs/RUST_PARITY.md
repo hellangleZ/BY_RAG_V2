@@ -308,7 +308,7 @@ For **AzureOpenAi**, `base_url` is `AZURE_OPENAI_ENDPOINT` (falling back to `LLM
 | --- | --- | --- |
 | `TENANT_DATA_ROOT` | `./tenant_data` (Python `tenant_data/`) | Root directory of per-tenant storage (`<root>/<tenant_id>/corpus.sqlite`, `ontology.json`, manifests, `.job_staging/`). Must be shared across all API and Worker nodes in a cluster (compose mounts `/shared/tenant_data` on `/shared` `shared_data` volume). |
 | `MAX_FILE_SIZE_MB` | `30` (1..4096) | Per-file upload limit in MiB **actually enforced** by `parse_multipart_upload` (and `/graph/build-file`) with **413** `"File ... exceeds N MB limit"` (matches Python `MAX_FILE_SIZE` = 30 MiB). |
-| `MAX_UPLOAD_BYTES` | defaults to `MAX_FILE_SIZE_MB * 1048576` (`31457280` = 30 MiB) | Read into `BuildConfig.max_upload_bytes` (`config.rs`: `env.number("MAX_UPLOAD_BYTES", env.number("MAX_FILE_SIZE_MB", 30.0) * 1024.0 * 1024.0)`). Multipart handlers enforce `max_file_size_mb` directly; setting `MAX_FILE_SIZE_MB` is the reliable way to change upload limits. |
+| `MAX_UPLOAD_BYTES` | `MAX_FILE_SIZE_MB` × MiB (default 30 MiB = `31457280` bytes; clamped 1..1e9) | Read into `BuildConfig.max_upload_bytes` (`config.rs`: `env.number("MAX_UPLOAD_BYTES", env.number("MAX_FILE_SIZE_MB", 30.0) * 1024.0 * 1024.0)`). The per-file upload limit honors both `MAX_UPLOAD_BYTES` and `MAX_FILE_SIZE_MB` (`MAX_UPLOAD_BYTES` defaults to `MAX_FILE_SIZE_MB` × MiB, so setting either tighter lowers the effective per-file cap). |
 | `MAX_DOCUMENT_CHARS` | `2000000` (up to 50M) | Maximum extracted characters per document (`validate_text_documents` / `build::validate` → 422). |
 | `MAX_CHUNKS_PER_BUILD` | `5000` (1..100000) | Maximum total chunks per build (`check_logical_chunk_budget` → 422). |
 | `QUESTION_GEN_MAX_PER_CHUNK` | `3` (0..10) | Max generated Q2Q questions per chunk (0 disables). |
@@ -317,7 +317,7 @@ For **AzureOpenAi**, `base_url` is `AZURE_OPENAI_ENDPOINT` (falling back to `LLM
 | `GRAPH_CONTEXT_MAX_CHARS` | `4000` (200..20000) | Max character budget of graph context summary. |
 | `GRAPH_CONTEXT_MAX_SEEDS` | `4` (1..20) | Max seed entities expanded per query. |
 | `GRAPH_BUILD_CHUNK_SIZE` | `4000` (200..50000) | Character chunk size for graph entity/relation extraction. |
-| `GRAPH_BUILD_MAX_CHUNKS` | `32` (1..500) | Max chunks processed in one graph build. |
+| `GRAPH_BUILD_MAX_CHUNKS` | **500** (range 1..500) | Max chunks processed in one graph build. A `/graph/build`, `/graph/build-file` or `/api/jobs/graph-build` text whose chunks exceed this limit is rejected with **HTTP 422** (never silently truncated). |
 | `GRAPH_BUILD_CONCURRENCY` | `4` (1..16) | Concurrent graph extraction calls. |
 | `FAISS_HNSW_THRESHOLD` / `FAISS_HNSW_M` / `FAISS_HNSW_EF_CONSTRUCTION` / `FAISS_HNSW_EF_SEARCH` / `TENANT_CACHE_MAX_SIZE` | Python FAISS & index-LRU tuning | Replaced by Qdrant's vector index in Rust (`faiss_hnsw_threshold` is only echoed for display in `/api/cluster/status` `vector_engine`). |
 
