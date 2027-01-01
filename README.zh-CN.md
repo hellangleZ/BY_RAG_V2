@@ -238,9 +238,11 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/jobs/<job_id>
   - `degraded`：`boolean`
   - `warnings`：`string[]`
 
-**优雅降级（Graceful Degradation）**
-- 仅一个后端失败、超时或租户尚未建库（`byrag-rag` 返回 `HTTP 400`）：正常返回成功结果（`isError: false`），包含成功一侧的上下文，并带 `degraded: true`、`warnings` 数组以及文本中的 `DEGRADED` 提示。
-- 两个请求的后端都失败：返回明确的工具错误（`isError: true`），绝不返回伪装成功的空上下文。
+**优雅降级与鉴权失败关闭（Fail-Closed）语义**
+- **401/403 一律失败关闭（fail-closed）**：只要任一后端（`byrag-mem` `/v1/memory/retrieve` 或 `byrag-rag` `/api/retrieve`）返回 HTTP `401` 或 `403`，`context_pack` 立即返回 `isError: true`，且文本与 `structuredContent` 中**均不包含任何 `memories` 或 `documents`**（`degraded: false`）。`401`/`403` 代表调用方身份或授权被拒绝（如用户/租户已被停用、密钥无效），而非瞬时故障 —— 绝不会在一侧拒绝授权时泄露另一侧的私有记忆或文档。
+- **投影模式下的纯记忆读取（`include_documents: false`）**：当 `include_documents=false` 且使用租户投影鉴权（`RagAuth::Projection`）时，`context_pack` 会并发携带同一组投影请求头（`X-Byrag-Tenant-Key`、`X-Tenant-Id`、`X-Workspace-Id` 及已设置的 `X-Actor-User-Id`）轻量探测 `GET {BYRAG_MCP_RAG_URL}/api/me`，确认租户/用户在 `byrag-rag` 中仍处于激活状态：返回 `401`/`403` 则失败关闭（零记忆泄露）；返回 `200` 则正常返回记忆且不调用 `/api/retrieve`（非 401/403 的探测异常按优雅降级处理并写入 `warnings`）。Bearer JWT 调用方在 MCP HTTP 入口已完成 `/api/me` 验证；`include_documents=true` 时 `/api/retrieve` 本身即执行激活校验，无需额外探测。
+- **非鉴权类的局部故障优雅降级**：仅一个后端出现非鉴权失败或超时（连接错误、HTTP `5xx`、未建库 HTTP `400` `"Missing required files: corpus metadata"`、其他非 401/403 `4xx`，或 `/api/retrieve` HTTP `200` 但 `channel_errors` 非空）：正常返回成功结果（`isError: false`），包含成功一侧的上下文，并带 `degraded: true`、`warnings` 数组以及文本中的 `DEGRADED` 提示。
+- 两个请求的后端均因非鉴权错误失败：返回明确的工具错误（`isError: true`），绝不返回伪装成功的空上下文。
 
 **配置与环境变量**
 

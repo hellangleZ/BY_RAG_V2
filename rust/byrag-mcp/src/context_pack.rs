@@ -4,14 +4,18 @@
 //! lanes) and documents come from `byrag-rag` `POST /api/retrieve` (pure
 //! evidence retrieval, never `/api/query`, never LLM generation). Both calls
 //! run concurrently, each under its own deadline bounded by `timeout_ms`, and
-//! either side can degrade gracefully while the other side succeeds.
+//! either side can degrade gracefully while the other side succeeds — **except**
+//! for HTTP `401`/`403` from either backend (or from the lightweight
+//! `GET /api/me` authorization probe when `include_documents=false` under
+//! projection auth), which fails closed immediately with no partial data.
 
+use std::fmt;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::caller::{CallerContext, ContextScope};
+use crate::caller::{CallerContext, ContextScope, RagAuth};
 use crate::config::Config;
 use crate::response::{self, ToolOutcome};
 use crate::text::truncate_chars;
@@ -556,6 +560,25 @@ pub fn parse_documents_response(
     (docs, graph_note)
 }
 
+/// Non-empty `channel_errors` strings returned alongside a `200` `/api/retrieve`.
+///
+/// `/api/retrieve` fails open per channel: an unreachable vector DB can still
+/// answer `200` with `source_documents: []` and `channel_errors` populated.
+fn parse_channel_errors(body: &Value) -> Vec<String> {
+    body.get("channel_errors")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn format_score(score: Option<f64>) -> String {
     match score {
         Some(value) => format!("{value:.4}"),
@@ -643,12 +666,92 @@ fn render_pack_text(
 
 struct MemoryOutcome {
     elapsed_ms: f64,
-    result: Result<Value, String>,
+    result: Result<Value, UpstreamFailure>,
 }
 
 struct DocsOutcome {
     elapsed_ms: f64,
-    result: Result<UpstreamResponse, String>,
+    result: Result<Value, UpstreamFailure>,
+}
+
+/// Why a single upstream step did not produce a usable payload.
+#[derive(Debug)]
+enum UpstreamFailure {
+    /// The upstream rejected the caller's identity/authorization with `401` or `403`.
+    /// Always fails closed across the whole `context_pack` call.
+    AuthRejected {
+        /// Which upstream rejected the call (for the error message).
+        backend: &'static str,
+        /// Exact HTTP status (`401` or `403`).
+        status: u16,
+        /// Safe, bounded error message from the upstream.
+        message: String,
+    },
+    /// Non-authorization failure (timeout, transport error, 5xx, other 4xx, lane error).
+    NonAuth(String),
+}
+
+impl fmt::Display for UpstreamFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AuthRejected {
+                backend,
+                status,
+                message,
+            } => write!(
+                f,
+                "{backend} rejected authorization (HTTP {status}): {message}"
+            ),
+            Self::NonAuth(message) => f.write_str(message),
+        }
+    }
+}
+
+fn is_auth_status(status: u16) -> bool {
+    status == 401 || status == 403
+}
+
+fn classify_fail_closed(
+    resp: UpstreamResponse,
+    backend: &'static str,
+) -> Result<Value, UpstreamFailure> {
+    if is_auth_status(resp.status) {
+        let status = resp.status;
+        let message = match response::classify(resp) {
+            Ok(_) => "authorization rejected".to_string(),
+            Err(err) => err,
+        };
+        return Err(UpstreamFailure::AuthRejected {
+            backend,
+            status,
+            message,
+        });
+    }
+    response::classify(resp).map_err(UpstreamFailure::NonAuth)
+}
+
+/// Fail closed immediately: `isError: true` with an EMPTY `memories` and
+/// `documents` payload so no private context from the other backend can leak.
+fn fail_closed_outcome(failure: &UpstreamFailure, timings: PackTimings) -> ToolOutcome {
+    let error_code = match failure {
+        UpstreamFailure::AuthRejected { status, .. } => Some(*status),
+        UpstreamFailure::NonAuth(_) => None,
+    };
+    let message = format!(
+        "context_pack failed closed: upstream authorization rejected ({failure}). \
+         No memory or document context was returned."
+    );
+    ToolOutcome::error_with_data(
+        message.clone(),
+        json!({
+            "memories": [],
+            "documents": [],
+            "timings_ms": timings,
+            "degraded": false,
+            "warnings": [message],
+            "error_code": error_code,
+        }),
+    )
 }
 
 /// Run the fused context pack for a resolved [`CallerContext`].
@@ -703,15 +806,12 @@ pub async fn run_context_pack(
         let body = input.memory_body(&scope, &ctx.actor_role());
         let call = upstream.memory_post(config, "/v1/memory/retrieve", body);
         let outcome = match tokio::time::timeout(budget, call).await {
-            Ok(Ok(resp)) => match response::classify(resp) {
-                Ok(data) => Ok(data),
-                Err(err) => Err(err),
-            },
-            Ok(Err(err)) => Err(err.to_string()),
-            Err(_) => Err(format!(
+            Ok(Ok(resp)) => classify_fail_closed(resp, "byrag-mem /v1/memory/retrieve"),
+            Ok(Err(err)) => Err(UpstreamFailure::NonAuth(err.to_string())),
+            Err(_) => Err(UpstreamFailure::NonAuth(format!(
                 "timeout: memory retrieval exceeded budget of {} ms",
                 input.timeout_ms
-            )),
+            ))),
         };
         Some(MemoryOutcome {
             elapsed_ms: round_ms(t0.elapsed().as_secs_f64() * 1_000.0),
@@ -727,12 +827,12 @@ pub async fn run_context_pack(
         let body = input.rag_body();
         let call = upstream.rag_post_auth(config, "/api/retrieve", body, &scope.rag_auth, budget);
         let outcome = match tokio::time::timeout(budget, call).await {
-            Ok(Ok(resp)) => Ok(resp),
-            Ok(Err(err)) => Err(err.to_string()),
-            Err(_) => Err(format!(
+            Ok(Ok(resp)) => classify_fail_closed(resp, "byrag-rag /api/retrieve"),
+            Ok(Err(err)) => Err(UpstreamFailure::NonAuth(err.to_string())),
+            Err(_) => Err(UpstreamFailure::NonAuth(format!(
                 "timeout: document retrieval exceeded budget of {} ms",
                 input.timeout_ms
-            )),
+            ))),
         };
         Some(DocsOutcome {
             elapsed_ms: round_ms(t0.elapsed().as_secs_f64() * 1_000.0),
@@ -740,21 +840,65 @@ pub async fn run_context_pack(
         })
     };
 
-    let (memory_res, docs_res) = tokio::join!(memory_future, docs_future);
+    // When documents are skipped, `/api/retrieve` never runs. Under projection
+    // auth (`byrag-mem` itself does not know about `byrag-rag` tenant/user
+    // deactivation), probe `byrag-rag` `GET /api/me` concurrently with memory so
+    // a deactivated tenant/user still fails closed on memory-only reads.
+    let auth_probe_future = async {
+        if input.include_documents || !matches!(scope.rag_auth, RagAuth::Projection { .. }) {
+            return None;
+        }
+        let call = upstream.rag_me_auth(config, &scope.rag_auth, budget);
+        match tokio::time::timeout(budget, call).await {
+            Ok(Ok(resp)) => Some(
+                classify_fail_closed(resp, "byrag-rag /api/me authorization probe").map(|_| ()),
+            ),
+            Ok(Err(err)) => Some(Err(UpstreamFailure::NonAuth(err.to_string()))),
+            Err(_) => Some(Err(UpstreamFailure::NonAuth(format!(
+                "timeout: authorization probe exceeded budget of {} ms",
+                input.timeout_ms
+            )))),
+        }
+    };
+
+    let (memory_res, docs_res, auth_probe_res) =
+        tokio::join!(memory_future, docs_future, auth_probe_future);
+
+    let memory_ms = memory_res
+        .as_ref()
+        .map_or(0.0, |outcome| outcome.elapsed_ms);
+    let documents_ms = docs_res.as_ref().map_or(0.0, |outcome| outcome.elapsed_ms);
+    let total_ms = round_ms(started.elapsed().as_secs_f64() * 1_000.0);
+    let timings = PackTimings {
+        memory_ms,
+        documents_ms,
+        total_ms,
+    };
+
+    // Fail closed on ANY upstream 401/403 before emitting either side's items.
+    let auth_failure = [
+        memory_res.as_ref().and_then(|o| o.result.as_ref().err()),
+        docs_res.as_ref().and_then(|o| o.result.as_ref().err()),
+        auth_probe_res.as_ref().and_then(|r| r.as_ref().err()),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|failure| matches!(failure, UpstreamFailure::AuthRejected { .. }));
+    if let Some(failure) = auth_failure {
+        return fail_closed_outcome(failure, timings);
+    }
 
     let mut memories = Vec::new();
     let mut documents = Vec::new();
     let mut graph_summary: Option<String> = None;
     let mut warnings: Vec<String> = Vec::new();
-    let mut memory_ms = 0.0;
-    let mut documents_ms = 0.0;
 
     let mut memory_ok = !input.include_memory;
     let mut mem_lane_failed = false;
     let mut docs_ok = !input.include_documents;
+    let mut docs_channel_degraded = false;
 
     if let Some(mem) = memory_res {
-        memory_ms = mem.elapsed_ms;
         match mem.result {
             Ok(data) => {
                 let (items, lane_warnings) = parse_memory_data(&data, &scope, 1_200);
@@ -763,38 +907,39 @@ pub async fn run_context_pack(
                 warnings.extend(lane_warnings);
                 memory_ok = true;
             }
-            Err(message) => {
-                warnings.push(format!("memory retrieval failed: {message}"));
+            Err(failure) => {
+                warnings.push(format!("memory retrieval failed: {failure}"));
             }
         }
     }
 
     if let Some(docs) = docs_res {
-        documents_ms = docs.elapsed_ms;
         match docs.result {
-            Ok(resp) => match response::classify(resp) {
-                Ok(data) => {
-                    let (docs, summary) = parse_documents_response(&data, 2_000);
-                    documents = docs;
-                    graph_summary = summary;
-                    docs_ok = true;
+            Ok(data) => {
+                let channel_errors = parse_channel_errors(&data);
+                if !channel_errors.is_empty() {
+                    docs_channel_degraded = true;
+                    warnings.push(format!(
+                        "document retrieval channel degradation: {}",
+                        channel_errors.join("; ")
+                    ));
                 }
-                Err(message) => {
-                    warnings.push(format!("document retrieval failed: {message}"));
-                }
-            },
-            Err(message) => {
-                warnings.push(format!("document retrieval failed: {message}"));
+                let (docs, summary) = parse_documents_response(&data, 2_000);
+                documents = docs;
+                graph_summary = summary;
+                docs_ok = true;
+            }
+            Err(failure) => {
+                warnings.push(format!("document retrieval failed: {failure}"));
             }
         }
     }
 
-    let total_ms = round_ms(started.elapsed().as_secs_f64() * 1_000.0);
-    let timings = PackTimings {
-        memory_ms,
-        documents_ms,
-        total_ms,
-    };
+    let mut auth_probe_degraded = false;
+    if let Some(Err(failure)) = auth_probe_res {
+        auth_probe_degraded = true;
+        warnings.push(format!("authorization probe degraded: {failure}"));
+    }
 
     // Both attempted backends failed -> explicit error result, never fake empty success.
     if !memory_ok && !docs_ok {
@@ -812,7 +957,8 @@ pub async fn run_context_pack(
     }
 
     let degraded = (input.include_memory && (!memory_ok || mem_lane_failed))
-        || (input.include_documents && !docs_ok);
+        || (input.include_documents && (!docs_ok || docs_channel_degraded))
+        || auth_probe_degraded;
     let text = render_pack_text(
         &memories,
         &documents,

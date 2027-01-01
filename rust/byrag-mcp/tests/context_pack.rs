@@ -828,6 +828,403 @@ async fn http_bearer_jwt_resolves_tenant_via_me_and_rejects_invalid_tokens() {
 }
 
 #[tokio::test]
+async fn rag_401_or_403_fails_closed_without_leaking_memories() {
+    for status in [401, 403] {
+        let memory = Mock::start(&[("POST /v1/memory/retrieve", memory_payload())]).await;
+        let rag = Mock::start(&[(
+            "POST /api/retrieve",
+            Reply::rag_error(status, "Inactive user or tenant"),
+        )])
+        .await;
+        let server = server(config(&memory, &rag));
+
+        let response =
+            stdio_request(&server, call(50, "context_pack", json!({"query": "gRPC"}))).await;
+        assert!(
+            is_error(&response),
+            "HTTP {status} from RAG must fail closed: {response}"
+        );
+        assert_eq!(response["result"]["isError"], json!(true));
+        let result_str = response["result"].to_string();
+        for marker in [
+            "MEM_PREF_MARKER",
+            "MEM_SEMANTIC_MARKER",
+            "MEM_",
+            "<memory_context>",
+            "DOC_",
+        ] {
+            assert!(
+                !result_str.contains(marker),
+                "status {status}: marker {marker} leaked in tool result: {result_str}"
+            );
+        }
+        let structured = &response["result"]["structuredContent"];
+        assert_eq!(structured["memories"], json!([]), "{structured}");
+        assert_eq!(structured["documents"], json!([]), "{structured}");
+        assert_eq!(structured["degraded"], json!(false));
+        assert!(
+            text_of(&response).contains(&status.to_string()),
+            "error text should mention upstream status {status}: {}",
+            text_of(&response)
+        );
+    }
+}
+
+#[tokio::test]
+async fn memory_401_or_403_fails_closed_without_leaking_documents() {
+    for status in [401, 403] {
+        let memory = Mock::start(&[(
+            "POST /v1/memory/retrieve",
+            Reply::memory_error(status, "Invalid memory service key or unauthorized"),
+        )])
+        .await;
+        let rag = Mock::start(&[("POST /api/retrieve", docs_payload())]).await;
+        let server = server(config(&memory, &rag));
+
+        let response =
+            stdio_request(&server, call(51, "context_pack", json!({"query": "gRPC"}))).await;
+        assert!(
+            is_error(&response),
+            "HTTP {status} from memory must fail closed: {response}"
+        );
+        let result_str = response["result"].to_string();
+        for marker in [
+            "DOC_ONLY_MARKER",
+            "DOC_SECOND_MARKER",
+            "DOC_",
+            "<document_context>",
+            "networking.md",
+        ] {
+            assert!(
+                !result_str.contains(marker),
+                "status {status}: marker {marker} leaked in tool result: {result_str}"
+            );
+        }
+        let structured = &response["result"]["structuredContent"];
+        assert_eq!(structured["memories"], json!([]), "{structured}");
+        assert_eq!(structured["documents"], json!([]), "{structured}");
+        assert_eq!(structured["degraded"], json!(false));
+        assert!(
+            text_of(&response).contains(&status.to_string()),
+            "error text should mention upstream status {status}: {}",
+            text_of(&response)
+        );
+    }
+}
+
+#[tokio::test]
+async fn non_auth_4xx_and_5xx_failures_still_degrade_gracefully() {
+    // 422 from RAG degrades to memory-only.
+    let memory = Mock::start(&[("POST /v1/memory/retrieve", memory_payload())]).await;
+    let rag = Mock::start(&[(
+        "POST /api/retrieve",
+        Reply::rag_error(422, "validation error"),
+    )])
+    .await;
+    let srv1 = server(config(&memory, &rag));
+    let resp = stdio_request(&srv1, call(52, "context_pack", json!({"query": "q"}))).await;
+    assert!(!is_error(&resp), "{}", text_of(&resp));
+    assert_eq!(resp["result"]["structuredContent"]["degraded"], json!(true));
+    assert!(text_of(&resp).contains("MEM_PREF_MARKER_CONCISE"));
+
+    // 500 from memory degrades to documents-only (500 covered already; verify 503/connection error shape too).
+    let memory2 = Mock::start(&[(
+        "POST /v1/memory/retrieve",
+        Reply::memory_error(503, "overloaded"),
+    )])
+    .await;
+    let rag2 = Mock::start(&[("POST /api/retrieve", docs_payload())]).await;
+    let server2 = server(config(&memory2, &rag2));
+    let resp2 = stdio_request(&server2, call(53, "context_pack", json!({"query": "q"}))).await;
+    assert!(!is_error(&resp2), "{}", text_of(&resp2));
+    assert_eq!(
+        resp2["result"]["structuredContent"]["degraded"],
+        json!(true)
+    );
+    assert!(text_of(&resp2).contains("DOC_ONLY_MARKER"));
+
+    // Non-auth failure on projection /api/me probe during include_documents=false still degrades.
+    let memory3 = Mock::start(&[("POST /v1/memory/retrieve", memory_payload())]).await;
+    let rag3 = Mock::start(&[("GET /api/me", Reply::rag_error(500, "me temporarily down"))]).await;
+    let mut cfg = config(&memory3, &rag3);
+    cfg.rag_projection_key = Some("proj-key".to_string());
+    let server3 = server(cfg);
+    let resp3 = stdio_request(
+        &server3,
+        call(
+            54,
+            "context_pack",
+            json!({"query": "q", "include_documents": false}),
+        ),
+    )
+    .await;
+    assert!(
+        !is_error(&resp3),
+        "non-401/403 /api/me outage must degrade: {}",
+        text_of(&resp3)
+    );
+    assert_eq!(
+        resp3["result"]["structuredContent"]["degraded"],
+        json!(true)
+    );
+    assert!(text_of(&resp3).contains("MEM_PREF_MARKER_CONCISE"));
+}
+
+#[tokio::test]
+async fn stdio_projection_memory_only_probes_rag_me_and_fails_closed_on_auth_error() {
+    for status in [401, 403] {
+        let memory = Mock::start(&[("POST /v1/memory/retrieve", memory_payload())]).await;
+        let rag = Mock::start(&[
+            (
+                "GET /api/me",
+                Reply::rag_error(status, "Projected tenant is deactivated"),
+            ),
+            ("POST /api/retrieve", docs_payload()),
+        ])
+        .await;
+        let mut cfg = config(&memory, &rag);
+        cfg.rag_projection_key = Some("stdio-proj-key".to_string());
+        cfg.actor_user_id = Some("alice-ext".to_string());
+        let server = server(cfg);
+
+        let response = stdio_request(
+            &server,
+            call(
+                55,
+                "context_pack",
+                json!({"query": "prefs", "include_documents": false}),
+            ),
+        )
+        .await;
+        assert!(
+            is_error(&response),
+            "stdio projection /api/me {status} must fail closed: {response}"
+        );
+        let result_str = response["result"].to_string();
+        assert!(!result_str.contains("MEM_PREF_MARKER"), "{result_str}");
+        assert!(!result_str.contains("MEM_SEMANTIC_MARKER"), "{result_str}");
+        assert_eq!(
+            response["result"]["structuredContent"]["memories"],
+            json!([])
+        );
+
+        let me_calls: Vec<_> = rag
+            .recorded()
+            .into_iter()
+            .filter(|r| r.path == "/api/me")
+            .collect();
+        assert_eq!(me_calls.len(), 1, "/api/me must be probed once");
+        assert_eq!(
+            me_calls[0].header("x-byrag-tenant-key"),
+            Some("stdio-proj-key")
+        );
+        assert_eq!(me_calls[0].header("x-tenant-id"), Some("tenant-a"));
+        assert_eq!(me_calls[0].header("x-actor-user-id"), Some("alice-ext"));
+        assert_eq!(me_calls[0].header("authorization"), None);
+        assert!(
+            rag.recorded().iter().all(|r| r.path != "/api/retrieve"),
+            "/api/retrieve must NOT be called when include_documents=false"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_projection_memory_only_checks_me_while_default_retrieve_does_not_double_probe() {
+    // Case 1: include_documents=false in projection mode -> /api/me returns 403 -> isError, no memories.
+    let memory = Mock::start(&[("POST /v1/memory/retrieve", memory_payload())]).await;
+    let rag = Mock::start(&[
+        ("GET /api/me", Reply::rag_error(403, "Inactive user")),
+        ("POST /api/retrieve", docs_payload()),
+    ])
+    .await;
+    let mut cfg = config(&memory, &rag);
+    cfg.tenant_service_keys =
+        BTreeMap::from([("tenant-b".to_string(), "tenant-key-b".to_string())]);
+    cfg.rag_projection_key = Some("master-proj-key".to_string());
+    cfg.allow_actor_override = false;
+    let live = common::LiveHttp::start(server(cfg)).await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .post(format!("{}/mcp", live.base_url))
+        .header("X-Byrag-Tenant-Key", "tenant-key-b")
+        .header("X-Tenant-Id", "tenant-b")
+        .header("X-Workspace-Id", "ws-b")
+        .header("X-Actor-User-Id", "user-b")
+        .json(&call(
+            60,
+            "context_pack",
+            json!({"query": "prefs", "include_documents": false}),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["result"]["isError"], json!(true), "{body}");
+    let result_str = body["result"].to_string();
+    assert!(!result_str.contains("MEM_PREF_MARKER"), "{result_str}");
+    assert!(!result_str.contains("MEM_SEMANTIC_MARKER"), "{result_str}");
+    assert_eq!(body["result"]["structuredContent"]["memories"], json!([]));
+    assert_eq!(
+        body["result"]["structuredContent"]["degraded"],
+        json!(false)
+    );
+
+    assert_eq!(
+        rag.count(),
+        1,
+        "only /api/me should be called on rag, got {:?}",
+        rag.recorded()
+    );
+    let me_req = rag.only();
+    assert_eq!(me_req.method, "GET");
+    assert_eq!(me_req.path, "/api/me");
+    assert_eq!(me_req.header("x-byrag-tenant-key"), Some("master-proj-key"));
+    assert_eq!(me_req.header("x-tenant-id"), Some("tenant-b"));
+    assert_eq!(me_req.header("x-workspace-id"), Some("ws-b"));
+    assert_eq!(me_req.header("x-actor-user-id"), Some("user-b"));
+    assert_eq!(me_req.header("authorization"), None);
+    assert_no_query_endpoint(&rag);
+
+    // Case 2: active user -> /api/me 200 -> memories returned, isError false, /api/retrieve still NOT called.
+    let memory2 = Mock::start(&[("POST /v1/memory/retrieve", memory_payload())]).await;
+    let rag2 = Mock::start(&[
+        (
+            "GET /api/me",
+            Reply::ok(
+                json!({"id": 3, "username": "local-b", "tenant_id": "int-b", "is_active": true}),
+            ),
+        ),
+        ("POST /api/retrieve", docs_payload()),
+    ])
+    .await;
+    let mut cfg2 = config(&memory2, &rag2);
+    cfg2.tenant_service_keys =
+        BTreeMap::from([("tenant-b".to_string(), "tenant-key-b".to_string())]);
+    cfg2.rag_projection_key = Some("master-proj-key".to_string());
+    cfg2.allow_actor_override = false;
+    let live2 = common::LiveHttp::start(server(cfg2)).await;
+
+    let resp2 = client
+        .post(format!("{}/mcp", live2.base_url))
+        .header("X-Byrag-Tenant-Key", "tenant-key-b")
+        .header("X-Tenant-Id", "tenant-b")
+        .header("X-Workspace-Id", "ws-b")
+        .header("X-Actor-User-Id", "user-b")
+        .json(&call(
+            61,
+            "context_pack",
+            json!({"query": "prefs", "include_documents": false}),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), 200);
+    let body2: Value = resp2.json().await.unwrap();
+    assert_eq!(body2["result"]["isError"], json!(false), "{body2}");
+    assert_eq!(
+        body2["result"]["structuredContent"]["degraded"],
+        json!(false)
+    );
+    assert!(body2["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("MEM_PREF_MARKER_CONCISE"));
+    assert_eq!(rag2.count(), 1);
+    assert_eq!(rag2.only().path, "/api/me");
+
+    // Case 3: include_documents=true in projection mode -> no extra /api/me probe;
+    // /api/retrieve itself checks is_active and a 403 fails closed.
+    let memory3 = Mock::start(&[("POST /v1/memory/retrieve", memory_payload())]).await;
+    let rag3 = Mock::start(&[
+        ("GET /api/me", Reply::rag_error(403, "should not be called")),
+        ("POST /api/retrieve", Reply::rag_error(403, "Inactive user")),
+    ])
+    .await;
+    let mut cfg3 = config(&memory3, &rag3);
+    cfg3.tenant_service_keys =
+        BTreeMap::from([("tenant-b".to_string(), "tenant-key-b".to_string())]);
+    cfg3.rag_projection_key = Some("master-proj-key".to_string());
+    cfg3.allow_actor_override = false;
+    let live3 = common::LiveHttp::start(server(cfg3)).await;
+
+    let resp3 = client
+        .post(format!("{}/mcp", live3.base_url))
+        .header("X-Byrag-Tenant-Key", "tenant-key-b")
+        .header("X-Tenant-Id", "tenant-b")
+        .header("X-Workspace-Id", "ws-b")
+        .header("X-Actor-User-Id", "user-b")
+        .json(&call(62, "context_pack", json!({"query": "prefs"})))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp3.status(), 200);
+    let body3: Value = resp3.json().await.unwrap();
+    assert_eq!(body3["result"]["isError"], json!(true), "{body3}");
+    assert!(!body3["result"].to_string().contains("MEM_PREF_MARKER"));
+    let rag_paths: Vec<String> = rag3.recorded().into_iter().map(|r| r.path).collect();
+    assert_eq!(
+        rag_paths,
+        vec!["/api/retrieve".to_string()],
+        "include_documents=true must not add /api/me"
+    );
+}
+
+#[tokio::test]
+async fn http_200_with_non_empty_channel_errors_marks_degraded_true() {
+    let memory = Mock::start(&[("POST /v1/memory/retrieve", memory_payload())]).await;
+    let rag = Mock::start(&[(
+        "POST /api/retrieve",
+        Reply::ok(json!({
+            "source_documents": [],
+            "channel_errors": ["question_vector channel unavailable", "document_vector channel unavailable"],
+            "graph_context": null
+        })),
+    )])
+    .await;
+    let srv1 = server(config(&memory, &rag));
+
+    let response = stdio_request(&srv1, call(70, "context_pack", json!({"query": "gRPC"}))).await;
+    assert!(
+        !is_error(&response),
+        "channel degradation is not a tool error: {response}"
+    );
+    let structured = &response["result"]["structuredContent"];
+    assert_eq!(structured["degraded"], json!(true), "{structured}");
+    assert_eq!(
+        structured["memories"].as_array().unwrap().len(),
+        2,
+        "{structured}"
+    );
+    assert_eq!(structured["documents"].as_array().unwrap().len(), 0);
+    let warnings = structured["warnings"].as_array().expect("warnings array");
+    assert!(!warnings.is_empty());
+    assert!(
+        warnings
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|w| w.contains("question_vector channel unavailable")),
+        "channel error detail must appear in warnings: {warnings:?}"
+    );
+    assert!(text_of(&response).contains("MEM_PREF_MARKER_CONCISE"));
+
+    // No `channel_errors` field at all -> stays non-degraded.
+    let memory2 = Mock::start(&[("POST /v1/memory/retrieve", memory_payload())]).await;
+    let rag2 = Mock::start(&[(
+        "POST /api/retrieve",
+        Reply::ok(json!({"source_documents": []})),
+    )])
+    .await;
+    let server2 = server(config(&memory2, &rag2));
+    let clean = stdio_request(&server2, call(71, "context_pack", json!({"query": "gRPC"}))).await;
+    assert_eq!(
+        clean["result"]["structuredContent"]["degraded"],
+        json!(false)
+    );
+}
+
+#[tokio::test]
 async fn header_free_http_requests_preserve_transport_parity() {
     let (_m, _r, server) = default_harness().await;
     // Existing header-free requests with no tenant override still work over HTTP and return no structuredContent.

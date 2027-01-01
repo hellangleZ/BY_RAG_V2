@@ -119,11 +119,13 @@ an array in `inputSchema`, and every `memory_*` tool takes optional
 * **Output**:
   * Text block: `<memory_context>` (grouped by tier with `[M#]` citations, score, path) and `<document_context>` (`[D#]` citations with `source`, chunk `id`, score, text), preceded by `DEGRADED` / `Warnings` notes when partial.
   * `structuredContent`: `{memories: [{lane, tier, score?, text, source?, entry_id?}], documents: [{id?, source, text, score?}], timings_ms: {memory_ms, documents_ms, total_ms}, degraded: bool, warnings: [string], tenant_id, workspace_id}`.
-* **Degradation rules**:
-  * Memory fails/times out, documents succeed → `isError: false`, documents returned, `degraded: true`, `warnings` lists the memory failure.
-  * Documents fail/timeout (including `HTTP 400` for a tenant with no built corpus yet), memory succeeds → `isError: false`, memories returned, `degraded: true`, `warnings` lists the document error.
+* **Degradation rules (non-auth outages only) vs. fail-closed auth**:
+  * **Fail closed on `401`/`403`**: if either enabled backend (`byrag-mem` `/v1/memory/retrieve` or `byrag-rag` `/api/retrieve`) returns HTTP `401` or `403`, `context_pack` immediately returns `isError: true` with empty `memories: []` and `documents: []` in `structuredContent` and **no** memory/document items in the text block (`degraded: false`, `error_code` = the HTTP status). `401`/`403` indicates a rejected identity/authorization (deactivated user or tenant, invalid key), never a transient backend outage.
+  * **`include_documents: false` authorization probe**: when `include_documents=false` under `RagAuth::Projection` (verified `X-Byrag-Tenant-Key` callers, or `BYRAG_MCP_RAG_PROJECTION_KEY` config mode), `context_pack` runs `GET {BYRAG_MCP_RAG_URL}/api/me` concurrently with memory retrieval using the same projection headers. `401`/`403` fails closed with zero memories; `200` returns memories without calling `/api/retrieve`. Non-auth `/api/me` errors/timeouts degrade gracefully (`degraded: true`, warning recorded, memory results still returned). Bearer JWT callers are already verified via `/api/me` on MCP HTTP entry, and `include_documents=true` needs no extra probe because `/api/retrieve` enforces `is_active` itself.
+  * Memory non-auth failure/timeout (connection error, `5xx`, non-401/403 `4xx`), documents succeed → `isError: false`, documents returned, `degraded: true`, `warnings` lists the memory failure.
+  * Documents non-auth fail/timeout (including `HTTP 400` for a tenant with no built corpus yet), memory succeeds → `isError: false`, memories returned, `degraded: true`, `warnings` lists the document error. Non-empty `channel_errors` on an HTTP `200` `/api/retrieve` also sets `degraded: true` and adds a `document retrieval channel degradation: …` warning while keeping any returned documents and all memories.
   * Memory `/v1/memory/retrieve` returns per-lane `ok: false` results (e.g. a timed-out lane) → items from successful lanes are still returned, `degraded: true`, lane failures recorded in `warnings`.
-  * **Both** requested backends fail → `isError: true` with an explicit `context_pack failed` message and `structuredContent.warnings`.
+  * **Both** requested backends fail with non-auth errors → `isError: true` with an explicit `context_pack failed` message and `structuredContent.warnings`.
 
 ### Graph: two different things
 
@@ -183,7 +185,7 @@ ignore on `/status`.
 ## Errors
 
 * A tool that fails is a **tool result** with `isError: true` and one text
-  block (`context_pack` also includes `structuredContent` with `warnings` and partial items when available). When only one `context_pack` backend fails, `context_pack` returns `isError: false` with `degraded: true`: `upstream error <status>: <server message>`, `upstream JSON-RPC error
+  block (`context_pack` also includes `structuredContent` with `warnings`; partial items appear there only for non-auth partial degradation — on `401`/`403` or the projection `/api/me` auth probe returning `401`/`403`, `context_pack` fails closed with `memories: []` and `documents: []`). When only one `context_pack` backend fails with a non-auth error, `context_pack` returns `isError: false` with `degraded: true`: `upstream error <status>: <server message>`, `upstream JSON-RPC error
   <code>: <message>`, `timeout: …`, `upstream request failed: …`, or
   `Unknown tool: <name>`.
 * A protocol problem is a **JSON-RPC error**: `-32700` parse, `-32600` invalid

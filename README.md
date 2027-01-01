@@ -239,9 +239,11 @@ Inspired by the 3-scenario A/B/C benchmark (AMF local FTS 5.3/10 → AMF `byrag`
   - `degraded`: `boolean`
   - `warnings`: `string[]`
 
-**Graceful partial degradation**
-- One backend fails or times out (including BY_RAG `HTTP 400` when a tenant has not built a corpus yet): returns the surviving backend's results with `isError: false`, `degraded: true`, populated `warnings`, and a `DEGRADED` note in the text block.
-- Both requested backends fail: returns an explicit tool error (`isError: true`), never a fake empty success.
+**Graceful partial degradation vs. fail-closed authorization**
+- **Fail closed on `401`/`403`**: if EITHER backend (`byrag-mem` `/v1/memory/retrieve` or `byrag-rag` `/api/retrieve`) returns HTTP `401` or `403`, `context_pack` returns `isError: true` immediately with **no `memories` and no `documents`** in text or `structuredContent` (`degraded: false`). A `401`/`403` means the caller's identity or authorization was rejected (e.g. deactivated user/tenant or bad key), never a transient outage — private memory from one side is never leaked when the other side rejects authorization.
+- **Memory-only reads under projection auth (`include_documents: false`)**: when `include_documents=false` and `context_pack` uses tenant projection (`RagAuth::Projection`), `context_pack` concurrently sends a lightweight `GET {BYRAG_MCP_RAG_URL}/api/me` with the same projection headers (`X-Byrag-Tenant-Key`, `X-Tenant-Id`, `X-Workspace-Id`, `X-Actor-User-Id` when set) to verify the tenant/user is still active in `byrag-rag`. `401`/`403` fails closed with zero memories; `200` returns memories without calling `/api/retrieve` (non-auth `/api/me` failures degrade gracefully with a warning). Bearer JWT callers are already verified against `/api/me` at MCP HTTP authentication, and `include_documents=true` relies on `/api/retrieve` itself (no extra `/api/me` call).
+- **Non-auth partial failures degrade gracefully**: a non-auth failure or timeout on one backend (connection error, HTTP `5xx`, HTTP `400` unbuilt corpus `"Missing required files: corpus metadata"`, other non-401/403 `4xx`, or non-empty `channel_errors` on HTTP `200` `/api/retrieve`) returns the surviving backend's results with `isError: false`, `degraded: true`, populated `warnings`, and a `DEGRADED` note in the text block.
+- Both requested backends fail with non-auth errors: returns an explicit tool error (`isError: true`), never a fake empty success.
 
 **Configuration & environment**
 

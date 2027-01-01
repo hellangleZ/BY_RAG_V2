@@ -220,12 +220,7 @@ impl Upstream {
         let method = Method::POST;
         let request =
             self.request_with_rag_auth(config, method.clone(), url.clone(), Some(body), auth)?;
-        let effective_timeout = if timeout.is_zero() {
-            Duration::from_millis(1)
-        } else {
-            timeout
-        };
-        self.run_timed(request, method, url, effective_timeout)
+        self.run_timed(request, method, url, non_zero_timeout(timeout))
             .await
     }
 
@@ -242,12 +237,22 @@ impl Upstream {
         let method = Method::GET;
         let request =
             self.request_with_rag_auth(config, method.clone(), url.clone(), None, auth)?;
-        let effective = if timeout.is_zero() {
-            Duration::from_millis(1)
-        } else {
-            timeout
-        };
-        self.run_timed(request, method, url, effective).await
+        self.run_timed(request, method, url, non_zero_timeout(timeout))
+            .await
+    }
+
+    /// `GET {rag_url}/api/me` with explicit per-call [`RagAuth`] and timeout.
+    ///
+    /// `byrag-rag` runs `require_auth` on `/api/me`, so a deactivated tenant or
+    /// user (or an invalid credential) is rejected with `401`/`403`.
+    pub async fn rag_me_auth(
+        &self,
+        config: &Config,
+        auth: &RagAuth,
+        timeout: Duration,
+    ) -> Result<UpstreamResponse, UpstreamError> {
+        self.rag_get_auth(config, &["api", "me"], &[], auth, timeout)
+            .await
     }
 
     fn request_with_rag_auth(
@@ -465,6 +470,14 @@ fn header_value(what: &str, value: &str) -> Result<HeaderValue, UpstreamError> {
             "the configured {what} is not a valid HTTP header value"
         ))
     })
+}
+
+fn non_zero_timeout(timeout: Duration) -> Duration {
+    if timeout.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        timeout
+    }
 }
 
 fn method_label(method: &Method) -> &'static str {
