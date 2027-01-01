@@ -163,7 +163,7 @@ Job record JSON fields (returned by submit/get and stored in `byrag:jobs:state:<
 
 ## 4. Redis Key Schemas (`runtime_cache.py` + `job_queue.py`)
 
-When `REDIS_URL` is set (e.g. `redis://redis:6379/0` in compose):
+When `REDIS_URL` is set (e.g. `redis://:<REDIS_PASSWORD>@redis:6379/0` in cluster compose, which wires `REDIS_PASSWORD` via `--requirepass`):
 
 ### Cache & versioning (`runtime_cache.py` → `cache_tiered.rs` + `pipeline.rs`)
 | Key pattern | Type | TTL | Content & semantics |
@@ -184,6 +184,15 @@ Setting `DISABLE_QUERY_CACHE=1` or `QUERY_CACHE_TTL_SECS=0` disables query-resul
 | `byrag:jobs:tenant:<tenant_id>` | list | persistent (trimmed to 100 entries) | Tenant's recent `job_id` list, newest first (`LREM` + `LPUSH` + `LTRIM 0 99`). Powers `GET /api/jobs` (`LRANGE`). |
 | `byrag:workers:hb:<node_id>` | string (JSON) | **20s** (refreshed each loop iteration) | Worker heartbeat `{worker_id, mode: "redis_distributed_worker", status: "online", last_seen}`. Read by `/api/cluster/status` via `SCAN byrag:workers:hb:*` to list live remote workers. |
 
+> **Redis eviction policy in `docker-compose.rust.yml` — `volatile-lru`, never `allkeys-lru`:** the same Redis instance
+> stores ephemeral L2 cache entries (`SETEX`, 300s/3600s TTL) alongside persistent job-queue state
+> (`byrag:jobs:queue` list, `byrag:jobs:tenant:*` lists and `byrag:ver:*` counters, **no TTL**) and long-lived
+> job records (`byrag:jobs:state:*`, 86400s TTL). Under memory pressure `allkeys-lru` could evict queued jobs
+> or job-status keys and silently lose jobs. Compose therefore sets `--maxmemory-policy volatile-lru`, under
+> which **only keys with a TTL** are eviction candidates: non-TTL queue lists and version counters are never
+> evicted, and cache/heartbeat keys (300s / 20s TTL) are evicted long before 24h job-state keys. Size
+> `REDIS_MAXMEMORY` (default `2gb`) comfortably above peak TTL'd data so job-state keys are not pressured.
+>
 > `REDIS_URL` controls the **L2 cache** and **shared `corpus_version`** (enabled whenever non-empty)
 > whereas **`JOB_BACKEND=redis`** controls the **distributed job queue** (`jobs::JobQueue::from_env`
 > only selects `Backend::Redis` when `JOB_BACKEND` equals `redis` case-insensitively, and requires
@@ -202,13 +211,33 @@ tenant isolation, SSE event framing, status codes) is preserved by `byrag-rag-se
 | --- | --- | --- | --- |
 | **Chunk vectors (document semantic channel)** | Per-tenant local file `vector_index_documents.faiss` (FAISS Flat or HNSW when count ≥ `FAISS_HNSW_THRESHOLD`=5000) under `TENANT_DATA_ROOT/<tenant_id>/` | **Qdrant collection `QDRANT_DOCUMENTS_COLLECTION`** (default `byrag_documents`), size `QDRANT_VECTOR_SIZE` (default `1024`), distance `Cosine`. Payload: `tenant_id`, `doc_id` (chunk id `<source>_size_<n>_chunk_<i>`), `source`, `text`. Point id = deterministic UUID v5 of `(tenant_id, chunk_id)`; upserted via `PUT {QDRANT_URL}/collections/<coll>/points?wait=true`. | All queries filter by `tenant_id`. Collections are created at server start (`QDRANT_ENSURE_COLLECTIONS`, default on) if missing. **FAISS files cannot be read by Rust** — re-ingest documents through `/api/build` after switching. |
 | **Question vectors (Q2Q channel)** | Per-tenant `vector_index_questions.faiss` + `question_to_doc_mapping.pkl` | **Qdrant collection `QDRANT_QUESTIONS_COLLECTION`** (default `byrag_questions`). Payload: `tenant_id`, `question`, `doc_ids` (chunk ids this question maps to). Question hits resolve back to chunk text via SQLite corpus first, then Qdrant payloads/scroll. | Q2Q questions are indexed when question generation runs (`generate_questions` true — default on for multipart — with LLM configured). |
-| **Chunk text, lexical BM25 index & generated question text** | `documents.pkl`, `questions.pkl`, `previous_questions.pkl`, `bm25_model.pkl` (`rank_bm25` BM25Plus with Chinese jieba tokenization); HMAC-signed pickle via `PICKLE_HMAC_SECRET` (`secure_pickle.py`) | **Per-tenant SQLite database `<TENANT_DATA_ROOT>/<tenant_id>/corpus.sqlite`** (`rusqlite` bundled SQLite, WAL mode):<br>• `documents` table (`id`, `doc_id`, `source`, `chunk_size`, `chunk_index`, `text`, `tokens`, `created_at`)<br>• `documents_fts` **FTS5 virtual table** over `tokens` with `INSERT/UPDATE/DELETE` triggers, BM25 ranking (`unicode61` tokenizer over pre-tokenized text)<br>• `questions` table (`question`, `doc_id`, `chunk_id`, `created_at`) | No pickle files, no `PICKLE_HMAC_SECRET` needed, no pickle deserialization attack surface. Lexical retrieval uses SQLite FTS5 BM25 when `use_bm25=true` (or enabled by decision routing). **Presence of `corpus.sqlite` is the marker of a built tenant** for query validation. Cross-node consistency requires `TENANT_DATA_ROOT` on a shared POSIX filesystem supporting SQLite locking (NFSv4/EFS or local Docker volume). |
+| **Chunk text, lexical BM25 index & generated question text** | `documents.pkl`, `questions.pkl`, `previous_questions.pkl`, `bm25_model.pkl` (`rank_bm25` BM25Plus with Chinese jieba tokenization); HMAC-signed pickle via `PICKLE_HMAC_SECRET` (`secure_pickle.py`) | **Per-tenant SQLite database `<TENANT_DATA_ROOT>/<tenant_id>/corpus.sqlite`** (`rusqlite` bundled SQLite, WAL mode):<br>• `documents` table (`id`, `doc_id`, `source`, `chunk_size`, `chunk_index`, `text`, `tokens`, `created_at`)<br>• `documents_fts` **FTS5 virtual table** over `tokens` with `INSERT/UPDATE/DELETE` triggers, BM25 ranking (`unicode61` tokenizer over pre-tokenized text)<br>• `questions` table (`question`, `doc_id`, `chunk_id`, `created_at`) | No pickle files, no `PICKLE_HMAC_SECRET` needed, no pickle deserialization attack surface. Lexical retrieval uses SQLite FTS5 BM25 when `use_bm25=true` (or enabled by decision routing). **Presence of `corpus.sqlite` is the marker of a built tenant** for query validation. Cross-node consistency within one Docker host requires `TENANT_DATA_ROOT` on a local POSIX filesystem (local Docker named volume). **Never put WAL `corpus.sqlite` on NFS/EFS/SMB or other network filesystems** — SQLite WAL relies on shared-memory mmap of the `-shm` file and POSIX byte-range locks, which are unreliable over network filesystems and cause DB corruption or `SQLITE_IOERR`. Multi-host deployments must not share WAL SQLite files (see §5 note and §7.2). |
 | **Source files & dedup manifests** | `documents/` directory under tenant dir (`processed_files.txt`, `processed_hashes.txt`) | Tracked per tenant under `<TENANT_DATA_ROOT>/<tenant_id>/` via `TenantDataRegistry` (file SHA-256 hash manifest + persisted `.bm25_enabled` flag + per-tenant write locks, source files in `documents/`) plus staged job files in `.job_staging/`. | Multipart ingest is **incremental append by content hash** (`ingest_files`): new hashes are appended, duplicate hashes skipped, changed same-name files stored as `<stem>_<hash8><ext>` (matching Python `build_or_update_database`). JSON `/api/build` (`build_json_documents`) is replace-by-name. |
 | **Document loaders** | `data_loader.py` (`.txt`, `.md`, `.pdf`, `.docx` paragraphs+tables, `.csv`, UTF-8 / GBK / GB18030 / Latin-1 fallback) | `loader.rs` (`lopdf` for PDF, `quick-xml` for DOCX XML text/tables, native CSV row expansion, `encoding_rs` for UTF-8+BOM → GB18030 → GBK → Latin-1 byte fallback) | Extensions `.txt`/`.md`/`.pdf`/`.docx`/`.csv` accepted case-insensitively; forbidden binary extensions (`.exe`, `.zip`, `.gz`, `.png`, `.jpg`, `.jpeg`, `.dll`, `.msi`, `.tar`) rejected with 422. Verified in black-box suite #06 (`txt/md/GBK/BOM-CSV/DOCX/PDF`). |
 | **Ontology schema** | `<TENANT_DATA_ROOT>/<tenant_id>/ontology.json` (atomic tmp-file replace) | **Same path & JSON format**: `<TENANT_DATA_ROOT>/<tenant_id>/ontology.json` (`ontology.rs`) | Ontology files are portable between Python and Rust when `TENANT_DATA_ROOT` matches. |
-| **Tenant & user accounts** | SQLite `auth.db` (`tenants`, `users` tables; `AUTH_DB_PATH`, default `./auth.db`), bcrypt password hashes, PyJWT HS256 tokens | **SQLite `AUTH_DB_PATH`** (default `./auth.db`, compose `/shared/auth/auth.db` or `/app/tenant_data/auth.db`) with `tenants` and `users` tables; bcrypt hashes (password bytes truncated to 72 chars on char boundary like Python); `jsonwebtoken` HS256 JWT with `sub`, `tenant_id`, `exp` | Compatible schema, bcrypt hashes and HS256 claims (`AUTH_SECRET_KEY` / `BYRAG_AUTH_SECRET_KEY`), so existing `auth.db` files and tokens work as long as the secret and `AUTH_DB_PATH` match. |
+| **Tenant & user accounts** | SQLite `auth.db` (`tenants`, `users` tables; `AUTH_DB_PATH`, default `./auth.db`), bcrypt password hashes, PyJWT HS256 tokens | **SQLite `AUTH_DB_PATH`** (default `./auth.db`, compose `/shared/auth/auth.db` on local `shared_data` volume, or `/app/tenant_data/auth.db` on `single_tenant_data` in single compose — both local named volumes, not NFS) with `tenants` and `users` tables; bcrypt hashes (password bytes truncated to 72 chars on char boundary like Python); `jsonwebtoken` HS256 JWT with `sub`, `tenant_id`, `exp` | Compatible schema, bcrypt hashes and HS256 claims (`AUTH_SECRET_KEY` / `BYRAG_AUTH_SECRET_KEY`), so existing `auth.db` files and tokens work as long as the secret and `AUTH_DB_PATH` match. |
 | **Knowledge graph entities & relations** | Neo4j over Bolt (`NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD`); `(:Entity {tenant_id, name, type, description, aliases, ...})` nodes and `[:RELATES {tenant_id, type, ...}]` edges; composite indexes on `(tenant_id, name)` and `(tenant_id, type)`; source stored as `<tenant_id>:<source>` in graph build | **Same Neo4j graph model** (`:Entity`, `:RELATES`, `tenant_id` property, same properties/Cypher patterns in `graph/mod.rs`), accessed over Neo4j **HTTP Transaction API** (`POST {NEO4J_HTTP_URL}` with header `Authorization: {NEO4J_HTTP_AUTH}` verbatim). Bolt `NEO4J_URI` (optional in `config.rs`; set to `bolt://neo4j:7687` in cluster compose) is used for the fast TCP reachability probe (`probe_tcp` on host:port, cached 10s). | **Neo4j data is shared and compatible** between Python and Rust pointing at the same Neo4j instance (verified against real `neo4j:5.26-community`). Neo4j 5.26+ is recommended. |
 | **Per-tenant cache & corpus versions** | `TENANT_DATA_ROOT` files + in-memory dict + optional Redis (`runtime_cache.py`) | `TieredCache` (L1 in-memory + optional Redis L2 via `SETEX`/`GET`) and `CorpusVersions` (`byrag:ver:<tenant>` in Redis or local fallback); cache working dir `<TENANT_DATA_ROOT>/cache` | Configure `REDIS_URL` on every node for cross-node L2 cache hits and `corpus_version` reads. |
+
+---
+
+> ### SQLite WAL filesystem rule (critical deployment constraint)
+> Both `auth.db` (`AUTH_DB_PATH`, `src/auth/mod.rs`) and per-tenant `corpus.sqlite`
+> (`TENANT_DATA_ROOT/<tenant_id>/corpus.sqlite`, `src/corpus.rs`) open with
+> `PRAGMA journal_mode = WAL` and `busy_timeout = 15000` (and process-wide cached connections).
+> SQLite WAL **requires coherent shared-memory `mmap` on the `-shm` file and reliable POSIX
+> byte-range locks**:
+> - **Local filesystems** (local Docker named volumes like `shared_data`, `single_tenant_data`,
+>   `redis_data`, or a host ext4/xfs/apfs path) on **a single machine** are safe for WAL.
+> - **NFS, EFS, EFS-backed access points, SMB/CIFS and most network filesystems are NOT safe for
+>   SQLite WAL** — `-shm` mmap coherency and lock semantics break under concurrency, causing
+>   silent DB corruption or `SQLITE_IOERR` / `SQLITE_CANTOPEN` / `database is locked`.
+>   **Do NOT bind-mount `/shared` (or set `AUTH_DB_PATH` / `TENANT_DATA_ROOT`) to NFS/EFS** for Rust.
+>   This also rules out `docker-compose.cluster.yml`'s shared-NFS pattern for Rust's SQLite files.
+> - **Multiple containers on the same Docker host** sharing one local named volume still share a
+>   kernel page cache, so WAL works, but concurrent `api` replicas also keep per-tenant handles in
+>   process-local caches and the job worker writes `<TENANT_DATA_ROOT>` directly — so stick to
+>   single-host scaling or the multi-host pattern in §7.2.
 
 ---
 
@@ -217,9 +246,9 @@ tenant isolation, SSE event framing, status codes) is preserved by `byrag-rag-se
 ### 6.1 Authentication & security
 | Variable | Default (Python → Rust) | Description / parity notes |
 | --- | --- | --- |
-| `AUTH_SECRET_KEY` | unset (ephemeral random) → same | JWT HS256 signing secret. **Rust reads `BYRAG_AUTH_SECRET_KEY` first, then `AUTH_SECRET_KEY`** (`config.rs`). Set on every node; without it a random per-process secret is generated and tokens fail across nodes/restarts. |
+| `AUTH_SECRET_KEY` | unset (ephemeral random) in bare binary; **REQUIRED in both `docker-compose.rust*.yml`** | JWT HS256 signing secret. **Rust reads `BYRAG_AUTH_SECRET_KEY` first, then `AUTH_SECRET_KEY`** (`config.rs`). Set on every node; without it a random per-process secret is generated and tokens fail across replicas/restarts (`--scale api=2` gives cross-replica **401**). Cluster compose enforces `${AUTH_SECRET_KEY:?Set AUTH_SECRET_KEY ...}` (compose exits non-zero if unset/empty) and sets `AUTH_SECRET_KEY` on both `api` and `worker` (it does not pass `BYRAG_AUTH_SECRET_KEY`, so an `AUTH_SECRET_KEY` set via `.env`/`env_file` is never masked). Generate with `openssl rand -hex 32`. |
 | `BYRAG_AUTH_SECRET_KEY` | — | Alias for `AUTH_SECRET_KEY` (higher precedence if both are set and non-empty). |
-| `AUTH_DB_PATH` | `<cwd>/auth.db` → `./auth.db` | SQLite file for tenants and users. Cluster compose sets `/shared/auth/auth.db`; single compose sets `/app/tenant_data/auth.db`. |
+| `AUTH_DB_PATH` | `<cwd>/auth.db` → `./auth.db` | SQLite file for tenants and users (WAL mode). Cluster compose sets `/shared/auth/auth.db` and single compose `/app/tenant_data/auth.db` on **local Docker named volumes** (`shared_data` / `single_tenant_data` — host-local filesystem, WAL-safe on one Docker host). Do **not** point `AUTH_DB_PATH` at NFS/EFS/SMB. |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | `60` (min 1) | Access-token lifetime in minutes (JWT `exp`). |
 | `BYRAG_ALLOW_ANON` | off (`0`) → `0` (off) | When `1` or `true`, requests without `Authorization` header are treated as the `anonymous` tenant. Keep `0` in production. |
 | `BYRAG_BCRYPT_COST` | — (Rust extra) | bcrypt cost factor (default `12`, clamped 4..15). |
@@ -274,6 +303,7 @@ For **AzureOpenAi**, `base_url` is `AZURE_OPENAI_ENDPOINT` (falling back to `LLM
 | `RERANK_MODEL` | `jinaai/jina-reranker-v3.5` | Reranker model name. |
 | `RERANK_TIMEOUT` | `15` | Rerank HTTP timeout in seconds. Fail-open (RRF order used on error). |
 | `DECISION_API_URL` | unset | NVIDIA Nemotron Decision endpoint URL (e.g. `http://host:8031/decide`), used for zero-token routing (only when `auto_route=true`) and groundedness checks (`check_groundedness=true`). Unset = decision features disabled. |
+| `DECISION_MODEL` | `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16` | Label reported in `/api/cluster/status` `models.decision.model` (read dynamically from env; blank/unset falls back to the default). Does not change the decision client request body (which posts `{state, questions}` without a model field). |
 | `DECISION_API_KEY` | `""` | Token/key for decision service. |
 | `DECISION_TIMEOUT` | `4.5` | Total decision call budget in seconds. |
 | `DECISION_MAX_RETRIES` | `2` (0..5) | Extra attempts on transient failure. |
@@ -285,7 +315,7 @@ For **AzureOpenAi**, `base_url` is `AZURE_OPENAI_ENDPOINT` (falling back to `LLM
 | Variable | Default | Description |
 | --- | --- | --- |
 | `QDRANT_URL` | unset | Base URL of Qdrant REST API, e.g. `http://qdrant:6333`. Required for `/api/build` and vector channels. |
-| `QDRANT_API_KEY` | `""` | API key (sent only when non-empty). |
+| `QDRANT_API_KEY` | `""` in bare binary; **required in both compose files** | API key (sent only when non-empty). Compose sets Qdrant server `QDRANT__SERVICE__API_KEY` and passes the same `QDRANT_API_KEY` to `api` (and `worker` in cluster compose) with `QDRANT_AUTH_MODE=auto`, which selects the `api-key` header for direct `http://qdrant:6333` URLs. Generate with `openssl rand -hex 24`. |
 | `QDRANT_AUTH_MODE` | `auto` | `auto`: URLs with a `qdrant` path segment use `Authorization: Bearer`, direct URLs use `api-key` header. Explicit `bearer` or `api-key` (`api_key`) overrides detection. (`""` / unrecognized → `auto`.) |
 | `QDRANT_DOCUMENTS_COLLECTION` | `byrag_documents` | Collection for chunk vectors. |
 | `QDRANT_QUESTIONS_COLLECTION` | `byrag_questions` | Collection for generated question vectors. |
@@ -299,14 +329,14 @@ For **AzureOpenAi**, `base_url` is `AZURE_OPENAI_ENDPOINT` (falling back to `LLM
 | `NEO4J_HTTP_URL` | unset (Python used Bolt only) | **Required for graph queries in Rust** (`is_configured()` checks `NEO4J_HTTP_URL` is non-empty). Full HTTP transactional endpoint URL, e.g. `http://neo4j:7474/db/neo4j/tx/commit`. |
 | `NEO4J_HTTP_AUTH` | unset | **Sent verbatim as the `Authorization` header value** by `Neo4jClient` (`self.config.http_auth.expose()`) whenever non-empty. Must include the scheme: `Basic <base64(NEO4J_USER:NEO4J_PASSWORD)>` for bundled Neo4j, or `Bearer <token>` for an auth gateway. Generate manually with `printf 'Basic %s' "$(printf '%s:%s' "$NEO4J_USER" "$NEO4J_PASSWORD" \| base64)"`. **Both bundled compose files compute this automatically** when `NEO4J_HTTP_AUTH` is unset/empty (see §6.9 and §7). `config.rs` itself does not synthesize it from `NEO4J_USER`/`NEO4J_PASSWORD` — when running a binary natively, set `NEO4J_HTTP_AUTH` explicitly. |
 | `NEO4J_URI` | unset in `config.rs` (`bolt://neo4j:7687` in cluster compose; `bolt://localhost:7687` typical Python) | Bolt URI. Rust does not run Bolt queries; `parse_bolt_uri` extracts host/port for a fast TCP reachability probe (`is_reachable`, 800ms timeout, cached ~10s; also skipped once a Cypher query succeeds in-process). If `NEO4J_URI` is unset, `is_reachable()` returns `true` whenever `NEO4J_HTTP_URL` is configured. |
-| `NEO4J_USER` / `NEO4J_PASSWORD` | `neo4j` / `password123` (compose placeholders; `.env.example` `neo4j` / `password123`) | Used by the **bundled Neo4j container** (`NEO4J_AUTH=${NEO4J_USER}/${NEO4J_PASSWORD}`) and passed to API/worker containers by compose so the entrypoint wrapper can derive `NEO4J_HTTP_AUTH`. Rust `Neo4jClient` itself only reads `NEO4J_HTTP_AUTH`. |
+| `NEO4J_USER` / `NEO4J_PASSWORD` | `neo4j` / **none (required)** — compose enforces `${NEO4J_PASSWORD:?Set NEO4J_PASSWORD ...}` (no `password123` fallback) | Used by the **bundled Neo4j container** (`NEO4J_AUTH=${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD}`) and passed to API/worker containers by compose so the entrypoint wrapper derives `NEO4J_HTTP_AUTH`. Use a strong password without `/` (e.g. `openssl rand -hex 24`) so the `user/password` delimiter stays unambiguous and `Basic base64(user:password)` matches. Rust `Neo4jClient` itself only reads `NEO4J_HTTP_AUTH`. |
 | `NEO4J_TIMEOUT` | `5` s | HTTP transaction request timeout in seconds. |
 | `NEO4J_CONNECTION_TIMEOUT` (default `5.0`), `NEO4J_MAX_CONNECTION_POOL_SIZE` (default `50`) | Python Bolt driver settings | Replaced in Rust by pooled HTTP `reqwest::Client` with `NEO4J_TIMEOUT`. |
 
 ### 6.6 Storage, Ingestion & Graph Bounds
 | Variable | Default | Description |
 | --- | --- | --- |
-| `TENANT_DATA_ROOT` | `./tenant_data` (Python `tenant_data/`) | Root directory of per-tenant storage (`<root>/<tenant_id>/corpus.sqlite`, `ontology.json`, manifests, `.job_staging/`). Must be shared across all API and Worker nodes in a cluster (compose mounts `/shared/tenant_data` on `/shared` `shared_data` volume). |
+| `TENANT_DATA_ROOT` | `./tenant_data` (Python `tenant_data/`) | Root directory of per-tenant storage (`<root>/<tenant_id>/corpus.sqlite`, `ontology.json`, manifests, `.job_staging/`). Within one Docker host compose mounts `/shared/tenant_data` on `/shared` via the **local** named volume `shared_data` (host-local filesystem — safe for SQLite WAL). **Do NOT put `TENANT_DATA_ROOT` (or `AUTH_DB_PATH`) on NFS/EFS/SMB** when files are in SQLite WAL mode (`corpus.rs` and `auth/mod.rs` force `PRAGMA journal_mode = WAL`): WAL requires coherent `mmap` of `-shm` and POSIX locks that network filesystems do not reliably provide → silent corruption or I/O errors. Multi-machine clusters must not share WAL SQLite files across hosts (see §7.2). |
 | `MAX_FILE_SIZE_MB` | `30` (1..4096) | Per-file upload limit in MiB **actually enforced** by `parse_multipart_upload` (and `/graph/build-file`) with **413** `"File ... exceeds N MB limit"` (matches Python `MAX_FILE_SIZE` = 30 MiB). |
 | `MAX_UPLOAD_BYTES` | `MAX_FILE_SIZE_MB` × MiB (default 30 MiB = `31457280` bytes; clamped 1..1e9) | Read into `BuildConfig.max_upload_bytes` (`config.rs`: `env.number("MAX_UPLOAD_BYTES", env.number("MAX_FILE_SIZE_MB", 30.0) * 1024.0 * 1024.0)`). The per-file upload limit honors both `MAX_UPLOAD_BYTES` and `MAX_FILE_SIZE_MB` (`MAX_UPLOAD_BYTES` defaults to `MAX_FILE_SIZE_MB` × MiB, so setting either tighter lowers the effective per-file cap). |
 | `MAX_DOCUMENT_CHARS` | `2000000` (up to 50M) | Maximum extracted characters per document (`validate_text_documents` / `build::validate` → 422). |
@@ -324,20 +354,20 @@ For **AzureOpenAi**, `base_url` is `AZURE_OPENAI_ENDPOINT` (falling back to `LLM
 ### 6.7 Cache, Redis, Jobs & Cluster
 | Variable | Default | Description |
 | --- | --- | --- |
-| `REDIS_URL` | unset | When non-empty, enables L2 Redis answer cache and shared `corpus_version` (`byrag:ver:<tenant>`). Example `redis://redis:6379/0`. Also enables standalone `byrag-worker` to start even without `JOB_BACKEND=redis`. |
+| `REDIS_URL` | unset in bare binary; `redis://:${REDIS_PASSWORD}@redis:6379/0` in cluster compose | When non-empty, enables L2 Redis answer cache and shared `corpus_version` (`byrag:ver:<tenant>`). Cluster compose passes `redis://:<REDIS_PASSWORD>@redis:6379/0` (standard Redis URL password-only auth, supported by Rust `redis` crate and Python `redis.Redis.from_url`). Also enables standalone `byrag-worker` to start even without `JOB_BACKEND=redis`. |
 | `QUERY_CACHE_TTL_SECS` / `QUERY_CACHE_TTL_SECONDS` | `300` | Query cache TTL in seconds (`QUERY_CACHE_TTL_SECS` takes precedence). `0` disables query caching. |
 | `QUERY_CACHE_CAPACITY` / `QUERY_CACHE_SIZE` | `512` | L1 query cache capacity. `config.rs` reads `env.number("QUERY_CACHE_CAPACITY", env.number("QUERY_CACHE_SIZE", 512.0))` (clamped 1..1e6) — **both are read**, `QUERY_CACHE_CAPACITY` wins when both are set. (In addition, `TieredCache::new` checks `QUERY_CACHE_SIZE` directly for its own `L1Store` sizing, falling back to `capacity`.) |
 | `EMBED_CACHE_SIZE` | `2048` | Used by `TieredCache::with_redis` to size its L1 embedding store (`unwrap_or(2048)`). |
 | `DISABLE_QUERY_CACHE` | `0` | `1` or `true` sets cache TTL to 0 and marks `disable_query_cache` in `CompatConfig`. |
 | `JOB_BACKEND` | `local` | `local` = in-process pool (`JobQueue::from_env` picks Redis only when `JOB_BACKEND` equals `redis` case-insensitively). For standalone `byrag-worker`, `JOB_BACKEND=redis` or `REDIS_URL` must be set. |
 | `LOCAL_JOB_WORKERS` | `4` | In-process local job pool thread count / semaphore permits (`jobs::local_workers()`). |
-| `NODE_ID` | `<hostname>-<pid>` (`/etc/hostname` or `HOSTNAME` fallback) | Unique node identifier recorded in `job.worker_id` and worker heartbeat key `byrag:workers:hb:<NODE_ID>`. Set distinct values when running multiple local workers on one host. |
+| `NODE_ID` | `<hostname>-<pid>` (`HOSTNAME` env or `/etc/hostname` fallback) | Unique node identifier reported as `/api/cluster/status` `node_id` via the unified `crate::util::node_id()` helper (`http_compat.rs` no longer keeps a separate `node_id()` copy) and used for `job.worker_id` and worker heartbeat key `byrag:workers:hb:<NODE_ID>`. Set distinct values when running multiple local workers on one host. |
 | `NODE_ROLE` | `hybrid` | Reported in `/api/cluster/status` (`api` on cluster API nodes, `hybrid` on single compose, `worker` on worker containers in compose). |
 
 ### 6.8 HTTP, CORS, Rate Limits, Web Console & Logging
 | Variable | Default | Description |
 | --- | --- | --- |
-| `BYRAG_BIND` | fallback `0.0.0.0:{PORT}` or `0.0.0.0:8000` | Full `host:port` bind address (takes precedence over `PORT`). `Dockerfile.rust` sets `BYRAG_BIND=0.0.0.0:8000`. |
+| `BYRAG_BIND` | fallback `0.0.0.0:{PORT}` or `0.0.0.0:8000` | Full `host:port` bind address inside the process (takes precedence over `PORT`). `Dockerfile.rust` and compose set `BYRAG_BIND=0.0.0.0:8000` so Docker port forwarding works, while compose publishes host ports on **loopback only** by default via `${BIND_ADDR:-127.0.0.1}:...` (see §6.9 / §7). |
 | `PORT` | `8000` | Numeric port alternative when `BYRAG_BIND` is unset (`0.0.0.0:<PORT>`). |
 | `ALLOWED_ORIGINS` | `""` (CORS disabled) | Comma-separated allowed origins, e.g. `https://app.example.com,https://admin.example.com`. Empty list = CORS off (same as Python). |
 | `DISABLE_RATE_LIMIT` | `0` | `1` or `true` disables all rate limiting (public auth per-client limits and query/build per-tenant limits). |
@@ -348,31 +378,49 @@ For **AzureOpenAi**, `base_url` is `AZURE_OPENAI_ENDPOINT` (falling back to `LLM
 | `RUST_LOG` | `byrag_rag=info,info` (`main.rs`), `info` (`byrag-worker`) | `tracing_subscriber` `EnvFilter` string, e.g. `byrag_rag=debug,info` or `warn`. |
 
 ### 6.9 Compose interpolation variables (used by `docker-compose.rust*.yml`, not read by Rust directly)
-| Variable | Default in compose | Purpose |
+| Variable | Default / requirement in compose | Purpose |
 | --- | --- | --- |
+| `AUTH_SECRET_KEY` | **REQUIRED** (`${AUTH_SECRET_KEY:?...}`, no default) in both cluster and single compose | Shared JWT HS256 signing key on `api` (and `worker` in cluster compose). Generate with `openssl rand -hex 32`. Compose fails fast (non-zero exit, `required variable AUTH_SECRET_KEY is missing a value`) when unset or empty. |
+| `REDIS_PASSWORD` | **REQUIRED** (`${REDIS_PASSWORD:?...}`) in `docker-compose.rust.yml` (not used in single compose — single runs without Redis) | Password for Redis `--requirepass`, injected into container `REDIS_PASSWORD` env and embedded into `REDIS_URL` default `redis://:${REDIS_PASSWORD}@redis:6379/0`. Use **URL-safe alphanumeric/hex** (`openssl rand -hex 24`) so no URL-encoding is needed. Healthcheck runs `CMD-SHELL` `REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping \| grep -q PONG` (passes auth, never prints a password warning, and never returns healthy on `NOAUTH`). |
+| `REDIS_MAXMEMORY` | `2gb` (cluster only) | Redis `--maxmemory` limit paired with `--maxmemory-policy volatile-lru`. |
+| `NEO4J_PASSWORD` | **REQUIRED** (`${NEO4J_PASSWORD:?...}`, no `password123` fallback) in both compose files | Neo4j password for `NEO4J_AUTH` and automatic `NEO4J_HTTP_AUTH` derivation. Generate `openssl rand -hex 24` (avoid `/`). |
+| `NEO4J_USER` | `neo4j` | Neo4j username (bundled `neo4j:5.26-community` requires `neo4j` as initial user). |
+| `QDRANT_API_KEY` | **REQUIRED** (`${QDRANT_API_KEY:?...}`) in both compose files | Sets Qdrant `QDRANT__SERVICE__API_KEY` and client `QDRANT_API_KEY` (same value on `api`/`worker`) so bundled Qdrant requires `api-key` header auth. Generate `openssl rand -hex 24`. |
+| `BIND_ADDR` | `127.0.0.1` (loopback) | Host IP prefix for published `api` ports (`${BIND_ADDR:-127.0.0.1}:8000-8009:8000` in cluster, `${BIND_ADDR:-127.0.0.1}:8000:8000` in single). Data-store host ports (`6379`, `7474`, `7687`, `6333`, `6334`) are always bound to `127.0.0.1` only. Set `BIND_ADDR=0.0.0.0` for `api` only when putting Caddy/Nginx/TLS/auth in front and firewalling host ports. |
 | `NEO4J_HEAP_INITIAL` / `NEO4J_HEAP_MAX` / `NEO4J_PAGECACHE` | `1G` / `4G` / `2G` (cluster), fixed `1G` / `2G` / `1G` (single) | Neo4j JVM heap and pagecache sizing (`NEO4J_server_memory_*` envs). |
 
-Both compose files use `env_file: [{path: .env, required: false}]` and interpolation defaults so they
-can be started **with or without** a `.env` file. `NEO4J_HTTP_AUTH` in compose defaults to `${NEO4J_HTTP_AUTH:-}`
-(empty string unless explicitly set), and a small `/bin/sh` wrapper in `entrypoint` of `api` and `worker` computes:
+Both compose files load `.env` via `env_file: [{path: .env, required: false}]` into containers, while Compose's
+`${VAR}` interpolations read the shell environment and `.env` in the compose project directory. Because
+`AUTH_SECRET_KEY`, `REDIS_PASSWORD`, `NEO4J_PASSWORD` and `QDRANT_API_KEY` use `:?` (required, non-empty),
+**`.env` must be filled in (or the variables exported) before `docker compose up` / `config` / `run`**.
+`NEO4J_HTTP_AUTH` defaults to `${NEO4J_HTTP_AUTH:-}` (empty string unless explicitly set), and a small
+`/bin/sh` wrapper in `entrypoint` of `api` and `worker` computes:
 
 ```sh
 if [ -z "${NEO4J_HTTP_AUTH:-}" ]; then
-  NEO4J_HTTP_AUTH="Basic $(printf '%s:%s' "${NEO4J_USER:-neo4j}" "${NEO4J_PASSWORD:-password123}" | base64 | tr -d '\r\n')"
+  NEO4J_HTTP_AUTH="Basic $(printf '%s:%s' "${NEO4J_USER:-neo4j}" "${NEO4J_PASSWORD}" | base64 | tr -d '\r\n')"
   export NEO4J_HTTP_AUTH
 fi
 exec "$@"
 ```
 
-So `docker compose -f docker-compose.rust.yml up -d` works out of the box with bundled Neo4j using only
-`NEO4J_USER` / `NEO4J_PASSWORD`, while an explicit `NEO4J_HTTP_AUTH` (`Basic ...` or `Bearer ...`) always wins.
+With `NEO4J_PASSWORD` provided, compose works with bundled Neo4j out of the box without a separate
+`NEO4J_HTTP_AUTH`, while an explicit `NEO4J_HTTP_AUTH` (`Basic ...` or `Bearer ...`) always wins.
+
+> **Host loopback binding vs. inter-container traffic**: publishing `"127.0.0.1:6379:6379"` restricts
+> **host** port access to processes on the Docker host only. Containers on the Compose network still reach
+> each other directly at `redis:6379`, `neo4j:7687` / `neo4j:7474`, `qdrant:6333` over the internal bridge
+> network (protected by their passwords / API keys, never exposed to the LAN).
 
 > **`.env` tip for native vs. Compose runs**: `env_file: .env` injects `.env` values into containers, which
 > take precedence over `${VAR:-default}` interpolation defaults when non-empty. `.env.example` therefore
 > leaves `QDRANT_URL`, `NEO4J_HTTP_URL`, `NEO4J_URI` and `NEO4J_HTTP_AUTH` commented out (or empty) so Compose
 > containers use `http://qdrant:6333` and `http://neo4j:7474/db/neo4j/tx/commit` rather than `localhost`
-> (which inside a container would refer to the container itself). If you copy `.env` for native host runs,
-> either uncomment the `localhost` URLs only when running natively or pass explicit container overrides.
+> (which inside a container would refer to the container itself). `.env.example` also leaves
+> `AUTH_SECRET_KEY`, `REDIS_PASSWORD`, `NEO4J_PASSWORD` and `QDRANT_API_KEY` as empty placeholders — fill them
+> with `openssl rand` output before starting compose. If you copy `.env` for native host runs, uncomment
+> `localhost` URLs only when running natively (or pass explicit container overrides), and for native Redis
+> runs include the password in `REDIS_URL` (`redis://:<REDIS_PASSWORD>@localhost:6379/0`).
 
 ---
 
@@ -384,72 +432,126 @@ So `docker compose -f docker-compose.rust.yml up -d` works out of the box with b
   - **`POST /api/build` and `/api/jobs/build` require `EMBEDDING_BASE_URL` and `QDRANT_URL`** (return `503` otherwise), because chunks are always indexed into Qdrant alongside SQLite FTS5.
   - Querying an unbuilt tenant returns **400** `"Missing required files: ... Please rebuild the database."`.
   - Graph endpoints that require Neo4j return **503** when `NEO4J_HTTP_URL` is unset; read-only `/graph/health` returns `{configured: false, neo4j_available: false, uri: null, error: "not configured"}`, and `/graph/stats`, `/graph/data`, `/graph/documents`, `/graph/dedup/candidates` return graceful `200` empty payloads with `neo4j_available: false`.
-- Single machine with bundled Neo4j + Qdrant containers (no Redis):
-  - `docker compose -f docker-compose.rust.single.yml up -d --build` (`JOB_BACKEND=local`, `REDIS_URL=""`, `NEO4J_HTTP_URL=http://neo4j:7474/db/neo4j/tx/commit` and `QDRANT_URL=http://qdrant:6333`, automatic `NEO4J_HTTP_AUTH`). Remember to set `LLM_*` and `EMBEDDING_*` to reachable endpoints (e.g. host services via `host.docker.internal`) and `QDRANT_VECTOR_SIZE` to match your embedding model's dimension.
+- Single machine with bundled Neo4j + Qdrant containers (no Redis) via `docker-compose.rust.single.yml`:
+  - `AUTH_SECRET_KEY`, `NEO4J_PASSWORD` and `QDRANT_API_KEY` are **required** (compose fails fast if missing):
 
-### 7.2 Multi-machine / multi-container cluster
-`docker-compose.rust.yml` mirrors `docker-compose.cluster.yml` and adds `qdrant` (since Rust vectors live in Qdrant, not in local FAISS files on `/shared`):
+    ```bash
+    export AUTH_SECRET_KEY="$(openssl rand -hex 32)"
+    export NEO4J_PASSWORD="$(openssl rand -hex 24)"
+    export QDRANT_API_KEY="$(openssl rand -hex 24)"
+    # Or write the same four lines (plus LLM_* / EMBEDDING_* / QDRANT_VECTOR_SIZE) into .env.
+    docker compose -f docker-compose.rust.single.yml up -d --build
+    ```
+
+  - Uses `JOB_BACKEND=local`, `REDIS_URL=""`, `NEO4J_HTTP_URL=http://neo4j:7474/db/neo4j/tx/commit`, `QDRANT_URL=http://qdrant:6333`, `QDRANT_AUTH_MODE=auto` with `QDRANT_API_KEY` matching `QDRANT__SERVICE__API_KEY`, and automatic `NEO4J_HTTP_AUTH`.
+  - Web console is published on **loopback only**: `http://127.0.0.1:8000/` (`ports: ["${BIND_ADDR:-127.0.0.1}:8000:8000"]`); Neo4j `7474`/`7687` and Qdrant `6333` also bind to `127.0.0.1` only. `TENANT_DATA_ROOT=/app/tenant_data` and `AUTH_DB_PATH=/app/tenant_data/auth.db` live on the local named volume `single_tenant_data` (local filesystem — SQLite WAL safe; never back it with NFS/EFS).
+  - Remember to set `LLM_*` and `EMBEDDING_*` to reachable endpoints (e.g. host services via `host.docker.internal`) and `QDRANT_VECTOR_SIZE` to match your embedding model's dimension. Set `BIND_ADDR=0.0.0.0` only behind a reverse proxy / firewall.
+
+### 7.2 Cluster compose (`docker-compose.rust.yml`), secrets, ports, Redis & storage rules
+`docker-compose.rust.yml` mirrors `docker-compose.cluster.yml` and adds `qdrant` (since Rust vectors live in Qdrant, not in local FAISS files on `/shared`).
+
+#### Required secrets (generate locally — never commit real secrets)
+Compose fails fast (`${VAR:?...}`, non-zero exit before starting anything) when any of these is unset or empty:
 
 ```bash
 cp .env.example .env
-# Set in .env (never commit real secrets). NEO4J_HTTP_AUTH is optional for bundled Neo4j
-# because compose derives it from NEO4J_USER / NEO4J_PASSWORD automatically:
-#   AUTH_SECRET_KEY=<strong-random>   (or BYRAG_AUTH_SECRET_KEY)
-#   NEO4J_USER=neo4j
-#   NEO4J_PASSWORD=<strong-password>
+# Fill in .env (or export in your shell):
+#   AUTH_SECRET_KEY=$(openssl rand -hex 32)   # JWT HS256 key shared by EVERY api and worker process
+#   REDIS_PASSWORD=$(openssl rand -hex 24)    # URL-safe hex -> redis://:${REDIS_PASSWORD}@redis:6379/0
+#   NEO4J_PASSWORD=$(openssl rand -hex 24)    # Neo4j password (avoid '/' so NEO4J_AUTH stays unambiguous)
+#   QDRANT_API_KEY=$(openssl rand -hex 24)    # Qdrant QDRANT__SERVICE__API_KEY + client api-key header
 #   LLM_PROVIDER / LLM_BASE_URL / LLM_API_KEY / LLM_MODEL  (or AZURE_OPENAI_* for azure_openai)
-#   EMBEDDING_BASE_URL / EMBEDDING_MODEL / QDRANT_VECTOR_SIZE / RERANK_* / DECISION_*
+#   EMBEDDING_BASE_URL / EMBEDDING_API_KEY / EMBEDDING_MODEL / QDRANT_VECTOR_SIZE / RERANK_* / DECISION_*
+docker compose -f docker-compose.rust.yml config   # verify interpolation (no secrets printed to logs by Rust)
 docker compose -f docker-compose.rust.yml up -d --build --scale api=2 --scale worker=3
 ```
 
-Services started:
-- `redis` (`redis:7-alpine`, AOF `appendonly yes`, `maxmemory 2gb`, `allkeys-lru`, `redis-cli ping` healthcheck, port `6379`, volume `redis_data`).
-- `neo4j` (`neo4j:5.26-community`, `NEO4J_AUTH=${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:-password123}`, heap/pagecache envs, `wget` HTTP healthcheck on `:7474`, ports `7474`/`7687`, volume `neo4j_data`).
-- `qdrant` (`qdrant/qdrant:v1.15.5`, REST `6333`/gRPC `6334`, TCP healthcheck, volume `qdrant_data`). Bundled Qdrant runs without an API key by default.
-- `api` (built from `Dockerfile.rust`, `image: byrag-rust:latest`, `command: ["/usr/local/bin/byrag-rag-server"]`, `ports: ["8000-8009:8000"]`, `NODE_ROLE=api`, `JOB_BACKEND=redis`, `REDIS_URL=redis://redis:6379/0`, `QDRANT_URL=http://qdrant:6333`, `NEO4J_HTTP_URL=http://neo4j:7474/db/neo4j/tx/commit`, `TENANT_DATA_ROOT=/shared/tenant_data`, `AUTH_DB_PATH=/shared/auth/auth.db`, shared volume `shared_data` mounted at `/shared`, `depends_on` healthy `redis`/`neo4j`/`qdrant`).
-- `worker` (same image, `command: ["/usr/local/bin/byrag-worker"]` overriding `CMD`, `NODE_ROLE=worker`, `JOB_BACKEND=${JOB_BACKEND:-redis}`, same `REDIS_URL`, `QDRANT_URL`, Neo4j, `TENANT_DATA_ROOT=/shared/tenant_data`, `AUTH_DB_PATH=/shared/auth/auth.db`, same `shared_data:/shared` volume, `healthcheck: {disable: true}`, `depends_on` healthy `redis`/`neo4j`/`qdrant`). Scale with `--scale worker=M`. Put a load balancer in front of API ports `8000..8009` when scaling `api`.
+Why `AUTH_SECRET_KEY` is mandatory here: `config.rs` treats `BYRAG_AUTH_SECRET_KEY` / `AUTH_SECRET_KEY` as optional
+and otherwise generates a **random per-process secret**. With `--scale api=2`, replica A would sign a token that
+replica B rejects with **401 Unauthorized**. Cluster compose requires `AUTH_SECRET_KEY` and injects the exact
+same value into every `api` and `worker` container. (It deliberately does not set `BYRAG_AUTH_SECRET_KEY`, so
+setting `BYRAG_AUTH_SECRET_KEY` explicitly in `.env` via `env_file` still takes precedence as `config.rs` documents.)
 
-**Deploying workers on separate physical machines (outside Compose):**
-1. Mount the same shared filesystem (`TENANT_DATA_ROOT`, and `AUTH_DB_PATH` on shared storage or replicated consistently) at the **same paths** on API and worker machines, and set the same `AUTH_SECRET_KEY`.
-2. Run:
-   ```bash
-   JOB_BACKEND=redis REDIS_URL=redis://<redis-host>:6379/0 \
-   TENANT_DATA_ROOT=/mnt/shared/tenant_data \
-   AUTH_DB_PATH=/mnt/shared/auth/auth.db \
-   AUTH_SECRET_KEY="$AUTH_SECRET_KEY" \
-   QDRANT_URL=http://<qdrant-host>:6333 \
-   NEO4J_HTTP_URL=http://<neo4j-host>:7474/db/neo4j/tx/commit \
-   NEO4J_HTTP_AUTH="Basic $(printf '%s:%s' 'neo4j' '<password>' | base64)" \
-   NEO4J_URI=bolt://<neo4j-host>:7687 \
-   ./rust/target/release/byrag-worker
-   ```
-3. Alternatively run workers in containers with an NFS volume:
-   ```bash
-   docker run -d --name byrag-worker-1 --restart unless-stopped --no-healthcheck \
-     -e JOB_BACKEND=redis -e REDIS_URL=redis://<redis-host>:6379/0 \
-     -e TENANT_DATA_ROOT=/shared/tenant_data \
-     -e AUTH_DB_PATH=/shared/auth/auth.db \
-     -e AUTH_SECRET_KEY="$AUTH_SECRET_KEY" \
-     -e NEO4J_HTTP_URL=http://<neo4j-host>:7474/db/neo4j/tx/commit \
-     -e NEO4J_HTTP_AUTH="$NEO4J_HTTP_AUTH" \
-     -e NEO4J_URI=bolt://<neo4j-host>:7687 \
-     -e QDRANT_URL=http://<qdrant-host>:6333 \
-     --mount type=nfs,src=nfs.example:/export/byrag,dst=/shared \
-     byrag-rust:latest /usr/local/bin/byrag-worker
-   ```
+#### Services started & host port exposure
+- `redis` (`redis:7-alpine`, AOF `--appendonly yes`, `--requirepass ${REDIS_PASSWORD}`, `--maxmemory ${REDIS_MAXMEMORY:-2gb}`, **`--maxmemory-policy volatile-lru`**, password-protected `CMD-SHELL` healthcheck `REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -q PONG`, host port `127.0.0.1:6379:6379`, local volume `redis_data`).
+  - **`volatile-lru` rationale**: it evicts **only keys that have a TTL set**. Queue lists (`byrag:jobs:queue`, `byrag:jobs:tenant:<tid>`) and corpus version counters (`byrag:ver:*`) have **no TTL** and are therefore **never evicted**, even under memory pressure. Among TTL'd keys, L2 query cache (300s) and worker heartbeats (20s) expire far sooner than job records (`byrag:jobs:state:*`, 86400s). Never switch this back to `allkeys-lru`, which would evict queue lists and silently drop jobs. Size `REDIS_MAXMEMORY` well above peak cache + active job-state data.
+  - **`REDIS_PASSWORD` format**: keep it URL-safe hex/alphanumeric (`openssl rand -hex 24`) because it is interpolated directly into `redis://:${REDIS_PASSWORD}@redis:6379/0` without percent-encoding.
+- `neo4j` (`neo4j:5.26-community`, `NEO4J_AUTH=${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD}` — `NEO4J_PASSWORD` required, no `password123` default, heap/pagecache envs, `wget` HTTP healthcheck on `:7474`, host ports `127.0.0.1:7474:7474` and `127.0.0.1:7687:7687`, volume `neo4j_data`).
+- `qdrant` (`qdrant/qdrant:v1.15.5`, REST `127.0.0.1:6333:6333` / gRPC `127.0.0.1:6334:6334`, `QDRANT__SERVICE__API_KEY=${QDRANT_API_KEY}` required, TCP healthcheck, volume `qdrant_data`). Bundled Qdrant **requires** `api-key` auth; `api`/`worker` get the same `QDRANT_API_KEY` and `QDRANT_AUTH_MODE=auto` (`api-key` header for `http://qdrant:6333`).
+- `api` (built from `Dockerfile.rust`, `image: byrag-rust:latest`, `command: ["/usr/local/bin/byrag-rag-server"]`, `ports: ["${BIND_ADDR:-127.0.0.1}:8000-8009:8000"]`, `NODE_ROLE=api`, `JOB_BACKEND=redis`, `AUTH_SECRET_KEY` required, `REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0`, `QDRANT_URL=http://qdrant:6333`, `QDRANT_API_KEY`, `NEO4J_HTTP_URL=http://neo4j:7474/db/neo4j/tx/commit`, `TENANT_DATA_ROOT=/shared/tenant_data`, `AUTH_DB_PATH=/shared/auth/auth.db`, **local** volume `shared_data` mounted at `/shared`, `depends_on` healthy `redis`/`neo4j`/`qdrant`).
+- `worker` (same image, `command: ["/usr/local/bin/byrag-worker"]` overriding `CMD`, `NODE_ROLE=worker`, `JOB_BACKEND=${JOB_BACKEND:-redis}`, same `AUTH_SECRET_KEY`, `REDIS_URL` with password, `QDRANT_URL`/`QDRANT_API_KEY`, Neo4j, `TENANT_DATA_ROOT=/shared/tenant_data`, `AUTH_DB_PATH=/shared/auth/auth.db`, same `shared_data:/shared` volume, `healthcheck: {disable: true}`, `depends_on` healthy `redis`/`neo4j`/`qdrant`). Scale with `--scale worker=M`.
+
+#### Network exposure & public access
+- All published host ports bind to **127.0.0.1 (loopback only)** by default — Redis, Neo4j, Qdrant and API ports
+  are not reachable from other machines on the network. Inter-container traffic uses Docker's internal
+  bridge network (`redis:6379`, `neo4j:7687`, `qdrant:6333`) and is unaffected.
+- To expose `api` publicly: set `BIND_ADDR` (e.g. `BIND_ADDR=0.0.0.0`) **only** together with a firewall and an
+  authenticating TLS reverse proxy (Caddy/Nginx) load-balancing to `127.0.0.1:8000`..`8009` — **never expose
+  Redis/Neo4j/Qdrant ports to the internet**.
+
+#### SQLite WAL vs. shared/network filesystems — single host vs. multi-host
+- **Single Docker host (`--scale api=N`, `--scale worker=M` on one machine)**:
+  - `shared_data` is a **local Docker named volume** on the host's local filesystem (`/var/lib/docker/volumes/...`), **not** NFS. SQLite WAL (`corpus.sqlite`, `auth.db`) uses local `mmap` + POSIX locks and works on this volume.
+  - Compose never configures NFS/EFS `driver_opts` on `shared_data` by default. Do not convert `shared_data` into an NFS/EFS/CIFS volume.
+- **Multi-host clusters — do NOT put `/shared` (`corpus.sqlite` or `auth.db`) on NFS/EFS in WAL mode**:
+  - `corpus.rs` and `auth/mod.rs` hardcode `PRAGMA journal_mode = WAL` and cache open SQLite handles per process.
+    WAL shared-memory (`-shm` `mmap`) is not coherent over network filesystems, and cross-host POSIX locks are
+    unreliable → corruption / `SQLITE_IOERR`. Multi-host `byrag-worker` processes also write `corpus.sqlite`
+    directly under `TENANT_DATA_ROOT` and read staged upload paths (`.job_staging/...`) from that same filesystem.
+  - Supported options:
+    1. **Option A — single-host Compose cluster (recommended & fully supported as shipped)**: run
+       `docker-compose.rust.yml` with `--scale api=N --scale worker=M` on **one Docker host** using the default
+       **local** `shared_data` named volume. Local filesystem WAL works across processes on one host; all
+       replicas share `AUTH_SECRET_KEY`, Qdrant (vectors) and Redis (cache + `byrag:ver:*` + job queue). Put a
+       local load balancer (Caddy/Nginx) on `127.0.0.1:8000..8009`.
+    2. **Option B — single `api` state owner per host + sticky routing (multi-host with local SQLite)**:
+       on each host run `api` (and any colocated workers using `JOB_BACKEND=local`, or workers sharing only that
+       host's local disk via a local bind mount) against **that host's local disk** for `TENANT_DATA_ROOT` and
+       `AUTH_DB_PATH` (never NFS/EFS), while all hosts share external **Qdrant** (`QDRANT_URL`/`QDRANT_API_KEY`),
+       **Neo4j**, and optionally **Redis L2 cache / `corpus_version`** (`REDIS_URL=redis://:<REDIS_PASSWORD>@<redis-host>:6379/0`).
+       **Limitations to accept explicitly**:
+       - `auth.db` is per-host local: either provision users on every serving host or pin user sessions to one
+         host (otherwise logins fail on a host whose `auth.db` lacks the user). `AUTH_SECRET_KEY` is still shared.
+       - `corpus.sqlite` (FTS5 text/BM25) and `.job_staging` are per-host local: route a given `tenant_id` to the
+         host that owns its corpus (sticky routing by tenant), or rebuild the tenant on each serving host.
+         Do **not** use shared Redis job queues across hosts with separate local disks unless job staging files
+         are placed on storage the executing worker can read locally — otherwise a remote worker cannot see
+         `saved_paths` staged on the API host's local disk. (Use `JOB_BACKEND=local` on each host, or run a single
+         shared worker pool on the host holding `TENANT_DATA_ROOT`.)
+    3. **Option C — non-WAL rollback journal on a shared filesystem (requires source change, not default)**:
+       `PRAGMA journal_mode = DELETE` avoids `-shm` `mmap`, but **both `corpus.rs` and `auth/mod.rs` hardcode `WAL`**
+       and do not read an env override. Switching to `DELETE` requires patching `corpus.rs`/`auth/mod.rs` (not
+       owned by deployment compose) and still depends on your NFS/EFS implementation honoring POSIX advisory
+       locks correctly. Never assume NFS WAL is safe just because a mount "supports locking".
+
+  - If you run standalone workers **outside Compose** on the **same machine** (accessing the same local Docker volume or host directory via bind mount — never NFS for SQLite WAL):
+    ```bash
+    JOB_BACKEND=redis     REDIS_URL="redis://:${REDIS_PASSWORD}@127.0.0.1:6379/0"     TENANT_DATA_ROOT=/var/lib/docker/volumes/<project>_shared_data/_data/tenant_data     AUTH_DB_PATH=/var/lib/docker/volumes/<project>_shared_data/_data/auth/auth.db     AUTH_SECRET_KEY="$AUTH_SECRET_KEY"     QDRANT_URL="http://127.0.0.1:6333"     QDRANT_API_KEY="$QDRANT_API_KEY"     NEO4J_HTTP_URL="http://127.0.0.1:7474/db/neo4j/tx/commit"     NEO4J_HTTP_AUTH="Basic $(printf '%s:%s' "${NEO4J_USER:-neo4j}" "$NEO4J_PASSWORD" | base64)"     NEO4J_URI="bolt://127.0.0.1:7687"     ./rust/target/release/byrag-worker
+    ```
+    (These host port URLs work because compose publishes `127.0.0.1:6379`, `127.0.0.1:6333`, `127.0.0.1:7474` and `127.0.0.1:7687` on the host loopback interface. On Docker Desktop for Mac/Windows, mounting `/var/lib/docker/...` from the host OS is not direct — run workers in containers on the same Compose network instead.)
 
 **Permissions on named volumes:** `Dockerfile.rust` creates user `byrag` (uid/gid `10001`) and
 pre-creates `/shared/tenant_data`, `/shared/auth`, `/app/tenant_data` owned by `byrag:byrag`, so
-fresh Docker named volumes inherit writable ownership (also mount paths you create yourself only
-under pre-chowned paths, or pre-chown them). If you mount an **existing** host directory or
-pre-populated root-owned volume at `/shared` and get permission errors, either
-`chown -R 10001:10001 <host-dir>` on the host or run a one-off:
+fresh Docker named volumes inherit writable ownership. If you mount an **existing** host directory
+(pre-populated root-owned local directory — local filesystem, not NFS) at `/shared` and get permission errors,
+run `chown -R 10001:10001 <host-dir>` on the host or a one-off:
 `docker compose -f docker-compose.rust.yml run --rm --user root api chown -R byrag:byrag /shared`.
 
 ### 7.3 Health & verification
 - Container healthcheck (built into `Dockerfile.rust`):
   `curl -fsS http://127.0.0.1:8000/api/health` every 30s (timeout 5s, 3 retries).
   > **Compose worker healthcheck note**: a worker container doesn't listen on port 8000, so `worker` in `docker-compose.rust.yml` explicitly sets `healthcheck: {disable: true}`; worker liveness is published via Redis heartbeats (`byrag:workers:hb:<NODE_ID>`, 20s TTL) and `/api/cluster/status`. If you run standalone `docker run` workers without compose, pass `--no-healthcheck` (or `--entrypoint` / `--health-cmd=none`).
+- Quick local checks from the Docker host (ports are on loopback):
+  ```bash
+  curl -fsS http://127.0.0.1:8000/api/health
+  # Login and inspect cluster status (Decision model label honors DECISION_MODEL env):
+  TOKEN=$(curl -fsS -X POST http://127.0.0.1:8000/api/auth/token     -H 'Content-Type: application/x-www-form-urlencoded'     --data 'username=<user>&password=<pass>' | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+  curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8000/api/cluster/status
+  # Redis healthcheck & auth check inside the container network:
+  docker compose -f docker-compose.rust.yml exec redis sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli ping'
+  docker compose -f docker-compose.rust.yml exec redis sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli config get maxmemory-policy'
+  # Expected: volatile-lru
+  ```
 - Smoke test without Docker: `scripts/rust-smoke.sh` (see §8).
 
 ---

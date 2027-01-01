@@ -1,43 +1,69 @@
 # Multi-Node Cluster Deployment for BY_RAG_V2 (Rust implementation).
 #
 # Architecture:
-#   Client -> API Nodes (N stateless `byrag-rag-server` replicas, scale via --scale api=N)
+#   Client -> API Nodes (N `byrag-rag-server` replicas, scale via --scale api=N)
 #          -> Redis (L2 Query/Embedding Cache + Corpus Versioning + Job Queue)
-#          -> Qdrant (shared document & question vector collections)
+#          -> Qdrant (shared document & question vector collections, API-key protected)
 #          -> Worker Nodes (M dedicated `byrag-worker` replicas, scale via --scale worker=M)
-#          -> Shared Storage Volume (`/shared`, or NFS/EFS across machines) + Neo4j Graph DB
+#          -> Local Docker volume `/shared` (SQLite WAL corpus + staged uploads + auth.db) + Neo4j
 #
 # Prerequisites (.env in this directory or exported shell environment):
 #   cp .env.example .env
-#   # Fill LLM_* / EMBEDDING_* / RERANK_* / DECISION_* endpoints and keys, and set:
-#   #   NEO4J_PASSWORD=<your-neo4j-password>
-#   #   AUTH_SECRET_KEY=<random-secret> (or BYRAG_AUTH_SECRET_KEY)
+#   # Required strong secrets (NO weak defaults — compose fails fast if missing):
+#   #   AUTH_SECRET_KEY=$(openssl rand -hex 32)     # shared JWT HS256 key on ALL api/worker replicas
+#   #   REDIS_PASSWORD=$(openssl rand -hex 24)      # URL-safe hex (no percent-encoding needed)
+#   #   NEO4J_PASSWORD=$(openssl rand -hex 24)      # strong Neo4j password (avoid '/' for NEO4J_AUTH)
+#   #   QDRANT_API_KEY=$(openssl rand -hex 24)      # Qdrant api-key header secret
+#   # Also fill LLM_* / EMBEDDING_* / RERANK_* / DECISION_* endpoints and keys.
 #
 # Usage:
 #   docker compose -f docker-compose.rust.yml up -d --build --scale api=2 --scale worker=3
 #
-# Notes:
-#   - Web console of first API replica: http://localhost:8000/ (ports 8000-8009 mapped).
-#     Put Caddy/Nginx in front of 8000..8009 as a load balancer when scaling api=N.
-#   - Staged uploads and corpora live on the shared `shared_data` volume mounted at `/shared`
-#     so any worker replica can read jobs submitted by any API replica. Across physical
-#     machines, point `shared_data` to NFS/EFS or sync `/shared` between hosts.
-#   - Neo4j `NEO4J_HTTP_AUTH` is sent verbatim by Rust in the `Authorization` header.
-#     When `NEO4J_HTTP_AUTH` is unset/empty, the entrypoint below derives
-#     `Basic base64(${NEO4J_USER:-neo4j}:${NEO4J_PASSWORD:-password123})` so it matches
-#     the bundled `neo4j` service (`NEO4J_AUTH`) automatically. Set `NEO4J_HTTP_AUTH`
-#     explicitly (e.g. `Basic ...` or `Bearer ...`) to override for an external Neo4j.
+# Security & storage notes:
+#   - Host ports bind to loopback (127.0.0.1) by default: API on ${BIND_ADDR:-127.0.0.1}:8000-8009,
+#     Redis 6379, Neo4j 7474/7687, Qdrant 6333/6334. Set BIND_ADDR=0.0.0.0 ONLY behind a trusted
+#     reverse proxy/firewall (never expose Redis/Neo4j/Qdrant to the public internet).
+#     Inter-container traffic uses the internal Docker network (redis:6379, neo4j:7687, qdrant:6333).
+#   - `AUTH_SECRET_KEY` is REQUIRED so every API replica signs and verifies the same JWTs.
+#     Without it Rust generates a random per-process secret, causing cross-replica 401s under `--scale api=N`.
+#   - Redis uses `--maxmemory-policy volatile-lru` (NOT allkeys-lru) and `--requirepass`:
+#     only keys WITH a TTL are eviction candidates. The job queue list (`byrag:jobs:queue`),
+#     corpus versions (`byrag:ver:*`) and per-tenant job index sets have NO TTL and are NEVER evicted.
+#     TTL'd keys are L2 cache entries (QUERY_CACHE_TTL_SECS=300s), job states (86400s TTL — 24h)
+#     and worker heartbeats (20s TTL). Size `REDIS_MAXMEMORY` (default 2gb) comfortably above peak
+#     TTL'd working set so job state/heartbeat keys are not pressured. `--appendonly yes` persists AOF.
+#   - DO NOT put `/shared` (`TENANT_DATA_ROOT` `corpus.sqlite` and `AUTH_DB_PATH` `auth.db`, both in
+#     SQLite WAL mode) on NFS / EFS / SMB / network filesystems: WAL shared-memory (`-shm` mmap) and
+#     byte-range locks are unreliable on network filesystems and cause corruption or I/O errors.
+#     `shared_data` is a LOCAL named Docker volume (local host filesystem — WAL-safe on ONE Docker host).
+#     Multi-host clusters must NOT share WAL SQLite across machines: see docs/RUST_PARITY.md §7.2.
 
 services:
   redis:
     image: redis:7-alpine
-    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "2gb", "--maxmemory-policy", "allkeys-lru"]
+    # volatile-lru evicts ONLY keys that have a TTL set (short-TTL L2 cache entries first);
+    # non-TTL persistent keys (job queue list byrag:jobs:queue, byrag:ver:* corpus versions) are never evicted.
+    # Keep maxmemory sized above peak TTL'd cache + job-state footprint (REDIS_MAXMEMORY, default 2gb).
+    command:
+      - redis-server
+      - "--appendonly"
+      - "yes"
+      - "--requirepass"
+      - "${REDIS_PASSWORD:?Set REDIS_PASSWORD (URL-safe hex, e.g. openssl rand -hex 24)}"
+      - "--maxmemory"
+      - "${REDIS_MAXMEMORY:-2gb}"
+      - "--maxmemory-policy"
+      - "volatile-lru"
+    environment:
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?Set REDIS_PASSWORD (URL-safe hex, e.g. openssl rand -hex 24)}
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      # CMD-SHELL so $$REDIS_PASSWORD expands to the container's REDIS_PASSWORD env var;
+      # pipe to grep -q PONG because `redis-cli ping` exits 0 even on NOAUTH.
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -45,10 +71,10 @@ services:
   neo4j:
     image: neo4j:5.26-community
     ports:
-      - "7474:7474"
-      - "7687:7687"
+      - "127.0.0.1:7474:7474"
+      - "127.0.0.1:7687:7687"
     environment:
-      - NEO4J_AUTH=${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:-password123}
+      - NEO4J_AUTH=${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:?Set NEO4J_PASSWORD (strong password)}
       - NEO4J_server_memory_heap_initial__size=${NEO4J_HEAP_INITIAL:-1G}
       - NEO4J_server_memory_heap_max__size=${NEO4J_HEAP_MAX:-4G}
       - NEO4J_server_memory_pagecache_size=${NEO4J_PAGECACHE:-2G}
@@ -63,12 +89,14 @@ services:
   qdrant:
     image: qdrant/qdrant:v1.15.5
     ports:
-      - "6333:6333"
-      - "6334:6334"
+      - "127.0.0.1:6333:6333"
+      - "127.0.0.1:6334:6334"
+    environment:
+      - QDRANT__SERVICE__API_KEY=${QDRANT_API_KEY:?Set QDRANT_API_KEY (e.g. openssl rand -hex 24)}
     volumes:
       - qdrant_data:/qdrant/storage
     healthcheck:
-      # qdrant image has no curl/wget; bash /dev/tcp probes the REST port.
+      # qdrant image has no curl/wget; bash /dev/tcp probes the REST port (listening regardless of api-key auth).
       test: ["CMD-SHELL", "bash -c ': > /dev/tcp/127.0.0.1/6333'"]
       interval: 5s
       timeout: 3s
@@ -84,7 +112,7 @@ services:
       - -c
       - |
         if [ -z "$${NEO4J_HTTP_AUTH:-}" ]; then
-          NEO4J_HTTP_AUTH="Basic $$(printf '%s:%s' "$${NEO4J_USER:-neo4j}" "$${NEO4J_PASSWORD:-password123}" | base64 | tr -d '\r\n')"
+          NEO4J_HTTP_AUTH="Basic $$(printf '%s:%s' "$${NEO4J_USER:-neo4j}" "$${NEO4J_PASSWORD}" | base64 | tr -d '\r\n')"
           export NEO4J_HTTP_AUTH
         fi
         exec "$$@"
@@ -98,16 +126,17 @@ services:
       - BYRAG_BIND=0.0.0.0:8000
       - PORT=8000
       - BYRAG_STATIC_DIR=/app/static
-      - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
+      - AUTH_SECRET_KEY=${AUTH_SECRET_KEY:?Set AUTH_SECRET_KEY (32+ random bytes, e.g. openssl rand -hex 32) so all API replicas share one JWT signing key}
+      - REDIS_URL=${REDIS_URL:-redis://:${REDIS_PASSWORD}@redis:6379/0}
       - JOB_BACKEND=${JOB_BACKEND:-redis}
       - QDRANT_URL=${QDRANT_URL:-http://qdrant:6333}
-      - QDRANT_API_KEY=${QDRANT_API_KEY:-}
+      - QDRANT_API_KEY=${QDRANT_API_KEY:?Set QDRANT_API_KEY (e.g. openssl rand -hex 24)}
       - QDRANT_AUTH_MODE=${QDRANT_AUTH_MODE:-auto}
       - QDRANT_DOCUMENTS_COLLECTION=${QDRANT_DOCUMENTS_COLLECTION:-byrag_documents}
       - QDRANT_QUESTIONS_COLLECTION=${QDRANT_QUESTIONS_COLLECTION:-byrag_questions}
       - QDRANT_VECTOR_SIZE=${QDRANT_VECTOR_SIZE:-1024}
       - NEO4J_USER=${NEO4J_USER:-neo4j}
-      - NEO4J_PASSWORD=${NEO4J_PASSWORD:-password123}
+      - NEO4J_PASSWORD=${NEO4J_PASSWORD:?Set NEO4J_PASSWORD (strong password)}
       - NEO4J_URI=${NEO4J_URI:-bolt://neo4j:7687}
       - NEO4J_HTTP_URL=${NEO4J_HTTP_URL:-http://neo4j:7474/db/neo4j/tx/commit}
       - NEO4J_HTTP_AUTH=${NEO4J_HTTP_AUTH:-}
@@ -116,8 +145,9 @@ services:
       - EMBEDDING_BATCH_SIZE=${EMBEDDING_BATCH_SIZE:-64}
       - EMBEDDING_MAX_WORKERS=${EMBEDDING_MAX_WORKERS:-4}
     ports:
-      - "8000-8009:8000"
+      - "${BIND_ADDR:-127.0.0.1}:8000-8009:8000"
     volumes:
+      # Local named volume on the Docker host's local filesystem (NOT NFS/EFS — WAL SQLite unsafe there).
       - shared_data:/shared
     depends_on:
       redis:
@@ -137,7 +167,7 @@ services:
       - -c
       - |
         if [ -z "$${NEO4J_HTTP_AUTH:-}" ]; then
-          NEO4J_HTTP_AUTH="Basic $$(printf '%s:%s' "$${NEO4J_USER:-neo4j}" "$${NEO4J_PASSWORD:-password123}" | base64 | tr -d '\r\n')"
+          NEO4J_HTTP_AUTH="Basic $$(printf '%s:%s' "$${NEO4J_USER:-neo4j}" "$${NEO4J_PASSWORD}" | base64 | tr -d '\r\n')"
           export NEO4J_HTTP_AUTH
         fi
         exec "$$@"
@@ -149,15 +179,16 @@ services:
     environment:
       - NODE_ROLE=worker
       - JOB_BACKEND=${JOB_BACKEND:-redis}
-      - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
+      - AUTH_SECRET_KEY=${AUTH_SECRET_KEY:?Set AUTH_SECRET_KEY (32+ random bytes, e.g. openssl rand -hex 32) so all API replicas share one JWT signing key}
+      - REDIS_URL=${REDIS_URL:-redis://:${REDIS_PASSWORD}@redis:6379/0}
       - QDRANT_URL=${QDRANT_URL:-http://qdrant:6333}
-      - QDRANT_API_KEY=${QDRANT_API_KEY:-}
+      - QDRANT_API_KEY=${QDRANT_API_KEY:?Set QDRANT_API_KEY (e.g. openssl rand -hex 24)}
       - QDRANT_AUTH_MODE=${QDRANT_AUTH_MODE:-auto}
       - QDRANT_DOCUMENTS_COLLECTION=${QDRANT_DOCUMENTS_COLLECTION:-byrag_documents}
       - QDRANT_QUESTIONS_COLLECTION=${QDRANT_QUESTIONS_COLLECTION:-byrag_questions}
       - QDRANT_VECTOR_SIZE=${QDRANT_VECTOR_SIZE:-1024}
       - NEO4J_USER=${NEO4J_USER:-neo4j}
-      - NEO4J_PASSWORD=${NEO4J_PASSWORD:-password123}
+      - NEO4J_PASSWORD=${NEO4J_PASSWORD:?Set NEO4J_PASSWORD (strong password)}
       - NEO4J_URI=${NEO4J_URI:-bolt://neo4j:7687}
       - NEO4J_HTTP_URL=${NEO4J_HTTP_URL:-http://neo4j:7474/db/neo4j/tx/commit}
       - NEO4J_HTTP_AUTH=${NEO4J_HTTP_AUTH:-}
@@ -181,6 +212,8 @@ services:
       qdrant:
         condition: service_healthy
 
+# All volumes below are local Docker named volumes backed by the host's local filesystem
+# (WAL-safe on a single Docker host). Do NOT convert shared_data to an NFS/EFS driver_opts volume.
 volumes:
   redis_data:
   neo4j_data:
