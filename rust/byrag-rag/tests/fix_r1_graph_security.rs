@@ -983,11 +983,8 @@ fn unreachable_upstream() -> MockUpstream {
 async fn m1_parse_python_chunk_sizes_over_20_returns_422_via_endpoint_and_hooks() {
     let env = start_env(vec![]).await;
 
-    // Endpoint `/api/build-url` with 21 distinct chunk sizes -> 422 (before any fetch).
-    let sizes_21 = (1..=21)
-        .map(|n| (n * 10).to_string())
-        .collect::<Vec<_>>()
-        .join(",");
+    // Endpoint `/api/build-url` with 4 distinct chunk sizes (PR #2 cap = 3) -> 422 (before any fetch).
+    let sizes_21 = "100,200,300,400".to_string();
     let (status, body, _) = send(
         &env.router,
         "POST",
@@ -1000,9 +997,9 @@ async fn m1_parse_python_chunk_sizes_over_20_returns_422_via_endpoint_and_hooks(
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert!(body["detail"].as_str().unwrap_or("").contains("20"));
+    assert!(body["detail"].as_str().unwrap_or("").contains("3"));
 
-    // Direct `build_url_with_hooks` also returns 422 for both >20 valid sizes and >20 mixed sizes.
+    // Direct `build_url_with_hooks` also returns 422 for >3 valid sizes and mixed invalid sizes.
     let mixed: Vec<String> = (1..=21).map(|n| format!("{}", n * 10)).collect();
     let mixed_str = format!("{},abc", mixed.join(","));
     let fetcher: byrag_rag::url_fetch::FetchFn =

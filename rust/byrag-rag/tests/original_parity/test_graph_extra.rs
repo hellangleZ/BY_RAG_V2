@@ -445,8 +445,8 @@ async fn test_jina_reranker_and_nemotron_decision() {
 
     let text_a = "QuantumBananaAlpha fruit salad with irrelevant filler words here.";
     let text_b = "QuantumBananaAlpha exact query exact query match exact keyword.";
-    let b1 = app.multipart("POST", "/api/build", Some(&token), &[("chunk_sizes", "60"), ("use_bm25", "true")], &[("files", "a.txt", text_a.as_bytes())]).await;
-    let b2 = app.multipart("POST", "/api/build", Some(&token), &[("chunk_sizes", "60"), ("use_bm25", "true")], &[("files", "b.txt", text_b.as_bytes())]).await;
+    let b1 = app.multipart("POST", "/api/build", Some(&token), &[("chunk_sizes", "100"), ("use_bm25", "true")], &[("files", "a.txt", text_a.as_bytes())]).await;
+    let b2 = app.multipart("POST", "/api/build", Some(&token), &[("chunk_sizes", "100"), ("use_bm25", "true")], &[("files", "b.txt", text_b.as_bytes())]).await;
     assert_eq!(b1.status, 200, "{}", b1.text());
     assert_eq!(b2.status, 200, "{}", b2.text());
 

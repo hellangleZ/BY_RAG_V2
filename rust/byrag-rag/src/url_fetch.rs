@@ -565,6 +565,11 @@ pub(crate) fn url_slug(title: &str) -> String {
 /// Parse chunk sizes the way Python endpoints do (positive integers separated by commas).
 /// Returns `No valid chunk_sizes provided.` when none are valid, matching Python `api.py`.
 pub(crate) fn parse_python_chunk_sizes(raw: &str) -> ApiResult<Vec<usize>> {
+    if raw.chars().count() > 64 {
+        return Err(ApiError::unprocessable(
+            "chunk_sizes must be at most 64 characters.",
+        ));
+    }
     crate::chunking::parse_chunk_sizes(raw)
 }
 
