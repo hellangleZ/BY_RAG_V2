@@ -100,7 +100,9 @@ async fn tools_list_returns_the_fourteen_tools_with_valid_schemas() {
             ) || (spec.get("oneOf").is_some()
                 && name == "rag_build"
                 && argument == "chunk_sizes")
-                || (kind.is_none() && name == "memory_write" && argument == "value");
+                || (kind.is_none()
+                    && name == "memory_write"
+                    && (argument == "value" || argument == "data"));
             assert!(typed, "{name}.{argument} has no type: {spec}");
             assert!(
                 spec["description"].as_str().is_some_and(|d| !d.is_empty()),
@@ -165,9 +167,10 @@ async fn the_listing_matches_the_documented_bounds() {
     assert_eq!(schema("memory_delete")["required"], json!([]));
     assert_eq!(schema("memory_stats")["required"], json!([]));
     assert_eq!(schema("memory_search")["required"], json!(["query"]));
+    assert_eq!(schema("memory_write")["required"], json!(["tier"]));
     assert_eq!(
-        schema("memory_write")["required"],
-        json!(["tier", "content"])
+        schema("memory_write")["properties"]["tier"]["enum"],
+        json!(["preferences", "semantic", "stm"])
     );
     assert_eq!(schema("graph_path")["required"], json!(["from", "to"]));
     assert_eq!(schema("graph_neighbors")["required"], json!(["name"]));
@@ -269,10 +272,10 @@ async fn every_memory_tool_accepts_optional_actor_arguments() {
     let rag = Mock::start(&[]).await;
     let server = server(common::config(&memory, &rag));
 
-    // The AMF required sets, strict union with kahawai.
+    // Required sets (`memory_write` accepts `content` or `data`, so only `tier` is schema-required).
     let required: &[(&str, &[&str])] = &[
         ("memory_context", &["query"]),
-        ("memory_write", &["tier", "content"]),
+        ("memory_write", &["tier"]),
         ("memory_search", &["query"]),
         ("memory_read", &["tier"]),
         ("memory_get", &["path"]),

@@ -31,10 +31,9 @@ fn retrieve_reply() -> Reply {
             { "name": "preferences", "kind": "read", "ok": true, "data": { "lang": "zh" } },
             { "name": "stm", "kind": "read", "ok": true, "data": [{ "content": "hi" }] },
             { "name": "semantic", "kind": "search", "ok": true,
-              "data": { "hits": [{ "snippet": "a fact", "path": "memory/x.md", "line": 3 }] } },
-            { "name": "graph", "kind": "search", "ok": true, "data": { "hits": [] } }
+              "data": { "hits": [{ "snippet": "a fact", "path": "memory/x.md", "line": 3 }] } }
         ],
-        "backend_calls": 4
+        "backend_calls": 3
     }))
 }
 // --- memory tools -----------------------------------------------------------
@@ -57,9 +56,8 @@ async fn memory_context_posts_the_standard_lanes_to_retrieve() {
         text_of(&response),
         "# Memory context\n\
          \n## preferences\n- lang: zh\n\
-         \n## stm\n- {\"content\":\"hi\"}\n\
-         \n## semantic\n- a fact (memory/x.md:3)\n\
-         \n## graph\n(no hits)\n"
+         \n## stm\n- hi\n\
+         \n## semantic\n- a fact (memory/x.md:3)\n"
     );
 
     let request = memory.only();
@@ -76,8 +74,7 @@ async fn memory_context_posts_the_standard_lanes_to_retrieve() {
             "queries": [
                 { "name": "preferences", "kind": "read", "tier": "preferences", "limit": 50, "user_id": ACTOR },
                 { "name": "stm", "kind": "read", "tier": "stm", "conversation_id": "c1", "limit": 2 },
-                { "name": "semantic", "kind": "search", "query": "rust", "top_k": 5, "tiers": ["semantic"] },
-                { "name": "graph", "kind": "search", "query": "rust", "top_k": 5, "tiers": ["graph"] }
+                { "name": "semantic", "kind": "search", "query": "rust", "top_k": 5, "tiers": ["semantic"] }
             ]
         })
     );
@@ -287,7 +284,7 @@ async fn retrieve_mode_actor_override_reaches_the_envelope() {
                 "actor_user_id": "dave",
                 "actor_role": "service",
                 "top_k": 99,
-                "tiers": ["wm"]
+                "tiers": ["semantic"]
             }),
         ),
     )
@@ -322,13 +319,10 @@ async fn memory_write_maps_every_argument_and_folds_the_selectors_into_metadata(
             json!({
                 "tier": "preferences",
                 "content": "body",
+                "data": {"key": "lang", "value": "zh"},
                 "key": "lang",
                 "value": "zh",
-                "subject": "s",
-                "relation": "r",
-                "obj": "o",
                 "conversation_id": "c1",
-                "task_id": "t1",
                 "scope": "user",
                 "metadata": { "source": "test" },
                 "user_id": "bob"
@@ -348,24 +342,17 @@ async fn memory_write_maps_every_argument_and_folds_the_selectors_into_metadata(
         json!({
             "tier": "preferences",
             "content": "body",
+            "data": {"key": "lang", "value": "zh"},
             "key": "lang",
             "value": "zh",
-            "subject": "s",
-            "relation": "r",
-            "obj": "o",
             "conversation_id": "c1",
-            "task_id": "t1",
             "scope": "user",
             "user_id": "bob",
             "metadata": {
                 "source": "test",
                 "key": "lang",
                 "value": "zh",
-                "subject": "s",
-                "relation": "r",
-                "obj": "o",
-                "conversation_id": "c1",
-                "task_id": "t1"
+                "conversation_id": "c1"
             },
             "tenant_id": TENANT,
             "workspace_id": WORKSPACE,
@@ -393,7 +380,7 @@ async fn memory_write_lets_explicit_metadata_win_over_the_folded_fields() {
 }
 
 #[tokio::test]
-async fn memory_search_forwards_conversation_task_and_actor_arguments() {
+async fn memory_search_forwards_actor_arguments_and_relationship_filters() {
     let (memory, _rag, server) = harness(&[(
         "POST /v1/memory/search",
         Reply::success(json!({ "hits": [] })),
@@ -406,8 +393,9 @@ async fn memory_search_forwards_conversation_task_and_actor_arguments() {
             "memory_search",
             json!({
                 "query": "rust",
-                "conversation_id": "conv-9",
-                "task_id": "task-7",
+                "entity": "billing-service",
+                "relation": "depends_on",
+                "as_of": "2027-01-02T10:00:00Z",
                 "actor_user_id": "erin",
                 "actor_role": "owner"
             }),
@@ -423,8 +411,9 @@ async fn memory_search_forwards_conversation_task_and_actor_arguments() {
         request.body,
         json!({
             "query": "rust",
-            "conversation_id": "conv-9",
-            "task_id": "task-7",
+            "entity": "billing-service",
+            "relation": "depends_on",
+            "as_of": "2027-01-02T10:00:00Z",
             "actor_user_id": "erin",
             "actor_role": "user",
             "tenant_id": TENANT,
@@ -448,7 +437,7 @@ async fn memory_search_forwards_every_filter() {
             json!({
                 "query": "rust",
                 "top_k": 3,
-                "tiers": ["semantic", "graph"],
+                "tiers": ["semantic", "stm"],
                 "scopes": ["project"],
                 "memory_kinds": ["semantic_fact"],
                 "path_prefixes": ["memory/"],
@@ -468,7 +457,7 @@ async fn memory_search_forwards_every_filter() {
         json!({
             "query": "rust",
             "top_k": 3,
-            "tiers": ["semantic", "graph"],
+            "tiers": ["semantic", "stm"],
             "scopes": ["project"],
             "memory_kinds": ["semantic_fact"],
             "path_prefixes": ["memory/"],
@@ -490,7 +479,7 @@ async fn memory_read_get_delete_and_stats_hit_their_paths() {
         call(
             10,
             "memory_read",
-            json!({ "tier": "stm", "conversation_id": "c1", "user_id": "bob", "limit": 5, "top_k": 2, "key": "k", "task_id": "t", "query": "q" }),
+            json!({ "tier": "stm", "conversation_id": "c1", "user_id": "bob", "limit": 5, "top_k": 2, "key": "k", "exclude_recent_turns": 2 }),
         ),
     )
     .await;
@@ -551,7 +540,7 @@ async fn memory_read_get_delete_and_stats_hit_their_paths() {
     assert_eq!(
         requests[0].body,
         json!({
-            "tier": "stm", "conversation_id": "c1", "user_id": "bob", "limit": 5, "top_k": 2, "key": "k", "task_id": "t", "query": "q",
+            "tier": "stm", "conversation_id": "c1", "user_id": "bob", "limit": 5, "top_k": 2, "key": "k", "exclude_recent_turns": 2,
             "tenant_id": TENANT, "workspace_id": WORKSPACE, "actor_user_id": ACTOR, "actor_role": "user"
         })
     );

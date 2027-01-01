@@ -28,15 +28,7 @@ const CONTEXT_GATEWAY_FIELDS: [&str; 11] = [
 ];
 
 /// The `memory_write` arguments the server also reads from `metadata`.
-const FOLDED_INTO_METADATA: [&str; 7] = [
-    "key",
-    "value",
-    "subject",
-    "relation",
-    "obj",
-    "conversation_id",
-    "task_id",
-];
+const FOLDED_INTO_METADATA: [&str; 3] = ["key", "value", "conversation_id"];
 
 /// Body of a memory call: the declared arguments plus scope and actor from `ctx`.
 fn memory_body(ctx: &CallerContext, args: &Value, fields: &[&str]) -> Value {
@@ -73,6 +65,9 @@ pub async fn memory_context(
     upstream: &Upstream,
     args: &Value,
 ) -> ToolOutcome {
+    if let Some(outcome) = reject_removed_tiers(args) {
+        return outcome;
+    }
     let max_chars = context::max_chars(args);
     let outcome = match &config.context_url {
         Some(url) => {
@@ -135,24 +130,39 @@ pub async fn memory_write(
     upstream: &Upstream,
     args: &Value,
 ) -> ToolOutcome {
+    // Reject removed memory tiers up front with a clear message (never forward
+    // a request to a `wm`/`graph` tier).
+    if let Some(tier) = args.get("tier").and_then(Value::as_str) {
+        let lower = tier.trim().to_ascii_lowercase();
+        if lower == "wm" || lower == "graph" {
+            return ToolOutcome::error(format!(
+                "Unsupported memory tier '{tier}'; supported tiers: preferences, semantic, stm"
+            ));
+        }
+    }
     let fields = [
         "tier",
         "content",
+        "data",
         "key",
         "value",
-        "subject",
-        "relation",
-        "obj",
         "conversation_id",
-        "task_id",
         "scope",
         "metadata",
         "user_id",
+        "occurred_at",
+        "occurred_from",
+        "occurred_to",
+        "valid_from",
+        "valid_until",
+        "expires_at",
+        "ttl_s",
+        "auto_supersede",
+        "supersedes",
     ];
     let mut body = memory_body(ctx, args, &fields);
 
-    // The upstream contract knows `key`/`value`/`subject`/`relation`/`obj` at the
-    // top level and `conversation_id`/`task_id` in metadata; give the server both.
+    // Fold `key`/`value`/`conversation_id` into metadata as well (metadata wins).
     if let Some(object) = body.as_object_mut() {
         let folded: Vec<(&str, Value)> = FOLDED_INTO_METADATA
             .iter()
@@ -172,6 +182,22 @@ pub async fn memory_write(
     }
 }
 
+/// Reject explicit `wm`/`graph` entries in a `tiers` array before upstream fanout.
+fn reject_removed_tiers(args: &Value) -> Option<ToolOutcome> {
+    let list = args.get("tiers").and_then(Value::as_array)?;
+    for item in list {
+        if let Some(t) = item.as_str() {
+            let lower = t.trim().to_ascii_lowercase();
+            if lower == "wm" || lower == "graph" {
+                return Some(ToolOutcome::error(format!(
+                    "Unsupported memory tier '{t}'; supported tiers: preferences, semantic, stm"
+                )));
+            }
+        }
+    }
+    None
+}
+
 /// `memory_search`
 pub async fn memory_search(
     config: &Config,
@@ -179,6 +205,9 @@ pub async fn memory_search(
     upstream: &Upstream,
     args: &Value,
 ) -> ToolOutcome {
+    if let Some(outcome) = reject_removed_tiers(args) {
+        return outcome;
+    }
     let fields = [
         "query",
         "top_k",
@@ -186,8 +215,11 @@ pub async fn memory_search(
         "scopes",
         "memory_kinds",
         "path_prefixes",
-        "conversation_id",
-        "task_id",
+        "entity",
+        "relation",
+        "as_of",
+        "valid_at",
+        "include_superseded",
         "user_id",
     ];
     memory_call(config, ctx, upstream, args, "/v1/memory/search", &fields).await
@@ -200,13 +232,23 @@ pub async fn memory_read(
     upstream: &Upstream,
     args: &Value,
 ) -> ToolOutcome {
+    if let Some(tier) = args.get("tier").and_then(Value::as_str) {
+        let lower = tier.trim().to_ascii_lowercase();
+        if lower == "wm" || lower == "graph" {
+            return ToolOutcome::error(format!(
+                "Unsupported memory tier '{tier}'; supported tiers: preferences, semantic, stm"
+            ));
+        }
+    }
     let fields = [
         "tier",
         "key",
         "conversation_id",
-        "task_id",
+        "exclude_recent_turns",
+        "include_superseded",
+        "as_of",
+        "valid_at",
         "user_id",
-        "query",
         "limit",
         "top_k",
     ];

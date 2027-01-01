@@ -88,6 +88,8 @@ pub struct Param {
     pub min: Option<i64>,
     /// Largest accepted integer (`integer` only).
     pub max: Option<i64>,
+    /// Allowed string values, advertised as JSON Schema `enum` (on `items` for arrays).
+    pub enum_values: Option<&'static [&'static str]>,
 }
 
 impl Param {
@@ -99,6 +101,7 @@ impl Param {
             description,
             min: None,
             max: None,
+            enum_values: None,
         }
     }
 
@@ -144,6 +147,15 @@ impl Param {
         self
     }
 
+    /// Restrict string values (or string-array items) to `values` in the advertised JSON Schema.
+    ///
+    /// Note: schema `enum` is advertised to models; validation rules live in
+    /// `crate::validate` and the tools themselves so error semantics stay consistent.
+    pub const fn with_enum(mut self, values: &'static [&'static str]) -> Self {
+        self.enum_values = Some(values);
+        self
+    }
+
     /// The JSON Schema fragment of this parameter.
     pub fn schema(&self) -> Value {
         let mut schema = match self.kind.schema() {
@@ -155,6 +167,15 @@ impl Param {
             }
         };
         schema.insert("description".to_string(), json!(self.description));
+        if let Some(values) = self.enum_values {
+            if self.kind == Kind::StringArray {
+                if let Some(items) = schema.get_mut("items").and_then(Value::as_object_mut) {
+                    items.insert("enum".to_string(), json!(values));
+                }
+            } else {
+                schema.insert("enum".to_string(), json!(values));
+            }
+        }
         if self.kind == Kind::Integer {
             if let Some(min) = self.min {
                 schema.insert("minimum".to_string(), json!(min));
@@ -176,6 +197,8 @@ pub enum Constraint {
     GraphSearchTarget,
     /// `context_pack` needs a non-blank `query`.
     ContextPackNonEmptyQuery,
+    /// `memory_write` needs `content` or `data`.
+    MemoryWriteBody,
 }
 
 /// One tool.
@@ -248,21 +271,28 @@ const RAG_TENANT: Param = Param::string(
     "Accepted for symmetry; byrag-rag-server derives the tenant from the Bearer JWT.",
 );
 
+/// Supported memory tiers advertised in tool schemas.
+pub const MEMORY_TIERS: [&str; 3] = ["preferences", "semantic", "stm"];
+
 /// Every tool the adapter exposes.
 pub static TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "context_pack",
-        description: "Fused context pack combining agent memory (byrag-mem /v1/memory/retrieve: preferences, stm, wm, semantic facts, graph relation triples) AND BY_RAG document evidence (/api/retrieve) concurrently in one non-LLM call. NEVER calls /api/query or any LLM generation. Both backends share the same tenant scope (verified per HTTP request via X-Byrag-Tenant-Key or Bearer JWT, else configured BYRAG_MCP_TENANT_ID; caller tool args cannot set tenant_id). Degrades gracefully on non-auth outages/timeouts/unbuilt corpus (degraded=true and warnings); fails closed with isError=true and NO partial results on 401/403 from either backend (including a lightweight GET /api/me authorization probe on byrag-rag when include_documents=false under projection auth).",
+        description: "Fused context pack combining agent memory (byrag-mem /v1/memory/retrieve: preferences, semantic facts, stm short-term memory — legacy wm/graph memory tiers are removed) AND BY_RAG document evidence (/api/retrieve) concurrently in one non-LLM call. NEVER calls /api/query or any LLM generation. Both backends share the same tenant scope (verified per HTTP request via X-Byrag-Tenant-Key or Bearer JWT, else configured BYRAG_MCP_TENANT_ID; caller tool args cannot set tenant_id). Degrades gracefully on non-auth outages/timeouts/unbuilt corpus (degraded=true and warnings); fails closed with isError=true and NO partial results on 401/403 from either backend (including a lightweight GET /api/me authorization probe on byrag-rag when include_documents=false under projection auth).",
         params: &[
-            Param::string("query", "Search query for both memory retrieval and BY_RAG document retrieval (non-empty, 1–4000 characters)."),
+            Param::string("query", "Search query for memory retrieval (and BY_RAG document retrieval when include_documents=true; non-empty, 1–4000 characters)."),
             Param::integer("top_k", "Maximum memory items per lane / preferences count (default 8, clamped to 1–50)."),
             Param::integer("doc_top_k", "Requested document chunks (default 5, clamped to 1–50; sent to /api/retrieve as 1–20)."),
-            Param::string_array("tiers", "Optional memory tiers to include (subset of preferences, stm, wm, semantic, graph); default searches all supported tiers."),
+            Param::string_array("tiers", "Optional memory tiers to include (subset of preferences, semantic, stm); default searches all 3 supported tiers. wm and graph are rejected.").with_enum(&MEMORY_TIERS),
             Param::boolean("include_memory", "Include memory retrieval from byrag-mem /v1/memory/retrieve (default true)."),
             Param::boolean("include_documents", "Include BY_RAG document retrieval from /api/retrieve (default true)."),
             Param::integer("timeout_ms", "Overall retrieval budget per backend in milliseconds (default 2000, clamped to 50–10000)."),
             Param::string("workspace_id", "Optional workspace_id passed to byrag-mem and projected BY_RAG documents (defaults to BYRAG_MCP_WORKSPACE_ID; never changes tenant_id)."),
-            Param::string("conversation_id", "Optional conversation id for an stm read lane; without it stm is searched lexically/vectorially."),
+            Param::string("conversation_id", "Optional conversation id for an stm read lane (supports exclude_recent_turns); without it stm is searched lexically/vectorially."),
+            Param::integer("exclude_recent_turns", "Exclude STM entries overlapping the last N conversation turns (stm read lane only; zero overlap with recent raw turns).").min(0),
+            Param::string("as_of", "Optional ISO 8601 record-time point-in-time filter (`recorded_at <= as_of`), forwarded inside each retrieve query."),
+            Param::string("entity", "Filter semantic/stm search lanes by relationship entity (matches relationship.subject or relationship.object, case-insensitive)."),
+            Param::string("relation", "Filter semantic/stm search lanes by canonical relationship predicate (e.g. depends_on, hosted_in)."),
             Param::integer("max_chars", "Maximum characters of the rendered text block (default 12000, minimum 200)."),
             Param::boolean("use_bm25", "Optional pass-through to /api/retrieve: enable BM25 lexical channel."),
             Param::boolean("use_graph", "Optional pass-through to /api/retrieve: enable Neo4j document-graph context."),
@@ -274,18 +304,18 @@ pub static TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "memory_context",
-        description: "Assemble the memory context of a turn: preferences, short-term conversation memory, semantic facts and relation triples (memory graph tier). Pure retrieval — never calls an LLM.",
+        description: "Assemble the memory context of a turn: user preferences, short-term conversation memory (stm) and semantic facts. Pure retrieval — never calls an LLM. Legacy wm/graph memory tiers are removed.",
         params: &[
-            Param::string("query", "What the user is talking about; drives the semantic and relation-triple lanes."),
+            Param::string("query", "What the user is talking about; drives the semantic search lane."),
             Param::string("conversation_id", "Conversation whose short-term memory (stm lane) to include."),
             Param::string("user_id", "Owner of the preferences and stm lanes; defaults to the configured actor."),
             Param::integer("max_chars", "Maximum length of the returned context in characters (default 6000).").min(1),
             TENANT,
             WORKSPACE,
             Param::integer("top_k", "Search breadth, forwarded to BYRAG_MCP_CONTEXT_URL when set (ignored in retrieve mode)."),
-            Param::string_array("tiers", "Tier filter forwarded to BYRAG_MCP_CONTEXT_URL when set."),
+            Param::string_array("tiers", "Tier filter forwarded to BYRAG_MCP_CONTEXT_URL when set (subset of preferences, semantic, stm).").with_enum(&MEMORY_TIERS),
             Param::string_array("scopes", "Scope filter forwarded to BYRAG_MCP_CONTEXT_URL when set."),
-            Param::string_array("memory_kinds", "memory_kind filter forwarded to BYRAG_MCP_CONTEXT_URL when set."),
+            Param::string_array("memory_kinds", "memory_kind filter forwarded to BYRAG_MCP_CONTEXT_URL when set (preference, semantic_fact, stm_summary)."),
             Param::string_array("path_prefixes", "Path-prefix filter forwarded to BYRAG_MCP_CONTEXT_URL when set."),
             ACTOR_USER,
             ACTOR_ROLE,
@@ -295,40 +325,49 @@ pub static TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "memory_write",
-        description: "Write one memory entry to a tier (preferences, stm, wm, semantic, or graph — relation triples, text memory only).",
+        description: "Write one memory entry to a canonical memory tier (preferences, semantic, stm) as canonical JSON or text. Legacy wm and graph memory tiers are removed and rejected with HTTP 422.",
         params: &[
-            Param::string("tier", "One of preferences | stm | wm | semantic | graph."),
-            Param::string("content", "Entry body (Markdown, plain text or a JSON code block)."),
-            Param::string("key", "Preference key (preferences tier)."),
-            Param::any("value", "Preference value (preferences tier)."),
-            Param::string("subject", "Relation-triple subject (memory graph tier, text only; not a graph database)."),
-            Param::string("relation", "Relation-triple predicate (memory graph tier)."),
-            Param::string("obj", "Relation-triple object (memory graph tier)."),
-            Param::string("conversation_id", "Conversation the entry belongs to (stm tier)."),
-            Param::string("task_id", "Task the entry belongs to (wm tier)."),
-            Param::string("scope", "user | project | workspace; defaults to project."),
-            Param::object("metadata", "Free-form entry metadata; its keys win over the fields above."),
+            Param::string("tier", "One of preferences | semantic | stm.").with_enum(&MEMORY_TIERS),
+            Param::string("content", "Entry body text (canonical fallback when `data` omits text/summary/value; preferences renders `{key}: {value}` when omitted)."),
+            Param::any("data", "Canonical structured payload (alias accepted by backend: json). preferences: {key, value, valid_from?, valid_until?}; semantic: {text, category?, tags?, importance?, source?, occurred_at?, valid_from?, valid_until?, supersedes?, relationship?}; stm: {summary, covers_from_turn?, covers_to_turn?, round_id?, key_points?, occurred_from?, occurred_to?, relationship?}. Malformed non-text fields are salvaged to defaults/null."),
+            Param::string("key", "Preference key (preferences tier; data.key or metadata.key win)."),
+            Param::any("value", "Preference value of any native JSON type (preferences tier; data.value or metadata.value win)."),
+            Param::string("conversation_id", "Conversation the entry belongs to (stm tier, required unless in data/metadata)."),
+            Param::string("scope", "user | project | workspace; defaults to project (open labels accepted)."),
+            Param::object("metadata", "Entry metadata; metadata keys win over top-level key/value and carry provenance (user_id, round_id, etc.)."),
+            Param::string("occurred_at", "Event time ISO 8601 (semantic/stm; salvaged to null when unparseable)."),
+            Param::string("occurred_from", "Conversation span start ISO 8601 (stm)."),
+            Param::string("occurred_to", "Conversation span end ISO 8601 (stm)."),
+            Param::string("valid_from", "Business validity window start ISO 8601 (preferences/semantic)."),
+            Param::string("valid_until", "Business validity window end ISO 8601 (preferences/semantic)."),
+            Param::string("expires_at", "Explicit expiry ISO 8601 (takes precedence over ttl_s in metadata)."),
+            Param::integer("ttl_s", "Lifetime in seconds (must be > 0; default never expires) — pass via metadata.ttl_s or top-level field on raw HTTP.").min(1),
+            Param::boolean("auto_supersede", "On semantic writes with a single-valued relationship (hosted_in, deployed_in, reports_to, belongs_to), supersede older active facts for the same subject+relation with a different object (default false)."),
+            Param::string_array("supersedes", "Entry ids this memory explicitly supersedes."),
             TENANT,
             WORKSPACE,
             USER,
             ACTOR_USER,
             ACTOR_ROLE,
         ],
-        required: &["tier", "content"],
-        constraint: None,
+        required: &["tier"],
+        constraint: Some(Constraint::MemoryWriteBody),
     },
     ToolSpec {
         name: "memory_search",
-        description: "Search stored memory (lexical, plus vector recall when the service has it). Pure retrieval — never calls an LLM.",
+        description: "Search stored memory across preferences, semantic and stm (lexical plus vector recall when configured). Supports bitemporal as_of/valid_at and relationship entity/relation filters. Pure retrieval — never calls an LLM.",
         params: &[
-            Param::string("query", "Free-text query (Chinese and English)."),
+            Param::string("query", "Free-text query (Chinese and English; may be empty string when filtering purely by entity/relation)."),
             Param::integer("top_k", "Maximum hits; the service defaults to 5 and clamps to 1..100."),
-            Param::string_array("tiers", "Restrict to these tiers."),
+            Param::string_array("tiers", "Restrict to memory tiers: preferences, semantic, stm (wm and graph are rejected with 422).").with_enum(&MEMORY_TIERS),
             Param::string_array("scopes", "Restrict to these scopes (user, project, workspace)."),
-            Param::string_array("memory_kinds", "Restrict to these memory_kind values."),
+            Param::string_array("memory_kinds", "Restrict to these memory_kind values (preference, semantic_fact, stm_summary)."),
             Param::string_array("path_prefixes", "Restrict to entries whose path starts with one of these prefixes."),
-            Param::string("conversation_id", "Conversation filter (AMF-compatible; ignored by servers that do not use it)."),
-            Param::string("task_id", "Task filter (AMF-compatible; ignored by servers that do not use it)."),
+            Param::string("entity", "Filter memories whose relationship.subject or relationship.object matches this entity name (case-insensitive)."),
+            Param::string("relation", "Filter memories whose canonical relationship.relation matches (e.g. depends_on, hosted_in)."),
+            Param::string("as_of", "Record-time point-in-time filter ISO 8601: keep memories with recorded_at <= as_of."),
+            Param::string("valid_at", "Event/valid-time filter ISO 8601: keep memories true/occurred at this time."),
+            Param::boolean("include_superseded", "Include explicitly superseded memories (default false)."),
             TENANT,
             WORKSPACE,
             USER,
@@ -340,16 +379,18 @@ pub static TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "memory_read",
-        description: "Read one tier: preferences map, stm items, wm state, or graph relation-triple hits.",
+        description: "Read preferences (map of native JSON values, or single value when key given) or stm (chronological canonical summary items, with optional exclude_recent_turns). Semantic memories are read via memory_search.",
         params: &[
-            Param::string("tier", "One of preferences | stm | wm | graph."),
+            Param::string("tier", "One of preferences | stm (semantic uses memory_search; wm/graph are removed).").with_enum(&["preferences", "stm"]),
             Param::string("key", "Preference key (preferences tier)."),
             Param::string("conversation_id", "Conversation to read (stm tier)."),
-            Param::string("task_id", "Task to read (wm tier)."),
+            Param::integer("exclude_recent_turns", "For stm: exclude summaries overlapping the last N conversation turns (alias skip_recent on backend).").min(0),
+            Param::boolean("include_superseded", "Include superseded entries (default false)."),
+            Param::string("as_of", "Record-time filter ISO 8601 (recorded_at <= as_of)."),
+            Param::string("valid_at", "Event/valid-time filter ISO 8601."),
             USER,
-            Param::string("query", "Query text (memory graph tier: relation triples)."),
             Param::integer("limit", "Item cap (stm: default 15; preferences: default 50)."),
-            Param::integer("top_k", "Alternative cap for stm and graph."),
+            Param::integer("top_k", "Alternative cap for stm."),
             TENANT,
             WORKSPACE,
             ACTOR_USER,
@@ -411,7 +452,7 @@ pub static TOOLS: &[ToolSpec] = &[
             Param::string("question", "The question, 1–4000 characters."),
             Param::integer("top_k", "Number of chunks passed to the LLM, 1–20 (default 5).").min(1).max(20),
             Param::boolean("use_bm25", "Enable the lexical channel."),
-            Param::boolean("use_graph", "Enable knowledge-graph context (BY_RAG document graph, Neo4j; not the memory graph tier)."),
+            Param::boolean("use_graph", "Enable knowledge-graph context (BY_RAG document graph, Neo4j)."),
             Param::boolean("use_rerank", "Enable the reranker; omitted means the server decides."),
             Param::boolean("auto_route", "Let the decision model pick the channels."),
             Param::boolean("check_groundedness", "Ask the decision model whether the answer is grounded."),
@@ -435,7 +476,7 @@ pub static TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "graph_search",
-        description: "Search knowledge-graph entities of the BY_RAG document graph (Neo4j) by keyword, or list the relations of one entity when `name` is given. This is the document graph, not the memory graph tier (relation triples).",
+        description: "Search knowledge-graph entities of the BY_RAG document graph (Neo4j) by keyword, or list the relations of one entity when `name` is given. This is the document graph, not agent memory.",
         params: &[
             Param::string("query", "Keyword to search entities for."),
             Param::string("name", "Entity whose relations to list (takes precedence over `query`)."),
@@ -557,12 +598,12 @@ mod tests {
     }
 
     #[test]
-    fn the_eight_memory_tools_match_the_amf_union_schema() {
+    fn the_eight_memory_tools_match_the_three_tier_schema() {
         let expected_params: &[(&str, usize, &[&str])] = &[
             ("memory_context", 13, &["query"]),
-            ("memory_write", 16, &["tier", "content"]),
-            ("memory_search", 13, &["query"]),
-            ("memory_read", 12, &["tier"]),
+            ("memory_write", 22, &["tier"]),
+            ("memory_search", 16, &["query"]),
+            ("memory_read", 14, &["tier"]),
             ("memory_get", 8, &["path"]),
             ("memory_delete", 8, &[]),
             ("memory_stats", 4, &[]),
@@ -618,6 +659,44 @@ mod tests {
         let status = find("memory_status").unwrap().input_schema();
         assert_eq!(status["properties"].as_object().unwrap().len(), 4);
         assert_eq!(status["required"], json!([]));
+    }
+
+    #[test]
+    fn memory_tiers_advertised_are_exactly_three_and_no_wm_task_params() {
+        assert_eq!(MEMORY_TIERS, ["preferences", "semantic", "stm"]);
+        assert_eq!(
+            find("memory_write").unwrap().input_schema()["properties"]["tier"]["enum"],
+            json!(["preferences", "semantic", "stm"])
+        );
+        assert_eq!(
+            find("context_pack").unwrap().input_schema()["properties"]["tiers"]["items"]["enum"],
+            json!(["preferences", "semantic", "stm"])
+        );
+        for tool_name in [
+            "memory_write",
+            "memory_search",
+            "memory_read",
+            "context_pack",
+        ] {
+            let props = find(tool_name).unwrap().input_schema();
+            let map = props["properties"].as_object().unwrap();
+            assert!(
+                !map.contains_key("task_id"),
+                "{tool_name} must not expose wm task_id"
+            );
+            assert!(!map.contains_key("subject") || tool_name != "memory_write");
+            let desc = find(tool_name).unwrap().description;
+            assert!(
+                !desc.contains("preferences, stm, wm"),
+                "{tool_name} stale 5-tier description"
+            );
+        }
+        for doc_tool in ["graph_search", "graph_neighbors", "graph_path"] {
+            assert!(
+                find(doc_tool).is_some(),
+                "document graph tool {doc_tool} must remain"
+            );
+        }
     }
 
     #[test]

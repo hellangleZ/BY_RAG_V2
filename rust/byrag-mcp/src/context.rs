@@ -23,8 +23,7 @@ const NO_HITS: &str = "(no hits)";
 
 /// The `POST /v1/memory/retrieve` body for one `memory_context` call.
 ///
-/// The four standard lanes are `preferences`, `stm`, `semantic` and `graph`, in
-/// that order. The `stm` lane needs a conversation id, so it is left out when
+/// The standard lanes are `preferences`, `stm` and `semantic`, in that order. The `stm` lane needs a conversation id, so it is left out when
 /// the call has none. `actor_user_id` / `actor_role` on the call override the
 /// configured actor.
 pub fn retrieve_body(config: &Config, args: &Value, tenant_id: &str, workspace_id: &str) -> Value {
@@ -64,9 +63,6 @@ pub fn retrieve_body_with(
     }
     queries.push(json!({
         "name": "semantic", "kind": "search", "query": query, "top_k": 5, "tiers": ["semantic"]
-    }));
-    queries.push(json!({
-        "name": "graph", "kind": "search", "query": query, "top_k": 5, "tiers": ["graph"]
     }));
 
     let mut body = json!({
@@ -220,7 +216,14 @@ fn render_value(data: &Value, out: &mut String) {
         Value::Object(map) if map.is_empty() => out.push_str(EMPTY),
         Value::Array(items) => {
             for item in items {
-                out.push_str(&format!("- {}\n", compact(item)));
+                let text = item
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .or_else(|| item.get("content").and_then(Value::as_str));
+                match text {
+                    Some(text) => out.push_str(&format!("- {text}\n")),
+                    None => out.push_str(&format!("- {}\n", compact(item))),
+                }
             }
         }
         Value::Object(map) => {
@@ -288,8 +291,7 @@ mod tests {
             json!([
                 { "name": "preferences", "kind": "read", "tier": "preferences", "limit": 50, "user_id": "alice" },
                 { "name": "stm", "kind": "read", "tier": "stm", "conversation_id": "c1", "limit": 2 },
-                { "name": "semantic", "kind": "search", "query": "rust", "top_k": 5, "tiers": ["semantic"] },
-                { "name": "graph", "kind": "search", "query": "rust", "top_k": 5, "tiers": ["graph"] }
+                { "name": "semantic", "kind": "search", "query": "rust", "top_k": 5, "tiers": ["semantic"] }
             ])
         );
     }
@@ -303,7 +305,7 @@ mod tests {
             .iter()
             .map(|lane| lane["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, vec!["preferences", "semantic", "graph"]);
+        assert_eq!(names, vec!["preferences", "semantic"]);
 
         let explicit = retrieve_body(
             &config(),
@@ -344,20 +346,15 @@ mod tests {
             { "name": "preferences", "kind": "read", "ok": true, "data": { "lang": "zh" } },
             { "name": "stm", "kind": "read", "ok": true, "data": [{ "content": "hi" }] },
             { "name": "semantic", "kind": "search", "ok": true,
-              "data": { "hits": [{ "snippet": "a fact", "path": "memory/x.md", "line": 3 }] } },
-            { "name": "graph", "kind": "search", "ok": true, "data": { "hits": [] } },
-            { "name": "wm", "kind": "read", "ok": false,
-              "error": { "message": "wm read requires task_id", "code": "422" } }
+              "data": { "hits": [{ "snippet": "a fact", "path": "memory/x.md", "line": 3 }] } }
         ]});
         let text = render(&data, DEFAULT_MAX_CHARS);
         assert_eq!(
             text,
             "# Memory context\n\
              \n## preferences\n- lang: zh\n\
-             \n## stm\n- {\"content\":\"hi\"}\n\
-             \n## semantic\n- a fact (memory/x.md:3)\n\
-             \n## graph\n(no hits)\n\
-             \n## wm\n(unavailable: wm read requires task_id [422])\n"
+             \n## stm\n- hi\n\
+             \n## semantic\n- a fact (memory/x.md:3)\n"
         );
     }
 
@@ -366,13 +363,11 @@ mod tests {
         let data = json!({ "results": [
             { "name": "preferences", "kind": "read", "ok": true, "data": {} },
             { "name": "stm", "kind": "read", "ok": true, "data": [] },
-            { "name": "wm", "kind": "read", "ok": true, "data": null },
             { "name": "semantic", "kind": "read", "ok": true, "data": "plain" }
         ]});
         let text = render(&data, DEFAULT_MAX_CHARS);
         assert!(text.contains("## preferences\n(empty)\n"));
         assert!(text.contains("## stm\n(empty)\n"));
-        assert!(text.contains("## wm\n(empty)\n"));
         assert!(text.contains("## semantic\nplain\n"));
         assert_eq!(
             render(&json!({ "results": [] }), 100),

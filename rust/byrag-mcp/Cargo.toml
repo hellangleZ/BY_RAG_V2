@@ -21,6 +21,7 @@ path = "src/bin/byrag-mcp-http.rs"
 
 [dependencies]
 axum.workspace = true
+chrono.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

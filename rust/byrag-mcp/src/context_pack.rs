@@ -42,8 +42,8 @@ pub const DEFAULT_MAX_CHARS: usize = 12_000;
 /// Maximum `question` length accepted by `byrag-rag` `/api/retrieve`.
 pub const MAX_QUESTION_CHARS: usize = 4_000;
 
-/// Supported memory tiers (`byrag-types` `Tier`).
-pub const SUPPORTED_TIERS: [&str; 5] = ["preferences", "stm", "wm", "semantic", "graph"];
+/// Supported memory tiers (`byrag-types` `Tier`). Legacy `wm` and `graph` are removed.
+pub const SUPPORTED_TIERS: [&str; 3] = ["preferences", "semantic", "stm"];
 
 /// Validated `context_pack` arguments.
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +68,14 @@ pub struct ContextPackInput {
     pub max_chars: usize,
     /// Optional `conversation_id` so a `stm` read lane can be included.
     pub conversation_id: Option<String>,
+    /// Exclude STM summaries overlapping the last N turns (stm read lane only).
+    pub exclude_recent_turns: Option<u32>,
+    /// Record-time filter `recorded_at <= as_of` forwarded inside every retrieve query.
+    pub as_of: Option<String>,
+    /// Relationship entity filter for search lanes.
+    pub entity: Option<String>,
+    /// Relationship predicate filter for search lanes.
+    pub relation: Option<String>,
     /// Optional `use_bm25` pass-through to `/api/retrieve`.
     pub use_bm25: Option<bool>,
     /// Optional `use_graph` pass-through to `/api/retrieve`.
@@ -91,6 +99,10 @@ struct RawInput {
     timeout_ms: Option<i64>,
     max_chars: Option<i64>,
     conversation_id: Option<String>,
+    exclude_recent_turns: Option<i64>,
+    as_of: Option<String>,
+    entity: Option<String>,
+    relation: Option<String>,
     use_bm25: Option<bool>,
     use_graph: Option<bool>,
     use_rerank: Option<bool>,
@@ -152,7 +164,8 @@ impl ContextPackInput {
                     }
                     if !SUPPORTED_TIERS.contains(&t.as_str()) {
                         return Err(format!(
-                            "unsupported memory tier `{item}`; expected one of {}",
+                            "Unsupported memory tier '{}'; supported tiers: {}",
+                            item.trim(),
                             SUPPORTED_TIERS.join(", ")
                         ));
                     }
@@ -168,6 +181,41 @@ impl ContextPackInput {
             }
         };
 
+        let as_of = match raw
+            .as_of
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            None => None,
+            Some(text) => {
+                if chrono::DateTime::parse_from_rfc3339(&text).is_err() {
+                    return Err(format!(
+                        "`as_of` must be a valid ISO 8601 timestamp (e.g. 2027-01-02T10:00:00Z), got '{text}'"
+                    ));
+                }
+                Some(text)
+            }
+        };
+        let exclude_recent_turns = match raw.exclude_recent_turns {
+            None => None,
+            Some(n) if n >= 0 => Some(n as u32),
+            Some(n) => return Err(format!("`exclude_recent_turns` must be >= 0, got {n}")),
+        };
+        let entity = raw
+            .entity
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if entity.as_ref().is_some_and(|s| s.chars().count() > 256) {
+            return Err("`entity` must be at most 256 characters".to_string());
+        }
+        let relation = raw
+            .relation
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if relation.as_ref().is_some_and(|s| s.chars().count() > 64) {
+            return Err("`relation` must be at most 64 characters".to_string());
+        }
+
         Ok(Self {
             query: query.trim().to_string(),
             top_k,
@@ -182,6 +230,10 @@ impl ContextPackInput {
                 .conversation_id
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
+            exclude_recent_turns,
+            as_of,
+            entity,
+            relation,
             use_bm25: raw.use_bm25,
             use_graph: raw.use_graph,
             use_rerank: raw.use_rerank,
@@ -191,9 +243,10 @@ impl ContextPackInput {
 
     /// Build the `POST /v1/memory/retrieve` body for `scope`.
     ///
-    /// Uses `search` lanes with explicit `tiers` so every supported tier works
-    /// in one batch (`preferences`/`stm`/`wm` private tiers still enforce
-    /// `actor_user_id` server-side via the envelope actor + `role="user"`).
+    /// Emits ONLY the three canonical memory tiers (`preferences` read, `stm`
+    /// read or search, `semantic` search). `as_of` and `entity`/`relation` are
+    /// placed **inside each `queries[]` item** (never on the retrieve envelope)
+    /// so flattened `ReadRequest` / `SearchRequest` deserialization applies them.
     pub fn memory_body(&self, scope: &ContextScope, actor_role: &str) -> Value {
         let per_lane = self.top_k.max(1) as i64;
         let query = self.query.as_str();
@@ -212,30 +265,51 @@ impl ContextPackInput {
             if let Some(actor) = &scope.actor_user_id {
                 lane["user_id"] = json!(actor);
             }
+            if let Some(as_of) = &self.as_of {
+                lane["as_of"] = json!(as_of);
+            }
             queries.push(lane);
         }
         if tier_on("stm") {
             if let Some(conversation_id) = &self.conversation_id {
-                queries.push(json!({
+                let mut lane = json!({
                     "name": "stm", "kind": "read", "tier": "stm",
                     "conversation_id": conversation_id, "limit": self.top_k as i64
-                }));
+                });
+                if let Some(n) = self.exclude_recent_turns {
+                    lane["exclude_recent_turns"] = json!(n);
+                }
+                if let Some(as_of) = &self.as_of {
+                    lane["as_of"] = json!(as_of);
+                }
+                queries.push(lane);
             } else {
-                queries.push(json!({
+                let mut lane = json!({
                     "name": "stm", "kind": "search", "query": query,
                     "top_k": per_lane, "tiers": ["stm"]
-                }));
+                });
+                add_search_filters(
+                    &mut lane,
+                    &self.as_of,
+                    self.entity.as_deref(),
+                    self.relation.as_deref(),
+                );
+                queries.push(lane);
             }
         }
-        for (name, tier) in [("wm", "wm"), ("semantic", "semantic"), ("graph", "graph")] {
-            if tier_on(tier) {
-                queries.push(json!({
-                    "name": name, "kind": "search", "query": query,
-                    "top_k": per_lane, "tiers": [tier]
-                }));
-            }
+        if tier_on("semantic") {
+            let mut lane = json!({
+                "name": "semantic", "kind": "search", "query": query,
+                "top_k": per_lane, "tiers": ["semantic"]
+            });
+            add_search_filters(
+                &mut lane,
+                &self.as_of,
+                self.entity.as_deref(),
+                self.relation.as_deref(),
+            );
+            queries.push(lane);
         }
-        queries.truncate(16);
 
         let mut body = json!({
             "tenant_id": scope.tenant_id,
@@ -271,6 +345,25 @@ impl ContextPackInput {
     }
 }
 
+fn add_search_filters(
+    lane: &mut Value,
+    as_of: &Option<String>,
+    entity: Option<&str>,
+    relation: Option<&str>,
+) {
+    if let Some(obj) = lane.as_object_mut() {
+        if let Some(as_of) = as_of {
+            obj.insert("as_of".to_string(), json!(as_of));
+        }
+        if let Some(entity) = entity {
+            obj.insert("entity".to_string(), json!(entity));
+        }
+        if let Some(relation) = relation {
+            obj.insert("relation".to_string(), json!(relation));
+        }
+    }
+}
+
 fn clamp_u64(value: Option<i64>, default: u64, min: u64, max: u64) -> u64 {
     let raw = match value {
         Some(v) if v < 0 => 0,
@@ -285,19 +378,31 @@ fn clamp_u64(value: Option<i64>, default: u64, min: u64, max: u64) -> u64 {
 pub struct MemoryItem {
     /// Origin lane name (or tier for read maps).
     pub lane: String,
-    /// Memory tier when known (`preferences`, `stm`, `wm`, `semantic`, `graph`).
+    /// Memory tier when known (`preferences`, `semantic`, `stm`).
     pub tier: String,
     /// Relevance score when the lane produced hits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
-    /// Human-readable content / snippet.
+    /// Human-readable content / summary / value text (never raw metadata dump).
     pub text: String,
+    /// Canonical `summary` for STM items when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Canonical relationship object for semantic/stm items when non-null.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relationship: Option<Value>,
     /// Source memory path (`path` from hit or private-tier file path).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     /// Entry id when available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entry_id: Option<String>,
+    /// Business event time ISO `...Z` when known (`null`/absent when unknown).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occurred_at: Option<String>,
+    /// System record time ISO `...Z` when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recorded_at: Option<String>,
 }
 
 /// One normalized document chunk in structured output.
@@ -348,6 +453,10 @@ fn field_string<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
 }
 
 /// Parse the memory `/v1/memory/retrieve` `data` into items and lane warnings.
+///
+/// Only the three supported memory tiers (`preferences`, `semantic`, `stm`) are
+/// admitted: even if a misbehaving upstream returned a `wm`/`graph` lane or hit,
+/// it is skipped so `wm`/`graph` sections never appear in `<memory_context>`.
 pub fn parse_memory_data(
     data: &Value,
     _scope: &ContextScope,
@@ -358,9 +467,8 @@ pub fn parse_memory_data(
     let results = match data.get("results").and_then(Value::as_array) {
         Some(results) => results,
         None => {
-            // Tolerate a flat search-like response (`{"hits": [...]}`) for compatibility.
             if let Some(hits) = data.get("hits").and_then(Value::as_array) {
-                collect_hits("memory", hits, &mut items, max_per_item_chars);
+                collect_hits("semantic", hits, &mut items, max_per_item_chars);
                 return (dedup_memories(items), warnings);
             }
             warnings.push(
@@ -373,9 +481,10 @@ pub fn parse_memory_data(
 
     for lane in results {
         let name = lane.get("name").and_then(Value::as_str).unwrap_or("memory");
+        if is_removed_memory_label(name) {
+            continue;
+        }
         if lane.get("ok").and_then(Value::as_bool) != Some(true) {
-            // Private-tier `read` lanes that only need optional context (like `stm` without conversation)
-            // are skipped in our query builder, so any failing lane here is reported as a lane warning.
             let code = lane
                 .get("error")
                 .and_then(|e| e.get("code"))
@@ -393,30 +502,10 @@ pub fn parse_memory_data(
             continue;
         }
         let payload = lane.get("data").unwrap_or(&Value::Null);
-        let lane_tier = payload
-            .get("tier")
-            .and_then(Value::as_str)
-            .map(str::to_string);
         match payload {
             Value::Array(arr) => {
                 for item in arr {
-                    if let Some(text) = field_string(
-                        item,
-                        &["snippet", "content", "text", "final_answer", "summary"],
-                    ) {
-                        items.push(MemoryItem {
-                            lane: name.to_string(),
-                            tier: lane_tier
-                                .clone()
-                                .unwrap_or_else(|| lane_default_tier(name).to_string()),
-                            score: item.get("score").and_then(Value::as_f64),
-                            text: non_empty_lines(text, max_per_item_chars),
-                            source: field_string(item, &["path", "source"]).map(str::to_string),
-                            entry_id: field_string(item, &["entry_id", "id"]).map(str::to_string),
-                        });
-                    } else {
-                        push_json_memory(name, item, &mut items, max_per_item_chars);
-                    }
+                    push_read_item(name, item, &mut items, max_per_item_chars);
                 }
             }
             Value::Object(map) if map.contains_key("hits") => {
@@ -426,14 +515,21 @@ pub fn parse_memory_data(
             }
             Value::Object(map) if !map.is_empty() => {
                 for (key, value) in map {
+                    if key == "wm" || key == "graph" {
+                        continue;
+                    }
                     let rendered = render_value(value, max_per_item_chars);
                     items.push(MemoryItem {
                         lane: name.to_string(),
                         tier: "preferences".to_string(),
                         score: None,
                         text: format!("{key}: {rendered}"),
-                        source: lane_name_source(name),
+                        summary: None,
+                        relationship: None,
+                        source: Some(name.to_string()),
                         entry_id: None,
+                        occurred_at: None,
+                        recorded_at: None,
                     });
                 }
             }
@@ -443,8 +539,12 @@ pub fn parse_memory_data(
                     tier: lane_default_tier(name).to_string(),
                     score: None,
                     text: non_empty_lines(text, max_per_item_chars),
+                    summary: None,
+                    relationship: None,
                     source: None,
                     entry_id: None,
+                    occurred_at: None,
+                    recorded_at: None,
                 });
             }
             _ => {}
@@ -454,46 +554,114 @@ pub fn parse_memory_data(
     (dedup_memories(items), warnings)
 }
 
-fn lane_name_source(lane: &str) -> Option<String> {
-    Some(lane.to_string())
+fn is_removed_memory_label(label: &str) -> bool {
+    let lower = label.trim().to_ascii_lowercase();
+    lower == "wm" || lower == "graph" || lower.starts_with("wm_") || lower.starts_with("graph_")
 }
 
 fn lane_default_tier(lane: &str) -> &'static str {
     match lane {
         s if s.starts_with("pref") => "preferences",
         s if s.starts_with("stm") => "stm",
-        s if s.starts_with("wm") => "wm",
-        s if s.starts_with("graph") => "graph",
         _ => "semantic",
     }
 }
 
-fn collect_hits(lane: &str, hits: &[Value], out: &mut Vec<MemoryItem>, max_chars: usize) {
-    for hit in hits {
-        if let Some(text) = field_string(hit, &["snippet", "text", "content"]) {
-            out.push(MemoryItem {
-                lane: lane.to_string(),
-                tier: field_string(hit, &["tier"])
-                    .map(str::to_string)
-                    .unwrap_or_else(|| lane_default_tier(lane).to_string()),
-                score: hit.get("score").and_then(Value::as_f64),
-                text: non_empty_lines(text, max_chars),
-                source: field_string(hit, &["path", "source"]).map(str::to_string),
-                entry_id: field_string(hit, &["entry_id", "id"]).map(str::to_string),
-            });
-        }
+fn push_read_item(lane: &str, item: &Value, out: &mut Vec<MemoryItem>, max_chars: usize) {
+    if let Some(rel) = item.get("relationship") {
+        let _ = rel;
+    }
+    let tier = field_string(item, &["tier"])
+        .filter(|t| SUPPORTED_TIERS.contains(t))
+        .map(str::to_string)
+        .unwrap_or_else(|| lane_default_tier(lane).to_string());
+    if !SUPPORTED_TIERS.contains(&tier.as_str()) {
+        return;
+    }
+    let summary_field = field_string(item, &["summary"]);
+    let text = summary_field
+        .or_else(|| field_string(item, &["content", "text", "snippet", "final_answer"]));
+    if let Some(text) = text {
+        out.push(MemoryItem {
+            lane: lane.to_string(),
+            tier,
+            score: item.get("score").and_then(Value::as_f64),
+            text: non_empty_lines(text, max_chars),
+            summary: summary_field.map(|s| non_empty_lines(s, max_chars)),
+            relationship: non_null_object(item.get("relationship")),
+            source: field_string(item, &["path", "source"]).map(str::to_string),
+            entry_id: field_string(item, &["entry_id", "id"]).map(str::to_string),
+            occurred_at: field_string(item, &["occurred_at"]).map(str::to_string),
+            recorded_at: field_string(item, &["recorded_at"]).map(str::to_string),
+        });
     }
 }
 
-fn push_json_memory(lane: &str, value: &Value, out: &mut Vec<MemoryItem>, max_chars: usize) {
-    out.push(MemoryItem {
-        lane: lane.to_string(),
-        tier: lane_default_tier(lane).to_string(),
-        score: None,
-        text: non_empty_lines(&value.to_string(), max_chars),
-        source: None,
-        entry_id: None,
-    });
+fn non_null_object(v: Option<&Value>) -> Option<Value> {
+    v.filter(|val| val.is_object() && !val.is_null()).cloned()
+}
+
+fn collect_hits(lane: &str, hits: &[Value], out: &mut Vec<MemoryItem>, max_chars: usize) {
+    for hit in hits {
+        let hit_tier = field_string(hit, &["tier"]).unwrap_or_else(|| lane_default_tier(lane));
+        if !SUPPORTED_TIERS.contains(&hit_tier) {
+            continue;
+        }
+        let canonical = hit.get("data").filter(|v| v.is_object());
+        // Clean text from canonical data (`text` for semantic, `summary` for stm)
+        // preferred over metadata-derived snippets when present.
+        let canonical_text: Option<String> = canonical.and_then(|d| match hit_tier {
+            "stm" => field_string(d, &["summary", "content"]).map(str::to_string),
+            "semantic" => field_string(d, &["text"]).map(str::to_string),
+            _ => field_string(d, &["key"]).map(|key| {
+                let val = d.get("value").map(value_display).unwrap_or_default();
+                format!("{key}: {val}")
+            }),
+        });
+        let text_owned: Option<String> = canonical_text
+            .or_else(|| field_string(hit, &["snippet", "text", "content"]).map(str::to_string));
+        let Some(text) = text_owned else {
+            continue;
+        };
+        let summary_field = canonical
+            .and_then(|d| field_string(d, &["summary"]))
+            .or_else(|| {
+                if hit_tier == "stm" {
+                    field_string(hit, &["summary"])
+                } else {
+                    None
+                }
+            });
+        let occurred_at = canonical
+            .and_then(|d| field_string(d, &["occurred_at"]))
+            .or_else(|| field_string(hit, &["occurred_at"]));
+        let recorded_at = canonical
+            .and_then(|d| field_string(d, &["recorded_at"]))
+            .or_else(|| field_string(hit, &["recorded_at"]));
+        let relationship = canonical
+            .and_then(|d| non_null_object(d.get("relationship")))
+            .or_else(|| non_null_object(hit.get("relationship")));
+        out.push(MemoryItem {
+            lane: lane.to_string(),
+            tier: hit_tier.to_string(),
+            score: hit.get("score").and_then(Value::as_f64),
+            text: non_empty_lines(&text, max_chars),
+            summary: summary_field.map(|s| non_empty_lines(s, max_chars)),
+            relationship,
+            source: field_string(hit, &["path", "source"]).map(str::to_string),
+            entry_id: field_string(hit, &["entry_id", "id"]).map(str::to_string),
+            occurred_at: occurred_at.map(str::to_string),
+            recorded_at: recorded_at.map(str::to_string),
+        });
+    }
+}
+
+fn value_display(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
 }
 
 fn render_value(value: &Value, max_chars: usize) -> String {
@@ -1010,6 +1178,15 @@ mod tests {
             "query": "q", "tiers": ["unknown-tier"]
         }))
         .is_err());
+        for removed in ["wm", "graph"] {
+            let err = ContextPackInput::from_args(&json!({"query": "q", "tiers": [removed]}))
+                .unwrap_err();
+            assert!(err.contains("Unsupported memory tier"), "{err}");
+            assert!(err.contains("preferences, semantic, stm"), "{err}");
+        }
+        assert!(
+            ContextPackInput::from_args(&json!({"query": "q", "as_of": "not-a-time"})).is_err()
+        );
         // context_pack schema rejects `tenant_id` via validate() (tested in tests/context_pack.rs);
         // even if passed internally, from_args ignores it.
 
@@ -1077,13 +1254,13 @@ mod tests {
                 {"name": "semantic", "kind": "search", "ok": true, "data": {"hits": [
                     {"snippet": "Project uses Rust", "path": "memory/2027-01-02.md", "line": 1, "entry_id": "e1", "tier": "semantic", "score": 0.8}
                 ]}},
-                {"name": "graph", "kind": "search", "ok": false, "error": {"message": "boom", "code": "422"}}
+                {"name": "broken", "kind": "search", "ok": false, "error": {"message": "boom", "code": "422"}}
             ]
         });
         let (mems, warns) = parse_memory_data(&mem_data, &scope(), 1_000);
         assert_eq!(mems.len(), 2);
         assert_eq!(warns.len(), 1);
-        assert!(warns[0].contains("graph"));
+        assert!(warns[0].contains("broken"));
 
         let rag_body = json!({
             "source_documents": [
@@ -1094,6 +1271,84 @@ mod tests {
         assert_eq!(docs.len(), 1);
         assert_eq!(docs[0].source.as_deref(), Some("runbook.md"));
         assert_eq!(docs[0].score, Some(0.91));
+    }
+
+    #[tokio::test]
+    async fn run_context_pack_with_removed_tiers_returns_error_and_zero_lanes() {
+        for tier in ["wm", "graph"] {
+            let outcome = run_context_pack(
+                &Config::default(),
+                &crate::caller::CallerContext::from_config(&Config::default()),
+                &Upstream::new(),
+                &json!({"query": "q", "tiers": [tier]}),
+            )
+            .await;
+            assert!(outcome.is_error, "{tier} must produce isError=true");
+            assert!(
+                outcome.text.contains("Unsupported memory tier"),
+                "{}",
+                outcome.text
+            );
+            assert_eq!(outcome.structured_content.unwrap()["memories"], json!([]));
+        }
+    }
+
+    #[test]
+    fn memory_body_default_emits_only_three_tiers_and_passes_as_of_in_queries() {
+        let input = ContextPackInput::from_args(&json!({
+            "query": "q", "as_of": "2027-01-02T10:00:00Z", "exclude_recent_turns": 3,
+            "entity": "billing-service"
+        }))
+        .unwrap();
+        let body = input.memory_body(&scope(), "user");
+        assert!(body.get("as_of").is_none());
+        let lanes = body["queries"].as_array().unwrap();
+        let names: Vec<&str> = lanes.iter().map(|l| l["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["preferences", "stm", "semantic"]);
+        for lane in lanes {
+            assert_eq!(lane["as_of"], json!("2027-01-02T10:00:00Z"));
+        }
+    }
+
+    #[test]
+    fn parse_memory_data_never_renders_wm_or_graph_lanes_and_prefers_canonical_text() {
+        let data = json!({
+            "results": [
+                {"name": "wm", "kind": "read", "ok": true, "data": {"state": "LEAKED_WM"}},
+                {"name": "graph", "kind": "search", "ok": true, "data": {"hits": [{"snippet": "LEAKED_GRAPH", "tier": "graph"}]}},
+                {"name": "stm", "kind": "read", "ok": true, "data": [
+                    {"summary": "clean summary", "content": "clean summary", "occurred_at": "2027-01-01T10:00:00Z", "recorded_at": "2027-01-01T11:00:00Z", "entry_id": "s1"}
+                ]},
+                {"name": "semantic", "kind": "search", "ok": true, "data": {"hits": [
+                    {"snippet": "snippet", "data": {"text": "clean semantic text", "occurred_at": "2027-01-01T08:00:00Z", "recorded_at": "2027-01-01T09:00:00Z"}, "tier": "semantic", "entry_id": "m1"}
+                ]}}
+            ]
+        });
+        let (mems, warns) = parse_memory_data(&data, &scope(), 1000);
+        assert!(warns.is_empty());
+        assert_eq!(mems.len(), 2);
+        assert_eq!(mems[0].tier, "stm");
+        assert_eq!(mems[0].text, "clean summary");
+        assert_eq!(mems[0].summary.as_deref(), Some("clean summary"));
+        assert_eq!(mems[0].occurred_at.as_deref(), Some("2027-01-01T10:00:00Z"));
+        assert_eq!(mems[1].tier, "semantic");
+        assert_eq!(mems[1].text, "clean semantic text");
+        assert!(!render_pack_text(
+            &mems,
+            &[],
+            None,
+            true,
+            false,
+            false,
+            &[],
+            &PackTimings {
+                memory_ms: 1.0,
+                documents_ms: 0.0,
+                total_ms: 1.0
+            },
+            6000
+        )
+        .contains("LEAKED_"));
     }
 
     #[test]
