@@ -369,7 +369,7 @@ For **AzureOpenAi**, `base_url` is `AZURE_OPENAI_ENDPOINT` (falling back to `LLM
 | --- | --- | --- |
 | `BYRAG_BIND` | fallback `0.0.0.0:{PORT}` or `0.0.0.0:8000` | Full `host:port` bind address inside the process (takes precedence over `PORT`). `Dockerfile.rust` and compose set `BYRAG_BIND=0.0.0.0:8000` so Docker port forwarding works, while compose publishes host ports on **loopback only** by default via `${BIND_ADDR:-127.0.0.1}:...` (see §6.9 / §7). |
 | `PORT` | `8000` | Numeric port alternative when `BYRAG_BIND` is unset (`0.0.0.0:<PORT>`). |
-| `ALLOWED_ORIGINS` | `""` (CORS disabled) | Comma-separated allowed origins, e.g. `https://app.example.com,https://admin.example.com`. Empty list = CORS off (same as Python). |
+| `ALLOWED_ORIGINS` | `""` (CORS disabled) | Comma-separated allowed origins, e.g. `https://app.example.com,https://admin.example.com`. Empty list = CORS off. Explicit origins allow credentials; if `*` is present, `Access-Control-Allow-Origin` is `*` and `allow_credentials` is forced off (never reflects arbitrary Origin with credentials). |
 | `DISABLE_RATE_LIMIT` | `0` | `1` or `true` disables all rate limiting (public auth per-client limits and query/build per-tenant limits). |
 | `BYRAG_TRUST_PROXY` | `0` | `1` or `true` allows `X-Forwarded-For` to be used for public auth rate limits ONLY when the direct socket peer is loopback (behind a trusted local reverse proxy). Default ignores `X-Forwarded-For` completely. |
 | `RATE_LIMIT_QUERY_PER_MINUTE` | `60` (1..100000) | Per-tenant query rate limit (per minute) on `/api/query` and `/api/query/stream`. |

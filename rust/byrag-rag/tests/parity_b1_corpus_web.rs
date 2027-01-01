@@ -612,21 +612,65 @@ async fn cors_allows_configured_origin_with_credentials_and_preflight() {
 }
 
 #[tokio::test]
-async fn cors_wildcard_mirrors_origin_without_panicking() {
-    let app = start_custom(&[("ALLOWED_ORIGINS", "*")]).await;
-    let (status, headers, _) = app
+async fn cors_wildcard_disables_credentials_and_never_reflects_origin() {
+    for config in ["*", "*,https://app.example.com"] {
+        let app = start_custom(&[("ALLOWED_ORIGINS", config)]).await;
+        let (status, headers, _) = app
+            .request_with_headers(
+                "GET",
+                "/api/health",
+                &[("Origin", "https://evil.example")],
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "config {config}");
+        let allow_origin = headers
+            .get("access-control-allow-origin")
+            .expect("wildcard origin allowed")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(allow_origin, "*", "config {config} must not reflect origin");
+        assert!(
+            headers.get("access-control-allow-credentials").is_none(),
+            "config {config} must never combine wildcard with credentials"
+        );
+
+        let (pre_status, pre_headers, _) = app
+            .request_with_headers(
+                "OPTIONS",
+                "/api/query",
+                &[
+                    ("Origin", "https://evil.example"),
+                    ("Access-Control-Request-Method", "POST"),
+                    ("Access-Control-Request-Headers", "authorization,content-type"),
+                ],
+                None,
+            )
+            .await;
+        assert!(pre_status.is_success(), "preflight status {pre_status}");
+        assert_eq!(
+            pre_headers.get("access-control-allow-origin").unwrap(),
+            "*"
+        );
+        assert!(pre_headers.get("access-control-allow-credentials").is_none());
+    }
+
+    // Explicit origins still allow credentials and never emit `*`.
+    let explicit = start_custom(&[("ALLOWED_ORIGINS", "https://app.example.com")]).await;
+    let (_, headers, _) = explicit
         .request_with_headers(
             "GET",
             "/api/health",
-            &[("Origin", "https://any.example")],
+            &[("Origin", "https://app.example.com")],
             None,
         )
         .await;
-    assert_eq!(status, StatusCode::OK);
     assert_eq!(
         headers.get("access-control-allow-origin").unwrap(),
-        "https://any.example"
+        "https://app.example.com"
     );
+    assert_eq!(headers.get("access-control-allow-credentials").unwrap(), "true");
 }
 
 // --- Rate limits ------------------------------------------------------------

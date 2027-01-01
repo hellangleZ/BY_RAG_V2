@@ -527,8 +527,11 @@ pub async fn cluster_status_handler(state: State<Arc<AppState>>, req: Request) -
     }))
 }
 
-/// CORS layer matching Python `ALLOWED_ORIGINS` + `CORSMiddleware`.
-/// When `ALLOWED_ORIGINS` is empty, no CORS headers are emitted.
+/// CORS layer for `ALLOWED_ORIGINS`.
+/// - Empty list: CORS disabled (no CORS headers emitted, same as Python).
+/// - Explicit origins only: reflected/listed origins with `allow_credentials=true`.
+/// - Any `*` present: `Access-Control-Allow-Origin: *` with credentials **disabled**
+///   (never reflects an arbitrary `Origin` together with credentials).
 pub fn cors_layer(state: &Arc<AppState>) -> CorsLayer {
     let origins: Vec<HeaderValue> = state
         .config
@@ -542,24 +545,23 @@ pub fn cors_layer(state: &Arc<AppState>) -> CorsLayer {
         return CorsLayer::new();
     }
 
-    let allow_origin = if origins.len() == 1 && origins[0] == HeaderValue::from_static("*") {
-        // `ALLOWED_ORIGINS=*` with credentials mirrors the request origin (never `*`).
-        AllowOrigin::mirror_request()
-    } else {
-        // Drop any `*` mixed into an explicit list so credentials never combine with `*`.
-        let explicit: Vec<HeaderValue> = origins
-            .into_iter()
-            .filter(|value| *value != HeaderValue::from_static("*"))
-            .collect();
-        if explicit.is_empty() {
-            AllowOrigin::mirror_request()
-        } else {
-            AllowOrigin::list(explicit)
-        }
-    };
+    let has_wildcard = origins.iter().any(|value| *value == HeaderValue::from_static("*"));
+    if has_wildcard {
+        return CorsLayer::new()
+            .allow_origin(AllowOrigin::exact(HeaderValue::from_static("*")))
+            .allow_credentials(false)
+            .allow_methods([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::DELETE,
+                Method::OPTIONS,
+            ])
+            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
+    }
 
     CorsLayer::new()
-        .allow_origin(allow_origin)
+        .allow_origin(AllowOrigin::list(origins))
         .allow_credentials(true)
         .allow_methods([
             Method::GET,

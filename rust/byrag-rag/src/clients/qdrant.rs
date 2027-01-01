@@ -623,7 +623,7 @@ mod tests {
     #[test]
     fn edge_urls_use_bearer_and_direct_urls_use_api_key() {
         assert_eq!(
-            resolve_auth_mode(&config(Some("http://40.162.41.233:8000/qdrant"))),
+            resolve_auth_mode(&config(Some("http://192.0.2.1:8000/qdrant"))),
             QdrantAuthMode::Bearer
         );
         assert_eq!(
