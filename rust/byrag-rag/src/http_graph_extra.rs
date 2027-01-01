@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
-use axum::http::{header, HeaderMap, Uri};
-use axum::response::Response;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -18,7 +18,7 @@ use crate::auth::Principal;
 use crate::error::{ApiError, ApiResult};
 use crate::graph::extract::MAX_BUILD_TEXT_CHARS;
 use crate::graph::govern;
-use crate::graph::{dedup, migrate, validate_name, GraphService, Relation};
+use crate::graph::{dedup, migrate, validate_name, GraphService};
 use crate::ontology::{
     apply_preset_to_tenant, get_preset_ontology, list_ontology_presets, load_tenant_ontology,
     save_tenant_ontology, suggest_ontology_from_text, Ontology,
@@ -39,6 +39,10 @@ const MIN_SUGGEST_SAMPLE_CHARS: usize = 20;
 const MAX_SEARCH_KEYWORD_CHARS: usize = 200;
 /// Maximum characters for `from`/`to` on `/graph/path` (Python `max_length=200`).
 const MAX_PATH_ENDPOINT_CHARS: usize = 200;
+/// Maximum number of aliases accepted per entity on `/graph/dedup/confirm`.
+const MAX_CONFIRM_ALIASES: usize = 50;
+/// Maximum characters per alias on `/graph/dedup/confirm`.
+const MAX_CONFIRM_ALIAS_CHARS: usize = crate::graph::MAX_NAME_CHARS;
 
 /// Routes for all 23 Python `/graph/*` endpoints (plus existing paths), WITHOUT the auth layer.
 pub fn graph_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
@@ -69,7 +73,10 @@ pub fn graph_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             post(graph_build_file_endpoint).layer(DefaultBodyLimit::max(upload_body_cap)),
         )
         .route("/graph/data", get(graph_data_endpoint))
-        .route("/graph/documents", get(graph_documents_endpoint))
+        .route(
+            "/graph/documents",
+            get(graph_documents_endpoint).delete(delete_graph_document_root_endpoint),
+        )
         .route(
             "/graph/documents/{*source}",
             delete(delete_graph_document_endpoint),
@@ -89,6 +96,10 @@ pub fn graph_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/graph/entity/{name}/relations",
             get(graph_relations_endpoint),
         )
+        .route(
+            "/graph/entity/{name}/relations/",
+            get(graph_relations_slash_endpoint),
+        )
         .route("/graph/path", get(graph_path_endpoint))
         .route(
             "/graph/entity/{name}/neighbors",
@@ -96,6 +107,7 @@ pub fn graph_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         )
         .route("/graph/stats", get(graph_stats_endpoint))
         .route("/graph", delete(clear_graph_endpoint))
+        .route("/graph/", delete(clear_graph_slash_endpoint))
 }
 
 fn max_file_size_bytes(state: &AppState) -> usize {
@@ -116,6 +128,41 @@ fn require_build_rate_limit(state: &AppState, tenant_id: &str) -> ApiResult<()> 
         return Ok(());
     }
     state.rate_limiter.check(LimitClass::Build, tenant_id)
+}
+
+/// Starlette-style 307 redirect to `location` (preserves HTTP method when followed).
+fn redirect_307(location: &str) -> Response {
+    let mut encoded = String::with_capacity(location.len());
+    for byte in location.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+            encoded.push(*byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    match HeaderValue::from_str(&encoded) {
+        Ok(value) => (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, value)]).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// Strip any userinfo credentials and return `scheme://host[:port]` for `/graph/health`.
+fn sanitized_endpoint_origin(raw: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(raw.trim()).ok()?;
+    let host = url.host_str()?.to_string();
+    let scheme = url.scheme().to_string();
+    let host_part = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    let authority = match url.port() {
+        Some(port) => format!("{host_part}:{port}"),
+        None => host_part,
+    };
+    url.set_username("").ok();
+    url.set_password(None).ok();
+    Some(format!("{scheme}://{authority}"))
 }
 
 fn is_length_limit(error: &axum::Error) -> bool {
@@ -332,15 +379,36 @@ async fn audit_ontology_endpoint(
 // --- Graph health, build, build-file (7–9) ------------------------------------
 
 async fn graph_health_endpoint(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let configured = state.neo4j.is_configured();
     let reachable = state.neo4j.is_reachable().await;
+    let raw_uri = state
+        .config
+        .neo4j
+        .bolt_uri
+        .as_deref()
+        .or(state.config.neo4j.http_url.as_deref());
+    let uri = raw_uri.and_then(sanitized_endpoint_origin).or_else(|| {
+        raw_uri.map(|raw| {
+            // Unparseable URI strings: never echo userinfo.
+            raw.split('@').next_back().unwrap_or("").to_string()
+        })
+    });
+    let error: Option<&str> = if !configured {
+        Some("not configured")
+    } else if !reachable {
+        Some("unreachable")
+    } else {
+        None
+    };
     Json(json!({
-        "configured": state.neo4j.is_configured(),
+        "configured": configured,
         "neo4j_available": reachable,
+        "uri": uri,
+        "error": error,
     }))
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct GraphBuildRequest {
     text: String,
     #[serde(default)]
@@ -504,7 +572,16 @@ async fn dedup_candidates_endpoint(
         .neo4j
         .query_for_tenant(tenant_id, &statement.cypher, statement.parameters)
         .await?;
-    let candidates = dedup::scan_duplicate_rows(&rows, min_similarity, max_results);
+    // Offload the O(pairs) candidate-pair scan to the blocking pool so large
+    // graphs never stall tokio worker threads.
+    let candidates = crate::util::blocking(move || {
+        Ok(dedup::scan_duplicate_rows(
+            &rows,
+            min_similarity,
+            max_results,
+        ))
+    })
+    .await?;
     let count = candidates.len();
     Ok(Json(json!({
         "neo4j_available": true,
@@ -519,18 +596,51 @@ struct DedupConfirmRequest {
     entity2: Value,
 }
 
+fn validate_confirm_entity(entity: &Value, label: &str) -> ApiResult<()> {
+    let Some(obj) = entity.as_object() else {
+        return Err(ApiError::unprocessable(format!(
+            "{label} must be an object."
+        )));
+    };
+    let name = obj.get("name").and_then(Value::as_str).ok_or_else(|| {
+        ApiError::unprocessable(format!("{label}.name must be a non-blank string."))
+    })?;
+    validate_name(name)?;
+    if let Some(aliases) = obj.get("aliases").filter(|v| !v.is_null()) {
+        let items = aliases.as_array().ok_or_else(|| {
+            ApiError::unprocessable(format!("{label}.aliases must be an array of strings"))
+        })?;
+        if items.len() > MAX_CONFIRM_ALIASES {
+            return Err(ApiError::unprocessable(format!(
+                "{label}.aliases must contain at most {MAX_CONFIRM_ALIASES} entries"
+            )));
+        }
+        for item in items {
+            let alias = item.as_str().ok_or_else(|| {
+                ApiError::unprocessable(format!("{label}.aliases entries must be strings"))
+            })?;
+            if char_len(alias) > MAX_CONFIRM_ALIAS_CHARS {
+                return Err(ApiError::unprocessable(format!(
+                    "{label}.aliases entries must be at most {MAX_CONFIRM_ALIAS_CHARS} characters"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn dedup_confirm_endpoint(
     State(state): State<Arc<AppState>>,
     request: Request,
 ) -> ApiResult<Json<Value>> {
-    let _principal = caller(&request)?;
+    let principal = caller(&request)?;
     let (parts, body) = request.into_parts();
     let payload: DedupConfirmRequest = read_json(&parts.headers, body).await?;
-    if !payload.entity1.is_object() || !payload.entity2.is_object() {
-        return Err(ApiError::unprocessable(
-            "entity1 and entity2 must be objects.",
-        ));
-    }
+    validate_confirm_entity(&payload.entity1, "entity1")?;
+    validate_confirm_entity(&payload.entity2, "entity2")?;
+    // Per-tenant rate limit keyed by caller JWT tenant (shared Build bucket, honoring
+    // DISABLE_RATE_LIMIT just like `/graph/build`); checked AFTER input validation.
+    require_build_rate_limit(&state, &principal.tenant_id)?;
     Ok(Json(
         dedup::confirm_duplicate(&state, &payload.entity1, &payload.entity2).await,
     ))
@@ -629,8 +739,27 @@ async fn graph_relations_endpoint(
     validate_name(&name)?;
     require_neo4j(&state)?;
     let service = GraphService::new(&state.neo4j, &state.config.graph);
-    let relations: Vec<Relation> = service.relations(&principal.tenant_id, &name).await?;
+    let relations = service.relation_items(&principal.tenant_id, &name).await?;
     Ok(Json(json!({ "relations": relations })))
+}
+
+async fn graph_relations_slash_endpoint(Path(name): Path<String>) -> Response {
+    redirect_307(&format!(
+        "/graph/entity/{}/relations",
+        urlencode_path_segment(&name)
+    ))
+}
+
+fn urlencode_path_segment(segment: &str) -> String {
+    let mut out = String::new();
+    for byte in segment.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 async fn graph_neighbors_endpoint(
@@ -672,15 +801,36 @@ async fn graph_path_endpoint(
     require_neo4j(&state)?;
     let service = GraphService::new(&state.neo4j, &state.config.graph);
     match service.path(&principal.tenant_id, from, to, depth).await? {
-        Some(path) => Ok(Json(json!({
-            "found": true,
-            "path": {
-                "nodes": path.nodes.iter().map(|node| json!({ "name": node.name, "type": node.entity_type })).collect::<Vec<_>>(),
-                "relations": path.relations,
-            }
-        }))),
+        Some(path) => {
+            let relations: Vec<Value> = path
+                .relations
+                .iter()
+                .map(|rel| {
+                    json!({
+                        "type": rel.relation,
+                        "relation": rel.relation,
+                        "desc": rel.description,
+                        "description": rel.description,
+                        "source": rel.source,
+                        "target": rel.target,
+                        "confidence": rel.confidence,
+                    })
+                })
+                .collect();
+            Ok(Json(json!({
+                "found": true,
+                "path": {
+                    "nodes": path.nodes.iter().map(|node| json!({ "name": node.name, "type": node.entity_type })).collect::<Vec<_>>(),
+                    "relations": relations,
+                }
+            })))
+        }
         None => Ok(Json(json!({ "found": false, "path": null }))),
     }
+}
+
+async fn clear_graph_slash_endpoint() -> Response {
+    redirect_307("/graph")
 }
 
 async fn graph_stats_endpoint(

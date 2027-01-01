@@ -29,6 +29,11 @@ fn base_merge_params(tenant_id: &str, survivor: &str, merged: &str) -> Value {
 }
 
 /// Cypher statements for merging `merged` into `surviving` in a single transaction.
+///
+/// Statement 0 is a read-only existence check (`s_name`/`m_name`); callers MUST run it
+/// first and abort with 404 when it returns zero rows before sending the write batch.
+/// Every write statement also matches BOTH `(s)` and `(m)` so a concurrent delete
+/// between the pre-check and the write transaction yields zero rows (no partial writes).
 pub fn merge_statements(
     tenant_id: &str,
     surviving_name: &str,
@@ -43,9 +48,8 @@ pub fn merge_statements(
             base_merge_params(tenant_id, surviving_name, merged_name),
         ),
         Statement::new(
-            "MATCH (s:Entity {tenant_id: $tenant_id, name: $survivor})
-             MATCH (m:Entity {tenant_id: $tenant_id, name: $merged})-[r:RELATES]->(t:Entity {tenant_id: $tenant_id})
-             WHERE t.name <> $survivor
+            "MATCH (s:Entity {tenant_id: $tenant_id, name: $survivor}), (m:Entity {tenant_id: $tenant_id, name: $merged})-[r:RELATES]->(t:Entity)
+             WHERE t.tenant_id = $tenant_id AND t.name <> $survivor
              MERGE (s)-[nr:RELATES {tenant_id: $tenant_id, type: r.type}]->(t)
              ON CREATE SET nr.description = r.description, nr.confidence = r.confidence, nr.source = r.source, nr.created_at = r.created_at
              DELETE r
@@ -53,8 +57,7 @@ pub fn merge_statements(
             base_merge_params(tenant_id, surviving_name, merged_name),
         ),
         Statement::new(
-            "MATCH (s:Entity {tenant_id: $tenant_id, name: $survivor})
-             MATCH (src:Entity {tenant_id: $tenant_id})-[r:RELATES]->(m:Entity {tenant_id: $tenant_id, name: $merged})
+            "MATCH (s:Entity {tenant_id: $tenant_id, name: $survivor}), (src:Entity {tenant_id: $tenant_id})-[r:RELATES]->(m:Entity {tenant_id: $tenant_id, name: $merged})
              WHERE src.name <> $survivor
              MERGE (src)-[nr:RELATES {tenant_id: $tenant_id, type: r.type}]->(s)
              ON CREATE SET nr.description = r.description, nr.confidence = r.confidence, nr.source = r.source, nr.created_at = r.created_at
@@ -63,8 +66,7 @@ pub fn merge_statements(
             base_merge_params(tenant_id, surviving_name, merged_name),
         ),
         Statement::new(
-            "MATCH (s:Entity {tenant_id: $tenant_id, name: $survivor})
-             MATCH (m:Entity {tenant_id: $tenant_id, name: $merged})
+            "MATCH (s:Entity {tenant_id: $tenant_id, name: $survivor}), (m:Entity {tenant_id: $tenant_id, name: $merged})
              SET s.aliases = reduce(
                      acc = COALESCE(s.aliases, []),
                      a IN (COALESCE(m.aliases, []) + [$merged]) |
@@ -86,8 +88,8 @@ pub fn merge_statements(
             }),
         ),
         Statement::new(
-            "MATCH (m:Entity {tenant_id: $tenant_id, name: $merged}) DETACH DELETE m",
-            json!({ "tenant_id": tenant_id, "merged": merged_name }),
+            "MATCH (s:Entity {tenant_id: $tenant_id, name: $survivor}), (m:Entity {tenant_id: $tenant_id, name: $merged}) DETACH DELETE m RETURN count(*) AS deleted",
+            base_merge_params(tenant_id, surviving_name, merged_name),
         ),
     ];
 
@@ -102,6 +104,7 @@ pub fn merge_statements(
         statements.push(Statement::new(
             "MATCH (s:Entity {tenant_id: $tenant_id, name: $old_name})
              WHERE NOT EXISTS { MATCH (e:Entity {tenant_id: $tenant_id, name: $new_name}) }
+               AND EXISTS { MATCH (m:Entity {tenant_id: $tenant_id, name: $merged}) RETURN 1 }
              SET s.aliases = CASE
                      WHEN $old_name IN COALESCE(s.aliases, []) THEN s.aliases
                      ELSE COALESCE(s.aliases, []) + $old_name
@@ -112,6 +115,7 @@ pub fn merge_statements(
                 "tenant_id": tenant_id,
                 "old_name": surviving_name,
                 "new_name": target,
+                "merged": merged_name,
             }),
         ));
     }
@@ -153,22 +157,20 @@ pub fn validate_merge_input(
                 "new_name must be at most {MAX_NAME_CHARS} characters."
             )));
         }
+        validate_name(target)?;
     }
     Ok((survivor.to_string(), merged.to_string(), new_clean))
 }
 
-fn existence_confirmed(results: &[Vec<Value>]) -> bool {
-    let Some(rows) = results.first() else {
-        return true;
-    };
-    let Some(first) = rows.first() else {
-        return false;
-    };
-    let has_counts = first.get("s_cnt").is_some() || first.get("m_cnt").is_some();
-    if has_counts {
-        return row_u64(first, "s_cnt") > 0 && row_u64(first, "m_cnt") > 0;
-    }
-    true
+fn existence_confirmed(rows: &[Value]) -> bool {
+    rows.iter().any(|row| {
+        let has_counts = row.get("s_cnt").is_some() || row.get("m_cnt").is_some();
+        if has_counts {
+            return row_u64(row, "s_cnt") > 0 && row_u64(row, "m_cnt") > 0;
+        }
+        row.get("s_name").is_some_and(|v| !v.is_null())
+            && row.get("m_name").is_some_and(|v| !v.is_null())
+    })
 }
 
 fn name_collision(results: &[Vec<Value>]) -> bool {
@@ -213,10 +215,16 @@ pub async fn merge_entities(
         merge_description,
         target_new.as_deref(),
     );
-    let results = state.neo4j.run(&statements).await?;
-    if !existence_confirmed(&results) {
+    // Read-only existence pre-check: never send write statements when either node
+    // is missing in this tenant (Neo4j commits successful statements in a batch even
+    // when another statement matched zero rows).
+    let pre_results = state.neo4j.run(&statements[..1]).await?;
+    let pre_rows = pre_results.first().map(Vec::as_slice).unwrap_or(&[]);
+    if !existence_confirmed(pre_rows) {
         return Err(ApiError::not_found(MERGE_NOT_FOUND_MESSAGE));
     }
+    let mut results = state.neo4j.run(&statements[1..]).await?;
+    results.insert(0, pre_results.into_iter().next().unwrap_or_default());
 
     let out_migrated = cnt_at(&results, 1);
     let in_migrated = cnt_at(&results, 2);
@@ -258,5 +266,15 @@ mod tests {
             assert_eq!(stmt.parameters["tenant_id"], "tenant1");
         }
         assert!(!stmts[1].cypher.contains("'A'"));
+        // Pre-check is read-only; every write statement requires both nodes.
+        assert!(!stmts[0].cypher.contains("DELETE") && !stmts[0].cypher.contains("MERGE"));
+        assert!(stmts[4].cypher.contains("DETACH DELETE m"));
+        assert!(stmts[4].cypher.contains("name: $survivor"));
+        assert!(stmts[4].cypher.contains("name: $merged"));
+        for stmt in &stmts[1..4] {
+            assert!(stmt.cypher.contains("name: $survivor"), "{}", stmt.cypher);
+            assert!(stmt.cypher.contains("name: $merged"), "{}", stmt.cypher);
+        }
+        assert!(stmts[6].cypher.contains("MATCH (m:Entity {tenant_id: $tenant_id, name: $merged})"));
     }
 }
