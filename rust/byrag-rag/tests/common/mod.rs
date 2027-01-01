@@ -542,8 +542,19 @@ pub struct TestApp {
 }
 
 impl TestApp {
+    /// Start the mock, then the API configured by `options` plus extra env pairs
+    /// (e.g. `BYRAG_TENANT_PROJECTION_KEY`, `BYRAG_OIDC_PROVIDERS`) without mutating
+    /// process-global environment variables.
+    pub async fn start_with_extra_env(options: Options, extra: &[(&str, &str)]) -> Self {
+        Self::start_inner(options, extra).await
+    }
+
     /// Start the mock, then the API configured by `options`.
     pub async fn start(options: Options) -> Self {
+        Self::start_inner(options, &[]).await
+    }
+
+    async fn start_inner(options: Options, extra: &[(&str, &str)]) -> Self {
         let mock = Mock::start().await;
         let dir = tempfile::tempdir().expect("temp dir");
 
@@ -593,6 +604,10 @@ impl TestApp {
         if options.neo4j {
             pairs.push(("NEO4J_HTTP_URL".into(), mock.url("/neo4j/db/neo4j/tx/commit")));
             pairs.push(("NEO4J_HTTP_AUTH".into(), "Basic bW9jay1uZW80ajp0ZXN0".into()));
+        }
+        for (name, value) in extra {
+            pairs.retain(|(existing, _)| existing != *name);
+            pairs.push(((*name).to_string(), (*value).to_string()));
         }
 
         let config = Config::from_lookup(|key| {
@@ -685,6 +700,36 @@ impl TestApp {
     /// POST a JSON body and parse the JSON response.
     pub async fn post(&self, path: &str, token: Option<&str>, body: Value) -> (StatusCode, Value) {
         let (status, bytes) = self.send("POST", path, token, Some(body)).await;
+        (status, parse_json(&bytes))
+    }
+
+    /// Send a request with arbitrary headers and an optional JSON body.
+    pub async fn send_headers(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(path);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let request = match body {
+            Some(value) => builder
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(value.to_string()))
+                .expect("request"),
+            None => builder.body(Body::empty()).expect("request"),
+        };
+        let response = self.router.clone().oneshot(request).await.expect("response");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
         (status, parse_json(&bytes))
     }
 
