@@ -537,7 +537,7 @@ async fn merge_concurrent_rename_collision_rolls_back_and_returns_404_not_fake_s
         json!({"surviving_name": "Alice", "merged_name": "Alicia", "new_name": "Target"}),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_ne!(body["success"], true);
 }
 

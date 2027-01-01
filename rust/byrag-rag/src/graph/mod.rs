@@ -24,7 +24,17 @@ pub mod audit;
 pub mod build_file_extract;
 /// Bilingual entity similarity, dedup scan, confirmation and atomic merge.
 pub mod dedup;
+/// Server-side storage and validation for dedup preview/apply drafts.
+pub mod dedup_review;
+/// Batch LLM arbitration and read-only preview proposals.
+pub mod dedup_arbitration;
+/// Source-level evidence projections (`graph_store.py` pure evidence model).
+pub mod evidence;
 pub mod extract;
+/// Transactional `ByragGraph` persistence, chunk evidence writes, dismiss, undo history.
+pub mod graph_store;
+/// Chunk evidence writes, alias dismiss, and source lifecycle operations.
+pub mod graph_ops;
 /// Graph governance: neighborhoods, visualization payload, sources, clear, stats.
 pub mod govern;
 /// One-click migration of legacy Graphiti (`group_id` / `RELATES_TO`) data.
@@ -32,6 +42,14 @@ pub mod migrate;
 
 /// Atomic entity merge in a single Neo4j transaction.
 pub mod merge;
+/// Legacy guarded-Cypher merge statements kept for direct callers.
+pub mod merge_legacy;
+/// Merge projection planning and undo archive builders.
+pub mod merge_archive;
+/// Reviewed batch merge/dismiss apply and LIFO undo.
+pub mod merge_batch;
+/// Cypher statement builders for atomic merge write/pre-check batches.
+pub mod merge_cypher;
 pub mod neo4j;
 /// Ontology-guided graph building (prompt construction, normalization, upsert).
 pub mod ontology_prompt;
@@ -179,7 +197,7 @@ pub fn validate_name(name: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// Cypher: entities whose name, aliases or description contain `keyword`.
+/// Cypher: entities whose name, aliases or description contain `keyword` (ranked like Python `search_entities`).
 pub fn search_statement(keyword: &str, limit: usize) -> ApiResult<Statement> {
     validate_name(keyword)?;
     Ok(Statement::new(
@@ -191,6 +209,15 @@ pub fn search_statement(keyword: &str, limit: usize) -> ApiResult<Statement> {
                  OR toLower(COALESCE(e.description, '')) CONTAINS toLower($keyword)
                  OR ANY(a IN COALESCE(e.aliases, []) WHERE toLower(a) CONTAINS toLower($keyword))
                )
+             WITH e,
+                  CASE
+                      WHEN toLower(e.name) = toLower($keyword) THEN 0
+                      WHEN toLower(e.name) STARTS WITH toLower($keyword) THEN 1
+                      WHEN toLower(e.name) CONTAINS toLower($keyword) THEN 2
+                      WHEN ANY(a IN COALESCE(e.aliases, []) WHERE toLower(a) CONTAINS toLower($keyword)) THEN 3
+                      ELSE 4
+                  END AS match_rank
+             ORDER BY match_rank ASC, size(e.name) ASC, e.name ASC
              RETURN {ENTITY_RETURN}
              LIMIT $limit"
         ),
@@ -234,14 +261,18 @@ pub fn path_statement(from: &str, to: &str, max_depth: u32) -> ApiResult<Stateme
     let depth = max_depth.clamp(1, 6);
     Ok(Statement::new(
         format!(
-            "MATCH (a:Entity {{tenant_id: $tenant_id, name: $from_name}}),
-                   (b:Entity {{tenant_id: $tenant_id, name: $to_name}})
+            "MATCH (a:Entity {{tenant_id: $tenant_id, name: $from_name}})
+             WITH a
+             MATCH (b:Entity {{tenant_id: $tenant_id, name: $to_name}})
+             WHERE b.tenant_id = $tenant_id
              MATCH path = shortestPath((a)-[:RELATES*1..{depth}]-(b))
              WHERE ALL(n IN nodes(path) WHERE n.tenant_id = $tenant_id)
                AND ALL(r IN relationships(path) WHERE r.tenant_id = $tenant_id)
              RETURN [n IN nodes(path) | {{name: n.name, type: COALESCE(n.type, 'Concept')}}] AS nodes,
-                    [r IN relationships(path) | {{type: r.type, relation: r.type, desc: COALESCE(r.description, ''), description: COALESCE(r.description, ''),
-                                                   confidence: COALESCE(r.confidence, 0.85)}}] AS relations
+                    [r IN relationships(path) | {{type: r.type, relation: r.type,
+                                                  source: startNode(r).name, target: endNode(r).name,
+                                                  desc: COALESCE(r.description, ''), description: COALESCE(r.description, ''),
+                                                  confidence: COALESCE(r.confidence, 0.85)}}] AS relations
              LIMIT 1"
         ),
         json!({ "from_name": from, "to_name": to }),
@@ -276,9 +307,13 @@ pub fn neighbors_statement(name: &str, depth: u32) -> ApiResult<Statement> {
              OPTIONAL MATCH (n)-[r:RELATES]->(m:Entity)
              WHERE m IN scope AND n.tenant_id = $tenant_id AND m.tenant_id = $tenant_id AND r.tenant_id = $tenant_id
              RETURN n.name AS source, COALESCE(n.type, 'Concept') AS source_type,
+                    COALESCE(n.description, '') AS source_desc, COALESCE(n.aliases, []) AS source_aliases,
+                    COALESCE(n.attributes_json, '') AS source_attrs, COALESCE(n.source, '') AS source_src,
                     r.type AS relation, COALESCE(r.description, '') AS description,
                     COALESCE(r.confidence, 0.85) AS confidence,
                     m.name AS target, COALESCE(m.type, 'Concept') AS target_type,
+                    COALESCE(m.description, '') AS target_desc, COALESCE(m.aliases, []) AS target_aliases,
+                    COALESCE(m.attributes_json, '') AS target_attrs, COALESCE(m.source, '') AS target_src,
                     center.name AS center_name, COALESCE(center.type, 'Concept') AS center_type,
                     COALESCE(center.description, '') AS center_desc, COALESCE(center.aliases, []) AS center_aliases
              LIMIT {NEIGHBORS_MAX_ROWS}"

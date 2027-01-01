@@ -164,7 +164,8 @@ fn extraction_prompt_matches_python_structure() {
         "## 待抽取文本\n田小娥和黑娃\n\n## 输出要求（仅返回合法 JSON）\n{\n  \"entities\": ["
     ));
     assert!(prompt.contains("\"attributes\": {\"属性名\": \"属性值\"}"));
-    assert!(prompt.ends_with("4. 单个文本块最多抽取 30 个核心实体和 50 条关系。"));
+    assert!(prompt.contains("严禁**将代词") || prompt.contains("严禁将代词"));
+    assert!(prompt.ends_with("5. 单个文本块聚焦最核心的 12~20 个重要实体和 15~30 条高价值关系，宁缺毋滥。"));
 }
 
 #[test]
@@ -200,7 +201,8 @@ fn normalization_dedupes_merges_and_clamps() {
     ont.strict_mode = true;
     let raw_entities = vec![
         json!({"name": "Alice", "type": "人物", "aliases": ["Ally", "Alice"], "description": "", "attributes": {"role": "lead"}}),
-        json!({"name": "Alice", "type": "Person", "description": "Engineer", "aliases": ["A"], "attributes": {"team": "R&D", "empty": " "}}),
+        json!({"name": "Alice", "type": "Person", "description": "Engineer", "aliases": ["Al", "老汉"], "attributes": {"team": "R&D", "empty": " "}}),
+        json!({"name": "Acme", "type": "Organization"}),
         json!({"name": "Mystery", "type": "AlienType"}),
     ];
     let raw_relations = vec![
@@ -210,9 +212,10 @@ fn normalization_dedupes_merges_and_clamps() {
         json!({"source": "Alice", "target": "Acme", "relation": "FOOBAR_REL", "confidence": -2}),
     ];
     let (ents, rels, warnings) = ont.validate_and_normalize(&raw_entities, &raw_relations);
-    assert_eq!(ents.len(), 1);
+    assert_eq!(ents.len(), 2, "1-char/Mystery dropped in strict mode, Alice + Acme kept");
     assert_eq!(ents[0].description, "Engineer");
-    assert_eq!(ents[0].aliases, vec!["Ally", "A"]);
+    assert_eq!(ents[0].aliases, vec!["Ally", "Al"], "generic role aliases and 1-char aliases filtered");
+    assert!(warnings.iter().any(|w| w.contains("unvalidated endpoint") || w.contains("FOOBAR_REL")));
     assert_eq!(ents[0].attributes["role"], "lead");
     assert_eq!(ents[0].attributes["team"], "R&D");
     assert!(ents[0].attributes.get("empty").is_none());
@@ -230,7 +233,7 @@ fn normalization_dedupes_merges_and_clamps() {
     let (ents_strict, _, _) = ont.validate_and_normalize(&raw_entities, &[]);
     assert_eq!(
         ents_strict.len(),
-        1,
+        2,
         "strict mode drops unmodeled entity types"
     );
     assert!(!ents_strict.is_empty());
@@ -240,7 +243,7 @@ fn normalization_dedupes_merges_and_clamps() {
     non_strict.strict_mode = false;
     let (relaxed_ents, relaxed_rels, non_strict_warnings) =
         non_strict.validate_and_normalize(&raw_entities, &raw_relations);
-    assert_eq!(relaxed_ents.len(), 2);
+    assert_eq!(relaxed_ents.len(), 3);
     assert!(relaxed_rels
         .iter()
         .any(|r| r.relation == "FOOBAR_REL" && r.confidence == 0.0));

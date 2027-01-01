@@ -608,14 +608,31 @@ async fn m1_graph_build_enforces_configured_build_max_chunks_without_llm_fanout(
 #[tokio::test]
 async fn m1_graph_build_rejects_unknown_fields_spoofing_but_ignores_and_scopes_to_jwt() {
     let env = start_env(vec![]).await;
-    // Extra unknown field `tenant_id` must be ignored (Pydantic extra=ignore) while
-    // tenant stays strictly the JWT tenant. Make build succeed via mocked Neo4j + LLM.
+    // Merged baseline `GraphBuildRequest` uses `extra="forbid"`: unknown fields (`foo`)
+    // and spoofed `tenant_id` return 422 before any LLM or Neo4j call.
+    for bad_body in [
+        json!({"text": "Alice works at Acme.", "tenant_id": "victim-tenant"}),
+        json!({"text": "Alice works at Acme.", "tenant_id": "victim-tenant", "foo": 123}),
+        json!({"text": "Alice works at Acme.", "foo": 123}),
+    ] {
+        let (status, _, _) = send(
+            &env.router,
+            "POST",
+            "/graph/build",
+            Some(&env.token),
+            Some(bad_body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    // Valid body still scopes strictly to the JWT tenant (never query/body overrides).
     let (status, body, _) = send(
         &env.router,
         "POST",
         "/graph/build",
         Some(&env.token),
-        Some(json!({"text": "Alice works at Acme.", "tenant_id": "victim-tenant", "foo": 123})),
+        Some(json!({"text": "Alice works at Acme.", "source": "safe.txt"})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -634,10 +651,11 @@ async fn m1_graph_build_rejects_unknown_fields_spoofing_but_ignores_and_scopes_t
         assert_eq!(
             p,
             &json!(env.tenant_id),
-            "spoofed tenant_id must never be used"
+            "tenant_id must always come from the caller JWT"
         );
     }
 }
+
 
 // --- M-3: path / relations response keys ----------------------------------------
 

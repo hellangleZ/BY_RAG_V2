@@ -1,13 +1,20 @@
 //! Entity & relation validation and normalization against an [`Ontology`].
 //!
-//! Exact port of `ontology.py` `Ontology.validate_and_normalize` with stable
-//! insertion-order output (`Vec` + `HashMap` index maps, no `HashMap` iteration order).
+//! Port of `ontology.py` `Ontology.validate_and_normalize` on `origin/feat/fastapi-interface`
+//! (`cf5edef`):
+//! - drops noise names (pronouns, generic role/time/place words) and 1-char names;
+//! - filters generic kinship/honorific aliases (`_GENERIC_ROLE_ALIASES`), 1-char aliases,
+//!   and aliases colliding with another canonical name returned in the same chunk;
+//! - resolves relation endpoints against canonical names first, then unambiguous alias
+//!   mappings only (ambiguous aliases emit a warning and drop the relation);
+//! - enforces strict-mode unvalidated endpoints and Domain/Range constraints.
 
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
-use crate::ontology::{NormalizedEntity, NormalizedRelation, Ontology};
+use crate::ontology::{is_generic_role_alias, is_noise_entity_name, NormalizedEntity, NormalizedRelation, Ontology};
+use crate::util::char_len;
 
 fn py_truthy(value: Option<&Value>) -> bool {
     match value {
@@ -37,6 +44,37 @@ fn py_str_or_empty(value: Option<&Value>) -> String {
     }
 }
 
+fn casefold(s: &str) -> String {
+    s.trim().to_lowercase()
+}
+
+fn is_disallowed_entity_or_endpoint(name: &str) -> bool {
+    char_len(name) == 1 || is_noise_entity_name(name)
+}
+
+/// Reject git commit hashes or opaque hex hashes passed as year/date attributes
+/// (e.g. `year="a1b2c3d4e5..."`) — owner requirement: never `year=<git commit hash>`.
+pub fn is_plausible_attribute_value(key: &str, value: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    let v = value.trim();
+    let is_hex_hash = v.len() >= 7
+        && v.len() <= 64
+        && v.chars().all(|c| c.is_ascii_hexdigit())
+        && v.chars().any(|c| c.is_ascii_alphabetic());
+    if matches!(k.as_str(), "year" | "年份" | "date" | "日期" | "birth_year" | "发布年份") {
+        // A year must be a 3-4 digit number (optionally prefixed like "约2020" is rejected for non-numeric tail).
+        let digits: String = v.chars().filter(|c| c.is_ascii_digit()).collect();
+        let all_year_digits = v.chars().all(|c| c.is_ascii_digit() || c == '年' || c == '-' || c == '/');
+        if !all_year_digits || !(3..=4).contains(&digits.len()) {
+            return false;
+        }
+    }
+    if is_hex_hash {
+        return false;
+    }
+    true
+}
+
 /// Validate and normalize entities and relations against `ontology`.
 pub fn validate_and_normalize(
     ontology: &Ontology,
@@ -47,35 +85,37 @@ pub fn validate_and_normalize(
     let mut warnings: Vec<String> = Vec::new();
     let mut norm_entities: Vec<NormalizedEntity> = Vec::new();
     let mut entity_index: HashMap<String, usize> = HashMap::new();
-    let mut alias_to_canonical: HashMap<String, String> = HashMap::new();
+    let mut alias_to_canonical: HashMap<String, Vec<String>> = HashMap::new();
 
     for raw in raw_entities {
         let Some(object) = raw.as_object() else {
             continue;
         };
         let name = py_str_or_empty(object.get("name")).trim().to_string();
-        if name.is_empty() {
+        if name.is_empty() || is_disallowed_entity_or_endpoint(&name) {
             continue;
         }
         let raw_type = py_str_or_empty(object.get("type"));
         let (canon_type, matched) = ontology.normalize_entity_type(&raw_type);
         if !matched {
-            warnings.push(format!(
-                "Entity '{name}' uses unmodeled type '{canon_type}'"
-            ));
+            warnings.push(format!("Entity '{name}' uses unmodeled type '{canon_type}'"));
             if ontology.strict_mode {
                 continue;
             }
         }
 
-        let desc = py_str_or_empty(object.get("description"))
-            .trim()
-            .to_string();
+        let desc = py_str_or_empty(object.get("description")).trim().to_string();
         let mut aliases: Vec<String> = Vec::new();
         if let Some(list) = object.get("aliases").and_then(Value::as_array) {
             for item in list {
                 let a_str = py_str(item).trim().to_string();
-                if !a_str.is_empty() && a_str != name && !aliases.contains(&a_str) {
+                if !a_str.is_empty()
+                    && char_len(&a_str) >= 2
+                    && a_str != name
+                    && !is_generic_role_alias(&a_str)
+                    && !is_generic_concept_term_alias(&a_str)
+                    && !aliases.contains(&a_str)
+                {
                     aliases.push(a_str);
                 }
             }
@@ -84,12 +124,14 @@ pub fn validate_and_normalize(
         if let Some(raw_attrs) = object.get("attributes").and_then(Value::as_object) {
             for (k, v) in raw_attrs {
                 let k_s = k.trim();
-                if !k_s.is_empty() && !v.is_null() {
-                    let rendered = py_str(v).trim().to_string();
-                    if !rendered.is_empty() {
-                        attrs.insert(k_s.to_string(), Value::String(rendered));
-                    }
+                if k_s.is_empty() || v.is_null() {
+                    continue;
                 }
+                let rendered = py_str(v).trim().to_string();
+                if rendered.is_empty() || !is_plausible_attribute_value(k_s, &rendered) {
+                    continue;
+                }
+                attrs.insert(k_s.to_string(), Value::String(rendered));
             }
         }
 
@@ -118,11 +160,37 @@ pub fn validate_and_normalize(
         }
 
         for a in &aliases {
-            alias_to_canonical
-                .entry(a.to_lowercase())
-                .or_insert_with(|| name.clone());
+            let entry = alias_to_canonical.entry(casefold(a)).or_default();
+            if !entry.contains(&name) {
+                entry.push(name.clone());
+            }
         }
     }
+
+    // If the extractor returned two distinct entities in this chunk, a
+    // competing canonical name cannot safely double as an alias.
+    let canonical_names: HashSet<String> = norm_entities
+        .iter()
+        .map(|e| casefold(&e.name))
+        .collect();
+    for entity in &mut norm_entities {
+        entity.aliases.retain(|a| !canonical_names.contains(&casefold(a)));
+    }
+
+    let resolve_endpoint = |raw: &str, warnings: &mut Vec<String>| -> Option<String> {
+        if entity_index.contains_key(raw) {
+            return Some(raw.to_string());
+        }
+        let names = alias_to_canonical.get(&casefold(raw)).cloned().unwrap_or_default();
+        match names.len() {
+            1 => Some(names[0].clone()),
+            0 => Some(raw.to_string()),
+            _ => {
+                warnings.push(format!("Ambiguous alias '{raw}' in relation"));
+                None
+            }
+        }
+    };
 
     let mut norm_relations: Vec<NormalizedRelation> = Vec::new();
     let mut seen_rel_keys: HashSet<(String, String, String)> = HashSet::new();
@@ -136,15 +204,21 @@ pub fn validate_and_normalize(
         if src_raw.is_empty() || tgt_raw.is_empty() || src_raw == tgt_raw {
             continue;
         }
-        let src = alias_to_canonical
-            .get(&src_raw.to_lowercase())
-            .cloned()
-            .unwrap_or(src_raw);
-        let tgt = alias_to_canonical
-            .get(&tgt_raw.to_lowercase())
-            .cloned()
-            .unwrap_or(tgt_raw);
-        if src == tgt {
+
+        let src_opt = resolve_endpoint(&src_raw, &mut warnings);
+        let tgt_opt = resolve_endpoint(&tgt_raw, &mut warnings);
+        let (Some(src), Some(tgt)) = (src_opt, tgt_opt) else {
+            continue;
+        };
+        if ontology.strict_mode
+            && (!entity_index.contains_key(&src) || !entity_index.contains_key(&tgt))
+        {
+            warnings.push(format!(
+                "Dropped relation with an unvalidated endpoint: {src} -> {tgt}"
+            ));
+            continue;
+        }
+        if src == tgt || is_disallowed_entity_or_endpoint(&src) || is_disallowed_entity_or_endpoint(&tgt) {
             continue;
         }
 
@@ -205,6 +279,11 @@ pub fn validate_and_normalize(
     }
 
     (norm_entities, norm_relations, warnings)
+}
+
+/// Enterprise generic nouns ("系统", "服务", "模型") must not serve as cross-entity aliases either.
+fn is_generic_concept_term_alias(a: &str) -> bool {
+    crate::ontology::is_generic_concept_term(a)
 }
 
 fn push_relation(
