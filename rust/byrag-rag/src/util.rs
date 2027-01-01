@@ -148,3 +148,28 @@ mod tests {
         assert!(!is_retryable_status(StatusCode::UNPROCESSABLE_ENTITY));
     }
 }
+
+/// Maximum uncompressed bytes allowed for a single `word/document.xml` inside a `.docx` file
+/// (64 MiB uncompressed XML — prevents zip-bomb OOM).
+pub const MAX_DOCX_XML_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum characters for plain-text extracted documents accepted from one file.
+pub const MAX_EXTRACTED_TEXT_CHARS: usize = 10_000_000;
+
+/// Unified node identifier shared by cluster status and job worker records
+/// (`NODE_ID` env when non-empty, else `<hostname>-<pid>`).
+pub fn node_id() -> String {
+    if let Ok(raw) = std::env::var("NODE_ID") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let host = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()))
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "byrag-node".to_string());
+    format!("{host}-{}", std::process::id())
+}
