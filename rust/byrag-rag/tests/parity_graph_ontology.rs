@@ -1694,7 +1694,7 @@ async fn cross_tenant_user_input_cannot_spoof_tenant_id_and_errors_are_sanitized
     let (status, err) = app
         .get("/graph/search?q=a&tenant_id=victim", Some(&token_a))
         .await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(!err.to_string().contains("secret-host"));
     assert!(!err.to_string().contains("super-secret-password"));
 

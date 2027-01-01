@@ -43,8 +43,9 @@ pub enum ApiError {
     /// 501 — the route exists but the capability is not implemented.
     #[error("{0}")]
     NotImplemented(String),
-    /// 502 — a configured upstream service failed. The cause is logged; the
-    /// client only learns which service and a reference id.
+    /// Upstream service failure (rendered as HTTP 500 with a reference id,
+    /// matching original Python `_safe_error_response(500, ...)`; the cause is
+    /// logged only and never sent to the client).
     #[error("{service} failed: {detail}")]
     BadGateway {
         /// Service label, e.g. `llm`.
@@ -136,7 +137,7 @@ impl ApiError {
             Self::UnsupportedMediaType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
-            Self::BadGateway { .. } => StatusCode::BAD_GATEWAY,
+            Self::BadGateway { .. } => StatusCode::INTERNAL_SERVER_ERROR,
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -212,7 +213,7 @@ mod tests {
     #[test]
     fn upstream_errors_name_the_service_but_not_the_cause() {
         let error = ApiError::upstream("llm", "POST http://10.0.0.1/v1/responses -> 500: sk-secret");
-        assert_eq!(error.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let message = error.client_message();
         assert!(message.starts_with("The llm service failed (Reference: "));
         assert!(!message.contains("sk-secret"));

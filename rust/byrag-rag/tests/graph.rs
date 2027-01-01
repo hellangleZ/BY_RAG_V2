@@ -114,8 +114,8 @@ async fn graph_search_limits_are_bounded() {
     assert_eq!(app.get("/graph/search?q=a&limit=201", Some(&token)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(app.get("/graph/search?q=", Some(&token)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     // A malformed query string is a request error.
-    assert_eq!(app.get("/graph/search?limit=5", Some(&token)).await.0, StatusCode::BAD_REQUEST);
-    assert_eq!(app.get("/graph/search?q=a&limit=abc", Some(&token)).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(app.get("/graph/search?limit=5", Some(&token)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(app.get("/graph/search?q=a&limit=abc", Some(&token)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(app.mock.count("neo4j.search"), 0, "invalid requests never reach the database");
 
     // The keyword alias of the Python API is accepted.
@@ -251,7 +251,7 @@ async fn neighbor_depth_is_clamped() {
 
     assert_eq!(app.get("/graph/entity/A/neighbors?depth=0", Some(&token)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(app.get("/graph/entity/A/neighbors?depth=5", Some(&token)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(app.get("/graph/entity/A/neighbors?depth=x", Some(&token)).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(app.get("/graph/entity/A/neighbors?depth=x", Some(&token)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(app.mock.total_requests(), 0);
 
     let (status, _) = app.get("/graph/entity/A/neighbors", Some(&token)).await;
@@ -326,7 +326,7 @@ async fn path_parameters_are_validated() {
         "/graph/path?from=a",
     ] {
         let (status, _) = app.get(path, Some(&token)).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}");
     }
     for path in [
         "/graph/path?from=&to=b",
@@ -411,14 +411,14 @@ async fn graph_routes_fail_with_bad_gateway_when_the_database_errors() {
     );
 
     let (status, response) = app.get("/graph/search?q=a", Some(&token)).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{response}");
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
     assert!(response["detail"].as_str().unwrap().starts_with("The neo4j service failed"));
     assert!(!response.to_string().contains("Invalid input"), "{response}");
 
     // A transport-level failure is the same shape.
     app.mock.on("neo4j.search", Reply::json(401, json!({ "errors": [{ "message": "unauthorized" }] })));
     let (status, response) = app.get("/graph/search?q=a", Some(&token)).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{response}");
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
 }
 
 #[tokio::test]
@@ -466,7 +466,7 @@ async fn graph_stats_fail_with_bad_gateway_when_a_configured_database_errors() {
         .always("neo4j.stats", Reply::json(500, json!({ "errors": [{ "message": "database is down" }] })));
 
     let (status, response) = app.get("/graph/stats", Some(&token)).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{response}");
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
     assert!(!response.to_string().contains("database is down"), "{response}");
 }
 

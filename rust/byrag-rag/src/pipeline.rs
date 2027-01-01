@@ -374,11 +374,23 @@ pub fn response_body(answer: String, prepared: &Prepared, groundedness: Option<G
     body
 }
 
+/// Ensure the tenant has a built local corpus (mirrors Python `Missing required files` -> HTTP 400).
+pub fn ensure_corpus_ready(state: &AppState, tenant_id: &str) -> ApiResult<()> {
+    let corpus_path = state.corpus.corpus_path(tenant_id)?;
+    if !corpus_path.exists() {
+        return Err(ApiError::bad_request(
+            "Missing required files: corpus index. Please rebuild the database.",
+        ));
+    }
+    Ok(())
+}
+
 /// `POST /api/query`.
 pub async fn run_query(state: &AppState, tenant_id: &str, request: &QueryRequest) -> ApiResult<QueryResponse> {
     let started = Instant::now();
     let (question, top_k) = request.validate()?;
     state.rate_limiter.check(LimitClass::Query, tenant_id)?;
+    ensure_corpus_ready(state, tenant_id)?;
 
     let corpus_ver = state.corpus_versions.get_async(tenant_id).await;
     let flags = format!("v{corpus_ver};{}", cache_flags(request, top_k));

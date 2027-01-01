@@ -24,6 +24,14 @@ impl crate::auth::AuthStore {
                 "Invalid username. Use 3-64 chars of [A-Za-z0-9_.@+-].",
             ));
         }
+        let dup: bool = self.with_connection(|connection| {
+            Ok(connection
+                .query_row("SELECT 1 FROM users WHERE username = ?1", [username], |_| Ok(true))
+                .unwrap_or(false))
+        })?;
+        if dup {
+            return Err(ApiError::bad_request("Username already exists."));
+        }
         let hashed = hash_password(password, self.bcrypt_cost())?;
         self.with_connection(|connection| {
             let tenant_exists: bool = connection

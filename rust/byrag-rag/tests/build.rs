@@ -396,7 +396,7 @@ async fn an_embedding_failure_during_build_is_a_bad_gateway() {
             json!({ "documents": [{ "name": "a.md", "text": "x" }] }),
         )
         .await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{response}");
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
     assert!(response["detail"].as_str().unwrap().starts_with("The embedding service failed"));
     assert!(!response.to_string().contains("embedding backend down"));
     assert_eq!(app.mock.count("qdrant.documents.upsert"), 0, "nothing is upserted without vectors");
@@ -419,7 +419,7 @@ async fn an_inconsistent_embedding_response_is_rejected() {
             json!({ "documents": [{ "name": "a.md", "text": "x".repeat(300) }], "chunk_sizes": "100" }),
         )
         .await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{response}");
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
     assert_eq!(app.mock.count("qdrant.documents.upsert"), 0);
 }
 
@@ -650,6 +650,7 @@ async fn a_build_invalidates_the_answer_cache() {
     })
     .await;
     let (_, token) = app.register("alice").await;
+    app.seed_chunks(&TestApp::tenant_of(&app.get("/api/me", Some(&token)).await.1), &[("pre_seed", "old corpus text")]);
     app.mock
         .always("qdrant.documents.search", qdrant_points(&[]));
 

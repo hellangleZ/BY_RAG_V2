@@ -231,7 +231,7 @@ fn parse_query_i64(pairs: &[(String, String)], name: &str, default: i64) -> ApiR
         Some(raw) => raw
             .trim()
             .parse::<i64>()
-            .map_err(|_| ApiError::bad_request(format!("Invalid integer value for '{name}'"))),
+            .map_err(|_| ApiError::unprocessable(format!("Invalid integer value for '{name}'"))),
     }
 }
 
@@ -603,7 +603,7 @@ async fn graph_search_endpoint(
     let principal = caller(&request)?;
     let pairs = query_pairs(request.uri());
     let keyword = query_param(&pairs, &["q", "keyword"]).ok_or_else(|| {
-        ApiError::bad_request("Missing required query parameter 'keyword' (or 'q')")
+        ApiError::unprocessable("Missing required query parameter 'keyword' (or 'q')")
     })?;
     if keyword.trim().is_empty() {
         return Err(ApiError::unprocessable("keyword must not be empty"));
@@ -653,10 +653,10 @@ async fn graph_path_endpoint(
     let principal = caller(&request)?;
     let pairs = query_pairs(request.uri());
     let from = query_param(&pairs, &["from_entity", "from"]).ok_or_else(|| {
-        ApiError::bad_request("Missing required query parameter 'from_entity' (or 'from')")
+        ApiError::unprocessable("Missing required query parameter 'from_entity' (or 'from')")
     })?;
     let to = query_param(&pairs, &["to_entity", "to"]).ok_or_else(|| {
-        ApiError::bad_request("Missing required query parameter 'to_entity' (or 'to')")
+        ApiError::unprocessable("Missing required query parameter 'to_entity' (or 'to')")
     })?;
     if from.trim().is_empty() || to.trim().is_empty() {
         return Err(ApiError::unprocessable(

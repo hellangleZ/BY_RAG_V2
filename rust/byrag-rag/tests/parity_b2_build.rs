@@ -446,7 +446,7 @@ async fn build_rate_limit_and_embedding_failure_behave_like_tests_expect() {
             json!({"documents": [{"name": "a.md", "text": "hello"}]}),
         )
         .await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(res["detail"]
         .as_str()
         .unwrap()

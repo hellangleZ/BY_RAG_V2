@@ -16,7 +16,8 @@ async fn disable_rate_limit_env_disables_pipeline_limits_without_bootstrap() {
         ..Options::default()
     })
     .await;
-    let (_, token) = app.register("alice").await;
+    let (user, token) = app.register("alice").await;
+    app.seed_chunks(&TestApp::tenant_of(&user), &[("s0", "rate limit seed")]);
     for i in 0..8 {
         let (status, body) = app
             .post("/api/query", Some(&token), json!({"question": "hi"}))
