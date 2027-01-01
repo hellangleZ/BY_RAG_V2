@@ -28,6 +28,12 @@
       .replace(/'/g, "&#39;");
   }
 
+  // Only strict #RRGGBB may reach an SVG/CSS interpolation; anything else falls back.
+  const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+  function safeColor(value, fallback = "#38bdf8") {
+    return HEX_COLOR_RE.test(String(value ?? "")) ? String(value) : fallback;
+  }
+
   function renderMarkdown(md) {
     const escaped = escapeHtml(md || "");
     let html = escaped.replace(/```([\s\S]*?)```/g, (_, code) => `<pre><code>${code.trim()}</code></pre>`);
@@ -383,11 +389,11 @@
   function renderAssistantBubble(container, data) {
     const rd = data.routing_decision;
     const routeBadge = rd
-      ? `<span class="badge" title="Nemotron Decision (${rd.decision_ms || '?'}ms)">🧭 路由: ${[rd.use_bm25 && "BM25", rd.use_rerank && "Rerank", rd.use_graph && "Graph"].filter(Boolean).join("+") || "Vector"}</span>`
+      ? `<span class="badge" title="Nemotron Decision (${escapeHtml(rd.decision_ms || '?')}ms)">🧭 路由: ${[rd.use_bm25 && "BM25", rd.use_rerank && "Rerank", rd.use_graph && "Graph"].filter(Boolean).join("+") || "Vector"}</span>`
       : "";
     const gd = data.groundedness;
     const groundBadge = gd
-      ? `<span class="badge ${gd.verdict === "grounded" ? "badge-ok" : ""}" title="Nemotron Groundedness (${gd.decision_ms || '?'}ms)">${gd.verdict === "grounded" ? "✓ 忠实度已验证" : `⚠ ${gd.verdict}`} ${(gd.confidence * 100).toFixed(0)}%</span>`
+      ? `<span class="badge ${gd.verdict === "grounded" ? "badge-ok" : ""}" title="Nemotron Groundedness (${escapeHtml(gd.decision_ms || '?')}ms)">${gd.verdict === "grounded" ? "✓ 忠实度已验证" : `⚠ ${escapeHtml(gd.verdict)}`} ${(Number(gd.confidence) * 100).toFixed(0)}%</span>`
       : "";
 
     container.innerHTML = `
@@ -656,7 +662,7 @@
       try {
         const fd = new FormData();
         state.selectedFiles.forEach((f) => fd.append("files", f));
-        fd.append("chunk_sizes", $("#build-chunk-sizes").value.trim() || "1000");
+        fd.append("chunk_sizes", $("#build-chunk-sizes").value.trim().slice(0, 64) || "1000");
         fd.append("use_bm25", $("#build-use-bm25").checked ? "true" : "false");
 
         if (asyncMode) {
@@ -715,7 +721,7 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             url: $("#url-input").value.trim(),
-            chunk_sizes: $("#build-chunk-sizes").value.trim() || "1000",
+            chunk_sizes: $("#build-chunk-sizes").value.trim().slice(0, 64) || "1000",
             use_bm25: $("#build-use-bm25").checked,
             also_build_graph: $("#url-also-graph").checked,
           }),
@@ -904,10 +910,14 @@
       if (!p1 || !p2) return "";
       const mx = (p1.x + p2.x) / 2;
       const my = (p1.y + p2.y) / 2;
+      const ex1 = escapeHtml(p1.x.toFixed(1));
+      const ey1 = escapeHtml(p1.y.toFixed(1));
+      const ex2 = escapeHtml(p2.x.toFixed(1));
+      const ey2 = escapeHtml(p2.y.toFixed(1));
       return `
         <g>
-          <line x1="${p1.x.toFixed(1)}" y1="${p1.y.toFixed(1)}" x2="${p2.x.toFixed(1)}" y2="${p2.y.toFixed(1)}" stroke="rgba(148,163,184,0.42)" stroke-width="1.4" />
-          <text x="${mx.toFixed(1)}" y="${(my - 3).toFixed(1)}" fill="#94a3b8" font-size="9.5" text-anchor="middle">${escapeHtml(r.relation)}</text>
+          <line x1="${ex1}" y1="${ey1}" x2="${ex2}" y2="${ey2}" stroke="rgba(148,163,184,0.42)" stroke-width="1.4" />
+          <text x="${escapeHtml(mx.toFixed(1))}" y="${escapeHtml((my - 3).toFixed(1))}" fill="#94a3b8" font-size="9.5" text-anchor="middle">${escapeHtml(r.relation)}</text>
         </g>`;
     }).join("");
 
@@ -916,15 +926,17 @@
       const isCenter = centerName && e.name === centerName;
       const deg = e.degree || 1;
       const r = isCenter ? 22 : Math.max(12, Math.min(22, 10 + Math.sqrt(deg) * 3.5));
-      const color = colorMap[e.type] || "#38bdf8";
+      const color = safeColor(colorMap[e.type]);
+      const cx = escapeHtml(p.x.toFixed(1));
+      const cy = escapeHtml(p.y.toFixed(1));
       return `
         <g class="graph-node" data-entity="${escapeHtml(e.name)}" style="cursor:pointer;">
-          <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r.toFixed(1)}" fill="${color}" fill-opacity="${isCenter ? 0.96 : 0.82}" stroke="#fff" stroke-width="${isCenter ? 2.5 : 1.1}" />
-          <text x="${p.x.toFixed(1)}" y="${(p.y + r + 13).toFixed(1)}" fill="var(--text-strong)" font-size="11" font-weight="${isCenter ? 700 : 500}" text-anchor="middle">${escapeHtml(e.name)}</text>
+          <circle cx="${cx}" cy="${cy}" r="${escapeHtml(r.toFixed(1))}" fill="${color}" fill-opacity="${isCenter ? 0.96 : 0.82}" stroke="#fff" stroke-width="${isCenter ? 2.5 : 1.1}" />
+          <text x="${cx}" y="${escapeHtml((p.y + r + 13).toFixed(1))}" fill="var(--text-strong)" font-size="11" font-weight="${isCenter ? 700 : 500}" text-anchor="middle">${escapeHtml(e.name)}</text>
         </g>`;
     }).join("");
 
-    stage.innerHTML = `<svg id="graph-svg" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg"><g id="graph-viewport">${edgesSvg}${nodesSvg}</g></svg>`;
+    stage.innerHTML = `<svg id="graph-svg" viewBox="0 0 ${escapeHtml(width)} ${escapeHtml(height)}" xmlns="http://www.w3.org/2000/svg"><g id="graph-viewport">${edgesSvg}${nodesSvg}</g></svg>`;
 
     const svg = $("#graph-svg");
     const viewport = $("#graph-viewport");
@@ -1017,7 +1029,7 @@
     try {
       const res = await apiFetch(`/graph/entity/${encodeURIComponent(entityName)}/neighbors?depth=${depth}`);
       const colorMap = {};
-      (state.ontology?.entity_types || []).forEach((e) => { colorMap[e.name] = e.color; colorMap[e.label] = e.color; });
+      (state.ontology?.entity_types || []).forEach((e) => { colorMap[e.name] = safeColor(e.color); colorMap[e.label] = safeColor(e.color); });
       renderInteractiveGraph(`实体邻居 · ${entityName} (${depth}跳)`, res.entities || [], res.relations || [], colorMap, entityName);
     } catch (err) { toast(`加载邻居失败: ${err.message}`, "err"); }
   }
@@ -1040,12 +1052,12 @@
       typeSel.value = prevType;
 
       $("#graph-kpi-types").innerHTML = `<span class="badge badge-accent">${escapeHtml(ont.name)} v${escapeHtml(ont.version)}</span>` +
-        (ont.entity_types || []).slice(0, 6).map((e) => `<span class="badge"><span class="color-dot" style="background:${escapeHtml(e.color)}"></span>${escapeHtml(e.label)}</span>`).join("");
+        (ont.entity_types || []).slice(0, 6).map((e) => `<span class="badge"><span class="color-dot" style="background:${safeColor(e.color)}"></span>${escapeHtml(e.label)}</span>`).join("");
 
       $("#ontology-visual-summary").innerHTML = `
         <div class="muted">实体类型 (${ont.entity_types.length})</div>
         <div class="schema-chips">
-          ${ont.entity_types.map((e) => `<span class="badge"><span class="color-dot" style="background:${escapeHtml(e.color)}"></span>${escapeHtml(e.name)} · ${escapeHtml(e.label)}</span>`).join("")}
+          ${ont.entity_types.map((e) => `<span class="badge"><span class="color-dot" style="background:${safeColor(e.color)}"></span>${escapeHtml(e.name)} · ${escapeHtml(e.label)}</span>`).join("")}
         </div>
         <div class="muted">关系类型 & Domain/Range (${ont.relation_types.length})</div>
         <div class="schema-chips">

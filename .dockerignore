@@ -1,0 +1,30 @@
+# Secrets and local configuration (pass configuration at runtime via env / env_file)
+.env
+.env.*
+
+# Auth + multi-tenancy runtime data
+auth.db
+auth.db-shm
+auth.db-wal
+tenant_data/
+documents/
+*.pkl
+*.faiss
+*.db
+
+# Caches, virtualenvs and VCS metadata
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.git/
+.gitignore
+.dockerignore
+
+# Not needed at runtime
+tests/
+test_hybrid_search.py
+docker-compose*.yml
+Dockerfile
+*.md

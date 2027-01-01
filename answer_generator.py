@@ -1,4 +1,4 @@
-"""Answer generation using Azure OpenAI.
+"""Answer generation using the configured LLM provider.
 
 Generates grounded answers to user questions based on retrieved document
 context and optional knowledge graph context.
@@ -50,8 +50,8 @@ def generate_final_answer(
         raise ValueError("Context and user question must be provided")
 
     if not is_configured():
-        logger.warning("Azure OpenAI not configured, returning placeholder")
-        return "Azure OpenAI is not configured. Please set the required environment variables."
+        logger.warning("No LLM provider configured, returning placeholder")
+        return "No LLM provider is configured. Please set the required environment variables."
 
     max_tokens = int(os.getenv("ANSWER_MAX_TOKENS", "1024"))
     messages = _build_answer_messages(context, user_question, graph_context=graph_context)
@@ -75,7 +75,7 @@ def generate_final_answer_stream(
         raise ValueError("Context and user question must be provided")
 
     if not is_configured():
-        yield "Azure OpenAI is not configured. Please set the required environment variables."
+        yield "No LLM provider is configured. Please set the required environment variables."
         return
 
     max_tokens = int(os.getenv("ANSWER_MAX_TOKENS", "1024"))

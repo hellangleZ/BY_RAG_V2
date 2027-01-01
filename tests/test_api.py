@@ -141,11 +141,7 @@ def test_query_success_passes_tenant(client, auth_headers):
         "related_questions": [{"question_text": "Related?", "similarity": 0.9}],
     }
     with patch("api.handle_query_pipeline", return_value=mock_resp) as mock_pipe:
-        payload = {
-            "question": "What is a test?",
-            "vectorizer_params": {"model_type": "local", "model_name": "m", "device": "cpu"},
-            "use_bm25": False,
-        }
+        payload = {"question": "What is a test?", "use_bm25": False}
         resp = client.post("/api/query", json=payload, headers=auth_headers)
 
     assert resp.status_code == 200
@@ -153,13 +149,16 @@ def test_query_success_passes_tenant(client, auth_headers):
     assert body["answer"] == "A test answer."
     assert body["source_documents"][0]["text"] == "Doc text"
     assert body["source_documents"][0]["id"] == "doc1"
-    mock_pipe.assert_called_once_with(
-        tenant_id=tenant_id,
-        user_query_text="What is a test?",
-        vectorizer_config=payload["vectorizer_params"],
-        use_bm25_flag=False,
-        use_graph=False,
-    )
+    mock_pipe.assert_called_once()
+    called = mock_pipe.call_args.kwargs
+    assert called["tenant_id"] == tenant_id
+    assert called["user_query_text"] == "What is a test?"
+    assert called["use_bm25_flag"] is False
+    assert called["use_graph"] is False
+    # The embedding provider is always the server's own configuration.
+    assert called["vectorizer_config"]["model_type"] == "local"
+    assert "api_base" not in called["vectorizer_config"]
+    assert "api_key" not in called["vectorizer_config"]
 
 
 def test_query_core_error_400(client, auth_headers):

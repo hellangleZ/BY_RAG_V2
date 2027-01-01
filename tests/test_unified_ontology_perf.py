@@ -291,18 +291,20 @@ def test_async_build_job_and_cluster_status(client, auth_headers):
             files={"files": ("async_doc.txt", b"Async cluster test document.", "text/plain")},
             data={"chunk_sizes": "500", "use_bm25": "true", "also_build_graph": "false"},
         )
-    assert submit.status_code == 202, submit.text
-    job_id = submit.json()["job_id"]
+        assert submit.status_code == 202, submit.text
+        job_id = submit.json()["job_id"]
 
-    # Poll until local worker completes (should finish within <1s)
-    final = None
-    for _ in range(30):
-        r = client.get(f"/api/jobs/{job_id}", headers=auth_headers)
-        assert r.status_code == 200
-        final = r.json()
-        if final["status"] in ("completed", "failed"):
-            break
-        time.sleep(0.05)
+        # Poll until local worker completes (should finish within <1s). The patch must
+        # stay active for the whole poll: the job runs in a background thread and would
+        # otherwise race with the patch being removed.
+        final = None
+        for _ in range(30):
+            r = client.get(f"/api/jobs/{job_id}", headers=auth_headers)
+            assert r.status_code == 200
+            final = r.json()
+            if final["status"] in ("completed", "failed"):
+                break
+            time.sleep(0.05)
 
     assert final is not None
     assert final["status"] == "completed"

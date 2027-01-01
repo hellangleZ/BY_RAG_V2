@@ -6,10 +6,7 @@ This module provides:
 - Performance tracking for LLM calls, vectorization, and retrieval
 
 Usage in FastAPI:
-    from metrics import metrics, track_request_time, get_metrics_endpoint
-
-    # Add metrics endpoint
-    app.get("/metrics")(get_metrics_endpoint)
+    from metrics import metrics, track_request_time
 
     # Track request timing
     @app.post("/api/query")
@@ -23,8 +20,7 @@ import logging
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Dict, Optional, Callable, Any
-from functools import wraps
+from typing import Any, Dict, Optional
 
 logger = logging.getLogger("rag_metrics")
 
@@ -324,66 +320,3 @@ def track_request_time(endpoint: str = "unknown"):
             },
         )
 
-
-def track_llm_call(func: Callable) -> Callable:
-    """Decorator to track LLM API calls."""
-    @wraps(func)
-    def wrapper(*args, **kwargs):
-        with track_time(metrics.llm_duration, metrics.llm_calls_total, metrics.llm_errors_total):
-            start = time.perf_counter()
-            result = func(*args, **kwargs)
-            duration = time.perf_counter() - start
-
-            logger.info(
-                f"LLM call completed",
-                extra={
-                    "function": func.__name__,
-                    "duration_ms": round(duration * 1000, 2),
-                }
-            )
-            return result
-    return wrapper
-
-
-def track_embedding_call(func: Callable) -> Callable:
-    """Decorator to track embedding API calls."""
-    @wraps(func)
-    def wrapper(*args, **kwargs):
-        with track_time(metrics.embedding_duration, metrics.embedding_calls_total):
-            start = time.perf_counter()
-            result = func(*args, **kwargs)
-            duration = time.perf_counter() - start
-
-            # Try to determine batch size
-            batch_size = 1
-            if args and hasattr(args[0], "__len__"):
-                batch_size = len(args[0])
-            elif "texts" in kwargs and hasattr(kwargs["texts"], "__len__"):
-                batch_size = len(kwargs["texts"])
-
-            metrics.embedding_batch_size.observe(batch_size)
-
-            logger.info(
-                f"Embedding call completed",
-                extra={
-                    "function": func.__name__,
-                    "duration_ms": round(duration * 1000, 2),
-                    "batch_size": batch_size,
-                }
-            )
-            return result
-    return wrapper
-
-
-def get_metrics_endpoint():
-    """FastAPI endpoint handler for Prometheus metrics."""
-    from fastapi.responses import PlainTextResponse
-    return PlainTextResponse(
-        content=metrics.to_prometheus_format(),
-        media_type="text/plain"
-    )
-
-
-def get_metrics_json():
-    """Return metrics as JSON for debugging."""
-    return metrics.to_json()

@@ -2,6 +2,7 @@ import faiss
 import httpx
 import numpy as np
 import logging
+import math
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from openai import AzureOpenAI
@@ -50,7 +51,14 @@ def _get_cached_http_client(base_url: str, api_key: str) -> httpx.Client:
 @lru_cache(maxsize=4)
 def _load_local_model(model_name: str, device: str):
     """Load and cache a local SentenceTransformer model to avoid reloading per request."""
-    from sentence_transformers import SentenceTransformer
+    try:
+        from sentence_transformers import SentenceTransformer
+    except ImportError as e:
+        raise RuntimeError(
+            "Local embeddings require the optional 'sentence-transformers' package "
+            "(`pip install sentence-transformers`), or configure a remote embedding "
+            "provider (EMBEDDING_BASE_URL / AZURE_OPENAI_ENDPOINT)."
+        ) from e
     logger.info("Loading local SentenceTransformer model=%s device=%s", model_name, device)
     return SentenceTransformer(model_name, device=device)
 
@@ -101,12 +109,79 @@ def _sanitize_text(text: str) -> str:
     return cleaned if cleaned else " "
 
 
-def generate_embeddings(text, model, azure_api_key, azure_endpoint, azure_api_version):
-    """Generate a single embedding vector via Azure OpenAI."""
-    with track_time(metrics.embedding_duration, metrics.embedding_calls_total):
-        client = get_azure_client(azure_api_key, azure_endpoint, azure_api_version)
-        response = client.embeddings.create(input=[_sanitize_text(text)], model=model)
-        return response.data[0].embedding
+def _extract_embeddings_by_index(items, batch, get_index, get_embedding, provider: str) -> list:
+    """Return one embedding per input text, ordered by the response's explicit ``index``.
+
+    Raises ``RuntimeError`` (before anything is cached) when the response is short,
+    has missing/duplicate/out-of-range indices, or carries malformed vectors, so a
+    dropped or misindexed item can never mispair texts with the wrong vectors.
+    """
+    expected = len(batch)
+    if len(items) != expected:
+        raise RuntimeError(
+            f"{provider} embedding response returned {len(items)} embeddings for {expected} inputs."
+        )
+
+    by_index: dict = {}
+    for item in items:
+        idx = get_index(item)
+        if idx is None and expected == 1:
+            idx = 0  # some servers omit the index for a single-input request
+        if not isinstance(idx, int) or isinstance(idx, bool) or not 0 <= idx < expected:
+            raise RuntimeError(
+                f"{provider} embedding response contains out-of-range index {idx!r} (expected 0..{expected - 1})."
+            )
+        if idx in by_index:
+            raise RuntimeError(f"{provider} embedding response contains duplicate index {idx}.")
+        by_index[idx] = item
+
+    vectors = []
+    dim = None
+    for idx in range(expected):
+        vec = get_embedding(by_index[idx])
+        if not isinstance(vec, (list, tuple)) or not vec:
+            raise RuntimeError(f"{provider} embedding at index {idx} is empty or not a list.")
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in vec):
+            raise RuntimeError(f"{provider} embedding at index {idx} contains non-finite or non-numeric values.")
+        if dim is None:
+            dim = len(vec)
+        elif len(vec) != dim:
+            raise RuntimeError(
+                f"{provider} embedding dimension mismatch at index {idx}: {len(vec)} != {dim}."
+            )
+        vectors.append(vec)
+    return vectors
+
+
+def _embed_batches_concurrently(batches, embed_one_batch) -> list:
+    """Run ``embed_one_batch((batch_num, batch))`` over all batches (bounded concurrency)."""
+    workers = max(1, min(EMBEDDING_MAX_WORKERS, len(batches)))
+    if workers == 1:
+        return [embed_one_batch((1, batches[0]))]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(embed_one_batch, enumerate(batches, start=1)))
+
+
+def _cached_embeddings(model_tag: str, texts: list, results: list, missing_by_text: dict) -> dict:
+    """Fill ``results`` from the L1/L2 embedding cache with one batched read."""
+    keys = [runtime_cache.make_embedding_key(model_tag, text) for text in texts]
+    for idx, cached in enumerate(runtime_cache.get_embeddings(keys)):
+        if cached is not None:
+            results[idx] = cached
+        else:
+            missing_by_text.setdefault(texts[idx], []).append(idx)
+    return missing_by_text
+
+
+def _store_embeddings(model_tag: str, batch_outputs: list, missing_by_text: dict, results: list) -> None:
+    """Cache every freshly embedded text in one batched write and fill ``results``."""
+    fresh: dict = {}
+    for batch, vecs in batch_outputs:
+        for text, vec in zip(batch, vecs):
+            fresh[runtime_cache.make_embedding_key(model_tag, text)] = vec
+            for idx in missing_by_text[text]:
+                results[idx] = vec
+    runtime_cache.set_embeddings(fresh)
 
 
 def generate_embeddings_batch(texts, model, azure_api_key, azure_endpoint, azure_api_version):
@@ -122,15 +197,9 @@ def generate_embeddings_batch(texts, model, azure_api_key, azure_endpoint, azure
     sanitized = [_sanitize_text(t) for t in texts]
     model_tag = f"azure:{azure_endpoint}:{model}"
     results = [None] * len(sanitized)
-    missing_by_text: dict[str, list[int]] = {}
-
-    for idx, text in enumerate(sanitized):
-        cache_key = runtime_cache.make_embedding_key(model_tag, text)
-        cached = runtime_cache.get_embedding(cache_key)
-        if cached is not None:
-            results[idx] = cached
-        else:
-            missing_by_text.setdefault(text, []).append(idx)
+    missing_by_text: dict[str, list[int]] = _cached_embeddings(
+        model_tag, sanitized, results, {}
+    )
 
     if not missing_by_text:
         return results
@@ -144,26 +213,19 @@ def generate_embeddings_batch(texts, model, azure_api_key, azure_endpoint, azure
         batch_num, batch = batch_pair
         with track_time(metrics.embedding_duration, metrics.embedding_calls_total):
             response = client.embeddings.create(input=batch, model=model)
-            ordered_items = sorted(response.data, key=lambda item: getattr(item, "index", 0))
-            vecs = [item.embedding for item in ordered_items]
+            vecs = _extract_embeddings_by_index(
+                response.data,
+                batch,
+                lambda item: getattr(item, "index", None),
+                lambda item: getattr(item, "embedding", None),
+                "Azure OpenAI",
+            )
             metrics.embedding_batch_size.observe(len(batch))
             logger.info("Processed embedding batch %d/%d, size: %d", batch_num, len(batches), len(batch))
             return batch, vecs
 
-    workers = max(1, min(EMBEDDING_MAX_WORKERS, len(batches)))
-    if workers == 1:
-        batch_outputs = [_embed_one_batch((1, batches[0]))]
-    else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            batch_outputs = list(pool.map(_embed_one_batch, enumerate(batches, start=1)))
-
-    for batch, vecs in batch_outputs:
-        for text, vec in zip(batch, vecs):
-            cache_key = runtime_cache.make_embedding_key(model_tag, text)
-            runtime_cache.set_embedding(cache_key, vec)
-            for idx in missing_by_text[text]:
-                results[idx] = vec
-
+    batch_outputs = _embed_batches_concurrently(batches, _embed_one_batch)
+    _store_embeddings(model_tag, batch_outputs, missing_by_text, results)
     return results
 
 
@@ -177,15 +239,9 @@ def generate_openai_compatible_embeddings_batch(texts, model, api_key, api_base)
     sanitized = [_sanitize_text(t) for t in texts]
     model_tag = f"oai_compat:{api_base.rstrip('/')}:{model}"
     results = [None] * len(sanitized)
-    missing_by_text: dict[str, list[int]] = {}
-
-    for idx, text in enumerate(sanitized):
-        cache_key = runtime_cache.make_embedding_key(model_tag, text)
-        cached = runtime_cache.get_embedding(cache_key)
-        if cached is not None:
-            results[idx] = cached
-        else:
-            missing_by_text.setdefault(text, []).append(idx)
+    missing_by_text: dict[str, list[int]] = _cached_embeddings(
+        model_tag, sanitized, results, {}
+    )
 
     if not missing_by_text:
         return results
@@ -201,26 +257,21 @@ def generate_openai_compatible_embeddings_batch(texts, model, api_key, api_base)
             resp = client.post("/embeddings", json={"input": batch, "model": model})
             resp.raise_for_status()
             payload = resp.json()
-            ordered_items = sorted(payload.get("data", []), key=lambda item: item.get("index", 0))
-            vecs = [item["embedding"] for item in ordered_items]
+            if not isinstance(payload, dict):
+                raise RuntimeError("OpenAI-compatible embedding response is not a JSON object.")
+            vecs = _extract_embeddings_by_index(
+                payload.get("data") or [],
+                batch,
+                lambda item: item.get("index") if isinstance(item, dict) else None,
+                lambda item: item.get("embedding") if isinstance(item, dict) else None,
+                "OpenAI-compatible",
+            )
             metrics.embedding_batch_size.observe(len(batch))
             logger.info("Processed OpenAI-compatible embedding batch %d/%d, size: %d", batch_num, len(batches), len(batch))
             return batch, vecs
 
-    workers = max(1, min(EMBEDDING_MAX_WORKERS, len(batches)))
-    if workers == 1:
-        batch_outputs = [_embed_one_batch((1, batches[0]))]
-    else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            batch_outputs = list(pool.map(_embed_one_batch, enumerate(batches, start=1)))
-
-    for batch, vecs in batch_outputs:
-        for text, vec in zip(batch, vecs):
-            cache_key = runtime_cache.make_embedding_key(model_tag, text)
-            runtime_cache.set_embedding(cache_key, vec)
-            for idx in missing_by_text[text]:
-                results[idx] = vec
-
+    batch_outputs = _embed_batches_concurrently(batches, _embed_one_batch)
+    _store_embeddings(model_tag, batch_outputs, missing_by_text, results)
     return results
 
 
@@ -261,8 +312,13 @@ def _vectorize_texts(texts, model_type='local', label="向量", is_query=False, 
         )
         vectors = np.asarray(vectors)
     elif model_type == 'openai_compatible':
-        api_key = kwargs.get('api_key') or os.getenv('EMBEDDING_API_KEY', '')
-        api_base = kwargs.get('api_base') or os.getenv('EMBEDDING_BASE_URL')
+        api_base = kwargs.get('api_base')
+        if api_base:
+            # An explicit endpoint override must never receive the server's API key.
+            api_key = kwargs.get('api_key') or ''
+        else:
+            api_base = os.getenv('EMBEDDING_BASE_URL')
+            api_key = kwargs.get('api_key') or os.getenv('EMBEDDING_API_KEY', '')
         embedding_model = kwargs.get('embedding_model') or os.getenv('EMBEDDING_MODEL', 'jinaai/jina-embeddings-v5-omni-small')
         vectors = generate_openai_compatible_embeddings_batch(
             prepared_texts,
@@ -278,6 +334,10 @@ def _vectorize_texts(texts, model_type='local', label="向量", is_query=False, 
         raise TypeError("向量化结果不是 numpy.ndarray")
     if vectors.ndim == 1:
         vectors = vectors.reshape(1, -1)
+    if vectors.shape[0] != len(prepared_texts):
+        raise RuntimeError(
+            f"{label}数量 ({vectors.shape[0]}) 与输入文本数量 ({len(prepared_texts)}) 不匹配"
+        )
 
     logger.info("%s维度: %s", label, vectors.shape)
     return np.ascontiguousarray(vectors, dtype='float32')
@@ -337,28 +397,3 @@ def build_vector_db(question_vectors, document_vectors):
 
     logger.info("构建完成 - 问题索引总数: %d, 文档索引总数: %d", indices['questions'].ntotal, indices['documents'].ntotal)
     return indices
-
-
-def verify_vector_consistency(vectors, expected_count, name="向量"):
-    """
-    验证向量的一致性。
-
-    参数:
-        vectors (numpy.ndarray): 要验证的向量。
-        expected_count (int): 期望的向量数量。
-        name (str): 向量的名称，用于日志输出。
-
-    """
-    if not isinstance(vectors, np.ndarray):
-        raise TypeError(f"{name}必须是 numpy.ndarray 类型")
-
-    if vectors.ndim != 2:
-        raise ValueError(f"{name}必须是二维数组，当前维度: {vectors.ndim}")
-
-    if vectors.shape[0] != expected_count:
-        raise ValueError(f"{name}数量 ({vectors.shape[0]}) 与期望数量 ({expected_count}) 不匹配")
-
-    if not np.isfinite(vectors).all():
-        raise ValueError(f"{name}包含无效值 (NaN 或 Inf)")
-
-    logger.info(f"{name}验证通过 - 形状: {vectors.shape}")
