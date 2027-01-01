@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use crate::auth::{bearer_token, Principal, UserPublic};
 use crate::error::{ApiError, ApiResult};
 use crate::metrics::Counter;
-use crate::pipeline::{self, QueryRequest, QueryResponse};
+use crate::pipeline::{self, QueryRequest, QueryResponse, RetrieveRequest, RetrieveResponse};
 use crate::state::AppState;
 use crate::stream;
 
@@ -41,6 +41,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/me/", get(me))
         .route("/api/query", post(query))
         .route("/api/query/stream", post(query_stream))
+        .route("/api/retrieve", post(retrieve))
         .route("/api/build", post(crate::ingest_pipeline::build_endpoint))
         .route("/api/build/upload", post(crate::ingest_pipeline::build_endpoint))
         .route("/api/build-url", post(crate::url_fetch::build_url_endpoint))
@@ -210,6 +211,17 @@ async fn query(
     let (parts, body) = request.into_parts();
     let payload = read_json::<QueryRequest>(parts.headers, body).await?;
     let response = pipeline::run_query(&state, &principal.tenant_id, &payload).await?;
+    Ok(Json(response))
+}
+
+async fn retrieve(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> ApiResult<Json<RetrieveResponse>> {
+    let principal = caller(request.extensions())?;
+    let (parts, body) = request.into_parts();
+    let payload = read_json::<RetrieveRequest>(parts.headers, body).await?;
+    let response = pipeline::run_retrieve(&state, &principal.tenant_id, &payload).await?;
     Ok(Json(response))
 }
 

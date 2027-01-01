@@ -23,11 +23,11 @@ async fn run_query_once(
 ) -> byrag_rag::pipeline::QueryResponse {
     let req = QueryRequest {
         question: question.to_string(),
-        use_bm25: true,
-        use_graph: false,
+        use_bm25: Some(true),
+        use_graph: Some(false),
         use_rerank: Some(false),
-        auto_route: false,
-        check_groundedness: false,
+        auto_route: Some(false),
+        check_groundedness: Some(false),
         top_k: Some(5),
     };
     pipeline::run_query(&app.state, tenant, &req)

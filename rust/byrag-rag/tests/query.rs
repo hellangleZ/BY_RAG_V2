@@ -103,10 +103,11 @@ async fn the_answer_prompt_carries_the_question_and_the_context() {
     let request = app.mock.last("llm.responses").expect("llm request");
     assert_eq!(request.body["model"], "mock-model");
     let instructions = request.body["instructions"].as_str().expect("instructions");
-    assert!(instructions.contains("不要编造"), "{instructions}");
+    assert!(instructions.contains("禁止编造"), "{instructions}");
+    assert!(instructions.contains("[1] 或 [1][2]"), "{instructions}");
     let user_message = request.body["input"][0]["content"].as_str().expect("user message");
     assert!(user_message.contains("用户问题：What is the capital of France?"), "{user_message}");
-    assert!(user_message.contains("相关文档片段：\nThe capital of France is Paris."), "{user_message}");
+    assert!(user_message.contains("相关文档片段：\n[1] The capital of France is Paris."), "{user_message}");
     assert!(!user_message.contains("知识图谱上下文"), "{user_message}");
     assert_eq!(request.header("authorization"), Some("Bearer mock-llm-key"));
 }
@@ -272,7 +273,10 @@ async fn channels_are_fused_with_rrf_and_provenance() {
     let b = by_id("b");
     assert!((b["rrf_score"].as_f64().unwrap() - expected_b).abs() < 1e-6, "{b}");
     assert_eq!(b["matched_via"], json!(["document_vector"]));
-    assert!(b.get("bm25_score").is_none());
+    assert!(b["bm25_score"].is_null(), "{b}");
+    assert!(b["rerank_score"].is_null(), "{b}");
+    assert_eq!(a["final_rank"], 1);
+    assert_eq!(a["retrieval_rank"], 1);
 
     // The question channel resolves through the local corpus, so its hits carry the corpus text.
     assert_eq!(a["text"], "alpha document about qdrant");
@@ -694,15 +698,19 @@ async fn auto_route_respects_availability() {
         .post("/api/query", Some(&token), json!({ "question": "q", "auto_route": true }))
         .await;
     assert_eq!(status, StatusCode::OK, "{response}");
-    assert_eq!(response["routing_decision"]["use_graph"], false);
+    // Python `select_channels` calls `route_query(..., graph_available=True, ...)` and checks reachability in graph lookup.
+    assert_eq!(response["routing_decision"]["use_graph"], true, "{response}");
+    assert_eq!(response["routing_decision"]["route_source"], "model");
+    assert_eq!(response["routing_decision"]["graph_status"], "unavailable");
+    assert_eq!(response["graph_enhanced"], false);
     assert_eq!(response["routing_decision"]["use_bm25"], false, "the tenant has no chunks");
     assert_eq!(response["routing_decision"]["use_rerank"], false, "the reranker is not configured");
-    assert!(response.get("graph_context").is_none());
+    assert!(response["graph_context"].is_null());
     assert_eq!(app.mock.count("neo4j.search"), 0);
 }
 
 #[tokio::test]
-async fn auto_route_retries_a_throttled_decision() {
+async fn auto_route_throttled_decision_falls_back_without_retries_like_python() {
     let app = TestApp::start(Options {
         decision: true,
         decision_max_retries: 2,
@@ -710,17 +718,17 @@ async fn auto_route_retries_a_throttled_decision() {
     })
     .await;
     let (_, token) = app.register("alice").await;
-    app.mock.on("decide", Reply::json(429, json!({ "error": "rate limited" })));
-    app.mock.on("decide", Reply::json(503, json!({ "error": "unavailable" })));
-    app.mock.on("decide", routing_reply("no", "no", "no"));
+    app.mock.always("decide", Reply::json(429, json!({ "error": "rate limited" })));
     app.seed_chunks(&TestApp::tenant_of(&app.get("/api/me", Some(&token)).await.1), &[("seed_chunk_0", "seed corpus content for retrieval and routing")]);
 
     let (status, response) = app
         .post("/api/query", Some(&token), json!({ "question": "q", "auto_route": true }))
         .await;
     assert_eq!(status, StatusCode::OK, "{response}");
+    // Python `decision_client._post_decide` swallows errors once and `select_channels` returns route_source="fallback".
+    assert_eq!(response["routing_decision"]["route_source"], "fallback");
     assert_eq!(response["routing_decision"]["use_graph"], false);
-    assert_eq!(app.mock.count("decide"), 3);
+    assert_eq!(app.mock.count("decide"), 1);
 }
 
 #[tokio::test]
@@ -748,9 +756,10 @@ async fn auto_route_fails_open_when_the_decision_never_answers() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{response}");
-    // No verdict: the requested defaults stand and no routing_decision is reported.
-    assert!(response.get("routing_decision").is_none(), "{response}");
-    assert_eq!(app.mock.count("decide"), 3, "one attempt plus two retries");
+    // Feat contract: local fallback routing is reported with route_source="fallback".
+    assert_eq!(response["routing_decision"]["route_source"], "fallback", "{response}");
+    assert_eq!(response["routing_decision"]["use_bm25"], true);
+    assert_eq!(app.mock.count("decide"), 1, "feat decision_client does not retry");
     assert_eq!(response["channels_used"], json!(["document_vector", "bm25"]));
 }
 
@@ -770,13 +779,13 @@ async fn auto_route_does_not_retry_client_errors() {
             .post("/api/query", Some(&token), json!({ "question": "q", "auto_route": true }))
             .await;
         assert_eq!(http_status, StatusCode::OK, "{status}: {response}");
-        assert!(response.get("routing_decision").is_none());
+        assert_eq!(response["routing_decision"]["route_source"], "fallback", "{status}: {response}");
         assert_eq!(app.mock.count("decide"), before + 1, "status {status} must not be retried");
     }
 }
 
 #[tokio::test]
-async fn auto_route_is_ignored_without_a_decision_service() {
+async fn auto_route_without_a_decision_service_reports_unconfigured_local_routing() {
     let app = TestApp::start(Options::default()).await;
     let (_, token) = app.register("alice").await;
     app.seed_chunks(&TestApp::tenant_of(&app.get("/api/me", Some(&token)).await.1), &[("seed_chunk_0", "seed corpus content for retrieval and routing")]);
@@ -785,7 +794,9 @@ async fn auto_route_is_ignored_without_a_decision_service() {
         .post("/api/query", Some(&token), json!({ "question": "q", "auto_route": true }))
         .await;
     assert_eq!(status, StatusCode::OK, "{response}");
-    assert!(response.get("routing_decision").is_none());
+    assert_eq!(response["routing_decision"]["route_source"], "unconfigured");
+    assert_eq!(response["routing_decision"]["use_graph"], false);
+    assert_eq!(response["routing_decision"]["graph_status"], "skipped");
     assert_eq!(app.mock.count("decide"), 0, "an unconfigured service is never called");
     // The vector channels still run: the shared collections may hold data for the tenant.
     assert_eq!(app.mock.count("embeddings"), 1);
@@ -872,7 +883,7 @@ async fn rerank_is_on_by_default_when_configured_and_can_be_disabled() {
         .await;
     assert_eq!(doc_ids(&response), ["a", "b"]);
     assert_eq!(app.mock.count("rerank"), 1, "no second rerank call");
-    assert!(response["source_documents"][0].get("rerank_score").is_none());
+    assert!(response["source_documents"][0]["rerank_score"].is_null());
 }
 
 #[tokio::test]
@@ -907,7 +918,8 @@ async fn rerank_fails_open_to_rrf_order() {
         assert_eq!(status, StatusCode::OK, "{label}: {response}");
         assert_eq!(doc_ids(&response), ["a", "b"], "{label}");
         for document in response["source_documents"].as_array().unwrap() {
-            assert!(document.get("rerank_score").is_none(), "{label}: {document}");
+            assert!(document["rerank_score"].is_null(), "{label}: {document}");
+            assert_eq!(response["routing_decision"]["rerank_status"], "fallback");
         }
         assert!(!response.to_string().contains("reranker crashed"), "{label}");
         // The answer is still generated.
@@ -946,7 +958,11 @@ async fn groundedness_is_reported_when_requested() {
     assert_eq!(status, StatusCode::OK, "{response}");
     assert_eq!(response["groundedness"]["verdict"], "grounded");
     assert_eq!(response["groundedness"]["confidence"], 0.9877);
-    assert_eq!(response["groundedness"]["probabilities"]["grounded"], 0.99);
+    assert_eq!(response["groundedness"]["checked_claims"], 1);
+    assert_eq!(response["groundedness"]["total_claims"], 1);
+    assert_eq!(response["groundedness"]["fully_checked"], true);
+    assert_eq!(response["groundedness"]["checks"][0]["verdict"], "grounded");
+    assert!(response["groundedness"]["decision_ms"].is_number());
 
     let decision = app.mock.last("decide").expect("decision request");
     let state = decision.body["state"].as_str().unwrap();
@@ -969,14 +985,14 @@ async fn groundedness_is_omitted_when_not_requested_or_unavailable() {
     );
 
     let (_, response) = app.post("/api/query", Some(&token), json!({ "question": "q" })).await;
-    assert!(response.get("groundedness").is_none());
+    assert!(response["groundedness"].is_null(), "{response}");
     assert_eq!(app.mock.count("decide"), 0);
 
-    // Requested, but the decision service is not configured: fail open.
+    // Requested, but the decision service is not configured: Python `check_groundedness` returns None -> JSON null.
     let (_, response) = app
         .post("/api/query", Some(&token), json!({ "question": "q", "check_groundedness": true }))
         .await;
-    assert!(response.get("groundedness").is_none());
+    assert!(response["groundedness"].is_null(), "{response}");
     assert_eq!(response["answer"], "mock answer");
 }
 
@@ -1030,7 +1046,7 @@ async fn graph_context_is_included_in_the_prompt() {
 
     let llm = app.mock.last("llm.responses").expect("llm request");
     let user_message = llm.body["input"][0]["content"].as_str().unwrap();
-    assert!(user_message.contains("知识图谱上下文：\n相关实体："), "{user_message}");
+    assert!(user_message.contains("知识图谱上下文：\n[G] 相关实体："), "{user_message}");
 
     // Every graph statement is tenant-scoped and the credential is the pre-encoded one.
     for key in ["neo4j.search", "neo4j.relations"] {
@@ -1253,7 +1269,7 @@ async fn streaming_emits_meta_deltas_and_done() {
     let body = String::from_utf8(bytes.to_vec()).expect("utf-8");
     let events = byrag_rag::stream::parse_sse(&body);
     let names: Vec<&str> = events.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(names, ["meta", "delta", "delta", "done"], "{body}");
+    assert_eq!(names, ["meta", "delta", "delta", "verifying", "done"], "{body}");
 
     let meta = &events[0].1;
     assert_eq!(doc_ids(meta), ["c0"]);
@@ -1262,10 +1278,14 @@ async fn streaming_emits_meta_deltas_and_done() {
 
     assert_eq!(events[1].1["content"], "巴黎");
     assert_eq!(events[2].1["content"], "是法国的首都。");
+    assert!(events[3].1["timings_ms"].is_object());
 
-    let done = &events[3].1;
+    let done = &events[4].1;
     assert_eq!(done["answer"], "巴黎是法国的首都。");
     assert_eq!(done["groundedness"]["verdict"], "grounded");
+    assert_eq!(done["groundedness"]["checked_claims"], 1);
+    assert!(done["timings_ms"]["generation"].is_number());
+    assert!(done["timings_ms"]["first_text"].is_number());
     assert!(done["latency_ms"].as_f64().is_some());
 
     // The upstream request asked for a stream.
@@ -1348,7 +1368,8 @@ async fn an_upstream_stream_failure_becomes_an_error_event() {
     let events = byrag_rag::stream::parse_sse(&body);
     let names: Vec<&str> = events.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(names, ["meta", "error"], "{body}");
-    assert!(events[1].1["detail"].as_str().unwrap().starts_with("Answer generation failed (Reference: "));
+    assert_eq!(events[1].1["code"], "interrupted", "{body}");
+    assert_eq!(events[1].1["detail"], "回答生成中断，请重新提问。");
 
     // A rejected connection fails before any frame is sent.
     app.mock.on("llm.responses", Reply::json(401, json!({ "error": "bad key" })));
@@ -1358,6 +1379,7 @@ async fn an_upstream_stream_failure_becomes_an_error_event() {
     assert_eq!(status, StatusCode::OK);
     let events = byrag_rag::stream::parse_sse(&String::from_utf8_lossy(&bytes));
     assert_eq!(events.last().unwrap().0, "error");
+    assert_eq!(events.last().unwrap().1["code"], "interrupted");
     assert!(!String::from_utf8_lossy(&bytes).contains("bad key"));
 }
 

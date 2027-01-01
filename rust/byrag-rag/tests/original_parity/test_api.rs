@@ -265,7 +265,8 @@ async fn test_query_default_local_params() {
     let resp = app.post_json("/api/query", Some(&token), json!({"question": "DefaultParamsToken"})).await;
     assert_eq!(resp.status, StatusCode::OK, "{}", resp.text());
     let body = resp.json();
-    assert!(body.get("routing_decision").is_none() || body["routing_decision"].is_null());
+    assert_eq!(body["routing_decision"]["route_source"], "manual", "{body}");
+    assert_eq!(body["routing_decision"]["use_bm25"], false, "{body}");
     let channels_used: Vec<&str> = body["channels_used"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
     assert!(!channels_used.contains(&"bm25"), "default query must have use_bm25=false, channels_used={channels_used:?}");
     // Qdrant search filter confirms tenant isolation.
