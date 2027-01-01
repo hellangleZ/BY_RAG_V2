@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "rust/byrag-types",
     "rust/byrag-memory",
-    "rust/byrag-models",
     "rust/byrag-vector",
     "rust/byrag-vector-adapter",
     "rust/byrag-bench",
@@ -21,7 +20,6 @@ publish = false
 [workspace.dependencies]
 byrag-types = { path = "rust/byrag-types" }
 byrag-memory = { path = "rust/byrag-memory" }
-byrag-models = { path = "rust/byrag-models" }
 byrag-vector = { path = "rust/byrag-vector" }
 byrag-vector-adapter = { path = "rust/byrag-vector-adapter" }
 byrag-bench = { path = "rust/byrag-bench" }

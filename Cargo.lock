@@ -250,21 +250,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "byrag-models"
-version = "0.1.0"
-dependencies = [
- "axum",
- "futures-util",
- "rand 0.9.5",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "byrag-rag"
 version = "0.1.0"
 dependencies = [

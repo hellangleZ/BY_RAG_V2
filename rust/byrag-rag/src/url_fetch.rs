@@ -230,6 +230,8 @@ fn parse_integer_ip(host: &str) -> Option<IpAddr> {
 }
 
 fn validate_host(host: &str) -> Result<(), String> {
+    // Strip trailing DNS root dot(s) ("localhost.", "foo.local.", "127.0.0.1.") before matching.
+    let host = host.trim_end_matches('.');
     let host_lower = host.to_ascii_lowercase();
     if host_lower == "localhost"
         || host_lower == "localhost.localdomain"
@@ -317,7 +319,17 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
     }
 }
 
+fn fetch_client_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(u64, u64, bool), reqwest::Client>> {
+    static CLIENTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(u64, u64, bool), reqwest::Client>>> =
+        std::sync::OnceLock::new();
+    CLIENTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 fn build_fetch_client(allow_private_for_test: bool) -> Result<reqwest::Client, String> {
+    let key = (15_000u64, 15_000u64, allow_private_for_test);
+    if let Some(client) = fetch_client_cache().lock().ok().and_then(|m| m.get(&key).cloned()) {
+        return Ok(client);
+    }
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15))
@@ -329,9 +341,13 @@ fn build_fetch_client(allow_private_for_test: bool) -> Result<reqwest::Client, S
     if !allow_private_for_test {
         builder = builder.dns_resolver(Arc::new(PublicOnlyResolver));
     }
-    builder
+    let client = builder
         .build()
-        .map_err(|err| format!("Unable to build HTTP client: {err}"))
+        .map_err(|err| format!("Unable to build HTTP client: {err}"))?;
+    if let Ok(mut m) = fetch_client_cache().lock() {
+        m.entry(key).or_insert_with(|| client.clone());
+    }
+    Ok(client)
 }
 
 /// Validate URL scheme and block private/loopback/link-local/reserved addresses (DNS-resolved).
@@ -476,10 +492,52 @@ fn extract_charset(content_type: &str) -> Option<String> {
     None
 }
 
+fn regex_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, regex::Regex>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, regex::Regex>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut m = std::collections::HashMap::new();
+        // Pre-populate the known HTML extraction patterns so steady-state requests never compile regexes.
+        for pat in [
+            r"(?is)<title[^>]*>(.*?)</title>",
+            r"(?s)<!--.*?-->",
+            r"(?is)<script\b[^>]*>.*?</script\s*>",
+            r"(?is)<style\b[^>]*>.*?</style\s*>",
+            r"(?is)<noscript\b[^>]*>.*?</noscript\s*>",
+            r"(?is)<nav\b[^>]*>.*?</nav\s*>",
+            r"(?is)<footer\b[^>]*>.*?</footer\s*>",
+            r"(?is)<header\b[^>]*>.*?</header\s*>",
+            r"(?is)<title\b[^>]*>.*?</title\s*>",
+        ] {
+            if let Ok(re) = regex::Regex::new(pat) {
+                m.insert(pat.to_string(), re);
+            }
+        }
+        std::sync::Mutex::new(m)
+    })
+}
+
+fn cached_regex(pattern: &str) -> Option<regex::Regex> {
+    if let Some(re) = regex_cache()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(pattern).cloned())
+    {
+        return Some(re);
+    }
+    let re = regex::Regex::new(pattern).ok()?;
+    if let Ok(mut m) = regex_cache().lock() {
+        if m.len() < 256 {
+            m.insert(pattern.to_string(), re.clone());
+        }
+    }
+    Some(re)
+}
+
 fn regex_replace_all(pattern: &str, input: &str, replacement: &str) -> String {
-    regex::Regex::new(pattern)
+    cached_regex(pattern)
         .map(|re| re.replace_all(input, replacement).into_owned())
-        .unwrap_or_else(|_| input.to_string())
+        .unwrap_or_else(|| input.to_string())
 }
 
 /// Extract `(title, text)` from plain text, Markdown or HTML bytes.
@@ -500,8 +558,7 @@ pub fn extract_readable_text(
         return Ok((fallback_host.to_string(), text));
     }
 
-    let title = regex::Regex::new(r"(?is)<title[^>]*>(.*?)</title>")
-        .ok()
+    let title = cached_regex(r"(?is)<title[^>]*>(.*?)</title>")
         .and_then(|re| {
             re.captures(&html)
                 .and_then(|c| c.get(1))
@@ -746,6 +803,13 @@ async fn build_url_endpoint_inner(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn trailing_dot_localhost_and_local_domains_are_rejected() {
+        for bad in ["http://localhost./", "http://foo.local./", "http://127.0.0.1./admin"] {
+            assert!(validate_public_url(bad).is_err(), "{bad}");
+        }
+    }
+
     use super::*;
 
     #[test]
