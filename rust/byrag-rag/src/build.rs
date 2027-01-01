@@ -292,7 +292,7 @@ pub fn question_messages(chunk: &str, per_chunk: usize) -> Vec<Message> {
 /// Generate questions for every chunk with bounded concurrency.
 ///
 /// A failing chunk is recorded in `errors` and skipped; the others still count.
-async fn generate_questions(
+pub(crate) async fn generate_questions(
     llm: &LlmClient,
     chunks: &[Chunk],
     per_chunk: usize,
@@ -344,13 +344,37 @@ async fn generate_questions(
 /// Run the ingestion pipeline for one tenant.
 pub async fn build(state: &AppState, tenant_id: &str, request: &BuildRequest) -> ApiResult<BuildOutcome> {
     let (documents, sizes) = validate(request, state.config.build.max_document_chars, state.config.build.max_chunks)?;
-    state.rate_limiter.check(crate::rate_limit::LimitClass::Build, tenant_id)?;
+    if !state.config.compat.disable_rate_limit {
+        state.rate_limiter.check(crate::rate_limit::LimitClass::Build, tenant_id)?;
+    }
+    run_replace_build(
+        state,
+        tenant_id,
+        documents,
+        sizes,
+        request.generate_questions,
+        true,
+        true,
+    )
+    .await
+}
+
+/// Replace-by-`doc_id` ingestion shared by `build()` and JSON `/api/build` (callers rate-limit).
+pub(crate) async fn run_replace_build(
+    state: &AppState,
+    tenant_id: &str,
+    documents: Vec<(String, String)>,
+    sizes: Vec<usize>,
+    generate_q: bool,
+    use_bm25: bool,
+    persist_metadata: bool,
+) -> ApiResult<BuildOutcome> {
     if !state.embedding.is_configured() || !state.qdrant.is_configured() {
         return Err(ApiError::unavailable(
             "Ingestion requires the embedding service and the vector store (set EMBEDDING_BASE_URL and QDRANT_URL).",
         ));
     }
-    if request.generate_questions && !state.llm.is_configured() {
+    if generate_q && !state.llm.is_configured() {
         return Err(ApiError::unavailable(
             "Question generation requires the LLM (set LLM_BASE_URL and LLM_MODEL).",
         ));
@@ -431,7 +455,7 @@ pub async fn build(state: &AppState, tenant_id: &str, request: &BuildRequest) ->
     state.metrics.chunks_indexed_total.add(outcome.chunk_points as u64);
     state.metrics.documents_indexed_total.add(documents.len() as u64);
 
-    if request.generate_questions {
+    if generate_q {
         let per_chunk = state.config.build.questions_per_chunk;
         let generated = generate_questions(
             &state.llm,
@@ -486,18 +510,75 @@ pub async fn build(state: &AppState, tenant_id: &str, request: &BuildRequest) ->
                 .collect();
             let corpus_for_questions = corpus.clone();
             blocking(move || corpus_for_questions.insert_questions(&rows)).await?;
-            for document in &mut outcome.documents {
-                document.questions = generated
-                    .iter()
-                    .filter(|(_, chunk_id)| chunk_id.starts_with(&format!("{}_size_", document.doc_id)))
-                    .count();
-            }
+            attribute_questions_to_documents(&mut outcome, &all_chunks, &generated);
         }
     }
 
+    if persist_metadata {
+        persist_json_build_metadata(state, tenant_id, &documents, use_bm25)?;
+    }
+
     state.cache.invalidate_tenant(tenant_id);
-    state.corpus_versions.bump(tenant_id);
+    state.corpus_versions.bump_async(tenant_id).await;
     Ok(outcome)
+}
+
+/// Assign generated questions to `DocumentResult`s by owning chunk (handles CSV row ids too).
+pub(crate) fn attribute_questions_to_documents(
+    outcome: &mut BuildOutcome,
+    all_chunks: &[Chunk],
+    generated: &[(String, String)],
+) {
+    let owner: HashMap<&str, &str> = all_chunks
+        .iter()
+        .map(|chunk| (chunk.id.as_str(), chunk.source.as_str()))
+        .collect();
+    for document in &mut outcome.documents {
+        document.questions = 0;
+    }
+    for (_, chunk_id) in generated {
+        if let Some(source) = owner.get(chunk_id.as_str()) {
+            if let Some(document) = outcome.documents.iter_mut().find(|doc| &doc.doc_id == source) {
+                document.questions += 1;
+            }
+        }
+    }
+}
+
+fn persist_json_build_metadata(
+    state: &AppState,
+    tenant_id: &str,
+    documents: &[(String, String)],
+    use_bm25: bool,
+) -> ApiResult<()> {
+    let tenant_data = &state.tenant_data;
+    let docs_dir = tenant_data.ensure_documents_dir(tenant_id)?;
+    let mut file_hashes = tenant_data.file_hashes(tenant_id)?;
+    let mut processed_entries = Vec::new();
+    for (doc_id, text) in documents {
+        let hash = crate::ingest_files::sha256_hex(text.as_bytes());
+        write_stored_file(&docs_dir.join(doc_id), text.as_bytes())?;
+        file_hashes.insert(doc_id.clone(), hash.clone());
+        processed_entries.push((doc_id.clone(), hash));
+    }
+    tenant_data.save_file_hashes(tenant_id, &file_hashes)?;
+    tenant_data.record_processed(tenant_id, &processed_entries)?;
+    tenant_data.set_bm25_enabled(tenant_id, use_bm25)?;
+    Ok(())
+}
+
+fn write_stored_file(path: &std::path::Path, bytes: &[u8]) -> ApiResult<()> {
+    let mut tmp_name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_default();
+    tmp_name.push(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
+    let tmp = path.with_file_name(tmp_name);
+    std::fs::write(&tmp, bytes).map_err(|err| ApiError::internal("write stored document", err))?;
+    std::fs::rename(&tmp, path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        ApiError::internal("store document", err)
+    })
 }
 
 #[cfg(test)]

@@ -486,6 +486,19 @@ impl TenantCorpus {
                 }
             }
             let total_chunks = total_chunks.max(0) as usize;
+            // Honor the persisted `use_bm25` flag when ingestion recorded one
+            // (`.bm25_enabled` in the tenant directory); otherwise default to available.
+            let bm25_flag = self
+                .path
+                .parent()
+                .map(|dir| dir.join(".bm25_enabled"))
+                .and_then(|flag_path| std::fs::read_to_string(flag_path).ok())
+                .and_then(|raw| match raw.trim() {
+                    "1" | "true" => Some(true),
+                    "0" | "false" => Some(false),
+                    _ => None,
+                })
+                .unwrap_or(true);
             Ok(CorpusStats {
                 tenant_id: tenant_id.to_string(),
                 ready: total_chunks > 0,
@@ -493,7 +506,7 @@ impl TenantCorpus {
                 files,
                 total_chunks,
                 total_questions: total_questions.max(0) as usize,
-                bm25_available: total_chunks > 0,
+                bm25_available: total_chunks > 0 && bm25_flag,
                 sample_questions,
             })
         })
