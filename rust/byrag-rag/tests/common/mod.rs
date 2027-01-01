@@ -565,6 +565,7 @@ impl TestApp {
             ("QUERY_CACHE_TTL_SECS".into(), options.cache_ttl_secs.into()),
             ("RATE_LIMIT_QUERY_PER_MINUTE".into(), options.query_rate_limit.into()),
             ("RATE_LIMIT_BUILD_PER_MINUTE".into(), options.build_rate_limit.into()),
+            ("BYRAG_ADMIN_USERS".into(), "*".into()),
         ];
         if options.allow_anonymous {
             pairs.push(("BYRAG_ALLOW_ANON".into(), "1".into()));

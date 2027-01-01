@@ -387,6 +387,7 @@ class ServerProcess:
             "NEO4J_HTTP_URL": f"{self.mock.base_url}/neo4j/db/neo4j/tx/commit",
             "NEO4J_HTTP_AUTH": "Basic bW9jazptb2Nr",
             "DISABLE_RATE_LIMIT": "1",
+            "BYRAG_ADMIN_USERS": "*",
             "QUERY_CACHE_TTL_SECS": "300",
             "BYRAG_ALLOW_ANON": "0",
             "PYTHONUNBUFFERED": "1",
