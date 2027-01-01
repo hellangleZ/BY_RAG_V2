@@ -48,6 +48,7 @@ pub mod files;
 pub mod http;
 pub mod index;
 pub mod metrics;
+pub mod path_id;
 pub mod persist;
 pub mod read;
 pub mod retrieve;
@@ -63,6 +64,7 @@ pub use auth::{authorize, authorize_key, authorize_tenant, AuthDecision, SERVICE
 pub use config::{MemoryConfig, TenantAllowList};
 pub use index::{IndexError, IndexRow, SearchFilters, Viewer, WorkspaceIndex};
 pub use metrics::Metrics;
+pub use path_id::{encode_dir_component, MAX_ENCODED_COMPONENT_BYTES};
 pub use retrieve::retrieve;
 pub use service::{Capabilities, MemoryService, DECISION_MODEL};
 pub use workspace::{WorkspaceRegistry, WorkspaceState};

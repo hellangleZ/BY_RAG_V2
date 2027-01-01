@@ -63,8 +63,24 @@ impl WorkspaceRegistry {
             return Ok(existing.clone());
         }
 
-        let root = config.data_root.join(tenant_id).join(workspace_id);
+        let tenant_dir = crate::path_id::encode_dir_component(tenant_id, "tenant_id")?;
+        let workspace_dir = crate::path_id::encode_dir_component(workspace_id, "workspace_id")?;
+        let root = config.data_root.join(tenant_dir).join(workspace_dir);
+        if !byrag_types::paths::is_lexically_within(&config.data_root, &root) {
+            return Err(ApiError::unprocessable("Workspace path escapes data root"));
+        }
+        create_private_dir(&config.data_root)?;
         create_private_dir(&root)?;
+        let canonical_root = config
+            .data_root
+            .canonicalize()
+            .map_err(|_| ApiError::internal("Storage root is unavailable"))?;
+        let canonical_root_path = root
+            .canonicalize()
+            .map_err(|_| ApiError::internal("Workspace root is unavailable"))?;
+        if !canonical_root_path.starts_with(&canonical_root) {
+            return Err(ApiError::unprocessable("Workspace path escapes data root"));
+        }
         let index = WorkspaceIndex::open(
             root.join(".index").join(crate::index::INDEX_FILE_NAME),
             config.index_pool_size,

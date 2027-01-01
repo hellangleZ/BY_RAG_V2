@@ -688,7 +688,9 @@ fn read_row(raw: &rusqlite::Row<'_>) -> rusqlite::Result<IndexRow> {
         path: raw.get(1)?,
         line: line.max(1) as u64,
         tier: tier_text.parse().unwrap_or(Tier::Semantic),
-        scope: scope_text.parse().unwrap_or_else(|_| Scope::from(scope_text.as_str())),
+        scope: scope_text
+            .parse()
+            .unwrap_or_else(|_| Scope::from(scope_text.as_str())),
         memory_kind: kind_text.parse().unwrap_or(MemoryKind::SemanticFact),
         owner_user_id: raw.get(6)?,
         created_at: raw.get(7)?,

@@ -190,14 +190,18 @@ async fn missing_scope_fields_are_400_and_bad_paths_are_422() {
         assert_eq!(value["code"], 400);
     }
 
+    // Traversal-shaped workspace ids are percent-encoded into a literal folder
+    // inside the tenant root (never escaping it), not written to `../ws`.
     let (status, value) = harness
         .call(
             "/v1/memory/write",
             json!({"tenant_id": "tenant-a", "workspace_id": "../ws", "tier": "semantic", "content": "x"}),
         )
         .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(value["code"], 422);
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let root = harness._dir.path().join("tenant-a");
+    assert!(root.join("%2E%2E%2Fws").is_dir());
+    assert!(!harness._dir.path().join("ws").exists());
 
     let (status, value) = harness
         .call(
@@ -1861,7 +1865,9 @@ async fn write_user_id_is_an_alternative_owner_when_actor_is_absent() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(value["code"], 422);
 
-    // A `user_id` that cannot be a directory name is rejected.
+    // A `user_id` naming another user than an explicit `actor_user_id` is still
+    // 403; when no `actor_user_id` is given, `user_id` is the identity fallback,
+    // stored under an encoded folder inside data_root.
     let (status, value) = harness
         .call(
             "/v1/memory/write",
@@ -1869,12 +1875,43 @@ async fn write_user_id_is_an_alternative_owner_when_actor_is_absent() {
                 "tier": "stm",
                 "conversation_id": "c5",
                 "content": "x",
-                "user_id": "../etc"
+                "actor_user_id": "alice",
+                "metadata": {"user_id": "../etc"}
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(value["code"], 403);
+
+    let traversal = harness
+        .write(scope(json!({
+            "tier": "stm",
+            "conversation_id": "c5",
+            "content": "x",
+            "user_id": "../etc"
+        })))
+        .await;
+    assert_eq!(traversal["path"], "stm/%2E%2E%2Fetc/c5.md");
+    assert!(harness
+        ._dir
+        .path()
+        .join("tenant-a/ws-1/stm/%2E%2E%2Fetc/c5.md")
+        .is_file());
+    assert!(!harness._dir.path().join("etc").exists());
+
+    let (status, _value) = harness
+        .call(
+            "/v1/memory/write",
+            scope(json!({
+                "tier": "stm",
+                "conversation_id": "c5",
+                "content": "x",
+                "actor_user_id": "a".repeat(201),
+                "user_id": "a".repeat(201)
             })),
         )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(value["code"], 422);
 
     // A privileged actor names another owner through `metadata.user_id` (the
     // top-level `user_id` stays an identity fallback and loses to actor_user_id).
@@ -2286,29 +2323,41 @@ async fn scope_accepts_open_labels_including_distill_conversation_and_orchestrat
     let hits = harness
         .search(scope(json!({"query": "distilled checkpoint microservices", "scopes": ["conversation"], "actor_user_id": "alice"})))
         .await;
-    assert_eq!(hits.len(), 1, "scope=conversation filter must find the STM entry: {hits:?}");
+    assert_eq!(
+        hits.len(),
+        1,
+        "scope=conversation filter must find the STM entry: {hits:?}"
+    );
     assert_eq!(hits[0]["scope"], "conversation");
     assert_eq!(hits[0]["tier"], "stm");
 
     let orch_hits = harness
-        .search(scope(json!({"query": "orchestration_plan_tagged", "scopes": ["orchestration"]})))
+        .search(scope(
+            json!({"query": "orchestration_plan_tagged", "scopes": ["orchestration"]}),
+        ))
         .await;
     assert_eq!(orch_hits.len(), 1, "{orch_hits:?}");
     assert_eq!(orch_hits[0]["scope"], "orchestration");
 
     // Filtering by another scope must not leak the entry
     let wrong_scope = harness
-        .search(scope(json!({"query": "orchestration_plan_tagged", "scopes": ["project"]})))
+        .search(scope(
+            json!({"query": "orchestration_plan_tagged", "scopes": ["project"]}),
+        ))
         .await;
     assert_eq!(wrong_scope.len(), 0);
 
     // Default omitted scope still becomes "project" and equals Scope::Project on wire
     let def = harness
-        .write(scope(json!({"tier": "semantic", "content": "default_scope_probe"})))
+        .write(scope(
+            json!({"tier": "semantic", "content": "default_scope_probe"}),
+        ))
         .await;
     assert!(def["entry_id"].is_string());
     let def_hits = harness
-        .search(scope(json!({"query": "default_scope_probe", "scopes": ["project"]})))
+        .search(scope(
+            json!({"query": "default_scope_probe", "scopes": ["project"]}),
+        ))
         .await;
     assert_eq!(def_hits.len(), 1);
     assert_eq!(def_hits[0]["scope"], "project");

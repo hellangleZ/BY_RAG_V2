@@ -184,11 +184,15 @@ async fn read_stm(
 
     let permit = state.index.reader_permit().await;
     let conversation = conversation_id.to_string();
+    let owner_dir = owner
+        .as_deref()
+        .map(|raw| crate::path_id::encode_dir_component(raw, "actor_user_id"))
+        .transpose()?;
     let rows = blocking_index(Some(permit), move || {
-        let rows = match &owner {
-            Some(owner) => state
+        let rows = match &owner_dir {
+            Some(owner_dir) => state
                 .index
-                .entries_for_path(&format!("stm/{owner}/{conversation}.md"))?,
+                .entries_for_path(&format!("stm/{owner_dir}/{conversation}.md"))?,
             None => state.index.entries_with_path_prefix("stm/")?,
         };
         Ok::<_, crate::index::IndexError>(
@@ -265,11 +269,15 @@ async fn read_wm(
 
     let permit = state.index.reader_permit().await;
     let task = task_id.to_string();
+    let owner_dir = owner
+        .as_deref()
+        .map(|raw| crate::path_id::encode_dir_component(raw, "actor_user_id"))
+        .transpose()?;
     let rows = blocking_index(Some(permit), move || {
-        let rows = match &owner {
-            Some(owner) => state
+        let rows = match &owner_dir {
+            Some(owner_dir) => state
                 .index
-                .entries_for_path(&format!("wm/{owner}/{task}.md"))?,
+                .entries_for_path(&format!("wm/{owner_dir}/{task}.md"))?,
             None => state.index.entries_with_path_prefix("wm/")?,
         };
         Ok::<_, crate::index::IndexError>(

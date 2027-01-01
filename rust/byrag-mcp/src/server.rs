@@ -12,7 +12,9 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
+use crate::caller::{CallerContext, JwtIdentityCache};
 use crate::config::Config;
+use crate::context_pack;
 use crate::jsonrpc::{self, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR};
 use crate::redact;
 use crate::response::ToolOutcome;
@@ -33,6 +35,7 @@ pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct Server {
     config: Config,
     upstream: Upstream,
+    pub(crate) jwt_cache: Arc<JwtIdentityCache>,
 }
 
 impl Server {
@@ -41,6 +44,44 @@ impl Server {
         Self {
             config,
             upstream: Upstream::new(),
+            jwt_cache: Arc::new(JwtIdentityCache::new()),
+        }
+    }
+
+    /// The upstream client shared by all tools.
+    pub fn upstream(&self) -> &Upstream {
+        &self.upstream
+    }
+
+    /// JWT identity cache used by HTTP per-request auth.
+    pub fn jwt_cache(&self) -> &Arc<JwtIdentityCache> {
+        &self.jwt_cache
+    }
+
+    /// Handle one JSON-RPC message with an explicit per-request [`CallerContext`].
+    pub async fn handle_with_caller(
+        &self,
+        message: Value,
+        caller: &CallerContext,
+    ) -> Option<Value> {
+        match message {
+            Value::Array(items) => {
+                if items.is_empty() {
+                    return Some(jsonrpc::error(
+                        &Value::Null,
+                        INVALID_REQUEST,
+                        "Invalid Request: an empty batch",
+                    ));
+                }
+                let mut responses = Vec::with_capacity(items.len());
+                for item in items {
+                    if let Some(response) = self.dispatch_with_caller(&item, caller).await {
+                        responses.push(response);
+                    }
+                }
+                (!responses.is_empty()).then_some(Value::Array(responses))
+            }
+            other => self.dispatch_with_caller(&other, caller).await,
         }
     }
 
@@ -95,6 +136,11 @@ impl Server {
     /// that is not a string, number or null) is answered with an
     /// `Invalid Request` error whose `id` is the request's or `null`.
     async fn dispatch(&self, request: &Value) -> Option<Value> {
+        let caller = CallerContext::from_config(&self.config);
+        self.dispatch_with_caller(request, &caller).await
+    }
+
+    async fn dispatch_with_caller(&self, request: &Value, caller: &CallerContext) -> Option<Value> {
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let valid_id = match &id {
             Value::Null | Value::String(_) | Value::Number(_) => true,
@@ -124,7 +170,7 @@ impl Server {
             "initialize" => jsonrpc::success(&id, self.initialize()),
             "ping" => jsonrpc::success(&id, json!({})),
             "tools/list" => jsonrpc::success(&id, self.tools_list()),
-            "tools/call" => match self.call_tool(params).await {
+            "tools/call" => match self.call_tool(params, caller).await {
                 Ok(result) => jsonrpc::success(&id, result),
                 Err((code, message)) => jsonrpc::error(&id, code, message),
             },
@@ -150,7 +196,11 @@ impl Server {
 
     /// Run `tools/call`. `Err` is a protocol error (`-32602`); a failing tool
     /// is `Ok` with `isError: true`.
-    async fn call_tool(&self, params: &Value) -> Result<Value, (i64, String)> {
+    async fn call_tool(
+        &self,
+        params: &Value,
+        caller: &CallerContext,
+    ) -> Result<Value, (i64, String)> {
         let invalid = |message: &str| (INVALID_PARAMS, message.to_string());
         let object = params.as_object().ok_or_else(|| {
             invalid("tools/call params must be an object with `name` and `arguments`")
@@ -166,40 +216,62 @@ impl Server {
         let arguments = object.get("arguments").unwrap_or(&Value::Null);
         validate::validate(tool, arguments).map_err(|message| (INVALID_PARAMS, message))?;
 
-        let outcome = self.run(tool.name, arguments).await;
+        let outcome = self.run(tool.name, caller, arguments).await;
         let text = redact::redact(&outcome.text, &self.config);
+        let structured = outcome
+            .structured_content
+            .map(|value| redact_value(&value, &self.config));
         if outcome.is_error {
             tracing::warn!(tool = name, "tool call failed");
         } else {
             tracing::debug!(tool = name, "tool call succeeded");
         }
-        Ok(jsonrpc::tool_result(text, outcome.is_error))
+        Ok(jsonrpc::tool_result_with_structured(
+            text,
+            outcome.is_error,
+            structured,
+        ))
     }
 
-    async fn run(&self, name: &str, args: &Value) -> ToolOutcome {
+    async fn run(&self, name: &str, ctx: &CallerContext, args: &Value) -> ToolOutcome {
         let config = &self.config;
         let upstream = &self.upstream;
         match name {
-            "memory_context" => tools::memory_context(config, upstream, args).await,
-            "memory_write" => tools::memory_write(config, upstream, args).await,
-            "memory_search" => tools::memory_search(config, upstream, args).await,
-            "memory_read" => tools::memory_read(config, upstream, args).await,
-            "memory_get" => tools::memory_get(config, upstream, args).await,
-            "memory_delete" => tools::memory_delete(config, upstream, args).await,
-            "memory_stats" => tools::memory_stats(config, upstream, args).await,
-            "memory_status" => tools::memory_status(config, upstream, args).await,
-            "rag_query" => tools::rag_query(config, upstream, args).await,
-            "rag_build" => tools::rag_build(config, upstream, args).await,
-            "graph_search" => tools::graph_search(config, upstream, args).await,
-            "graph_neighbors" => tools::graph_neighbors(config, upstream, args).await,
-            "graph_path" => tools::graph_path(config, upstream, args).await,
-            // Unreachable: `name` comes from the table. Answer like an unknown
-            // tool rather than panicking if the table and this list ever drift.
+            "context_pack" => context_pack::run_context_pack(config, ctx, upstream, args).await,
+            "memory_context" => tools::memory_context(config, ctx, upstream, args).await,
+            "memory_write" => tools::memory_write(config, ctx, upstream, args).await,
+            "memory_search" => tools::memory_search(config, ctx, upstream, args).await,
+            "memory_read" => tools::memory_read(config, ctx, upstream, args).await,
+            "memory_get" => tools::memory_get(config, ctx, upstream, args).await,
+            "memory_delete" => tools::memory_delete(config, ctx, upstream, args).await,
+            "memory_stats" => tools::memory_stats(config, ctx, upstream, args).await,
+            "memory_status" => tools::memory_status(config, ctx, upstream, args).await,
+            "rag_query" => tools::rag_query(config, ctx, upstream, args).await,
+            "rag_build" => tools::rag_build(config, ctx, upstream, args).await,
+            "graph_search" => tools::graph_search(config, ctx, upstream, args).await,
+            "graph_neighbors" => tools::graph_neighbors(config, ctx, upstream, args).await,
+            "graph_path" => tools::graph_path(config, ctx, upstream, args).await,
             other => ToolOutcome::error(format!("Unknown tool: {other}")),
         }
     }
 }
 
+fn redact_value(value: &Value, config: &Config) -> Value {
+    match value {
+        Value::String(text) => Value::String(redact::redact(text, config)),
+        Value::Array(items) => {
+            Value::Array(items.iter().map(|v| redact_value(v, config)).collect())
+        }
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), redact_value(v, config)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+// A shared server, as both transports hold it.
 /// A shared server, as both transports hold it.
 pub type SharedServer = Arc<Server>;
 

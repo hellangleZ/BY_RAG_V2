@@ -10,7 +10,7 @@ BY_RAG_V2 combines **Hybrid Retrieval (Q2Q question matching + Vector search + B
 
 ## Highlights
 
-- **Pure Rust, production-grade**: `byrag-rag-server` (Axum HTTP API + Web Console), `byrag-worker` (distributed Redis-queue worker), `byrag-mem` (agent memory service), and `byrag-mcp` (MCP adapter with 13 tools). Full test suite (1,250+ tests) and zero `clippy -D warnings` warnings.
+- **Pure Rust, production-grade**: `byrag-rag-server` (Axum HTTP API + Web Console), `byrag-worker` (distributed Redis-queue worker), `byrag-mem` (agent memory service), and `byrag-mcp` (MCP adapter with 14 tools). Full test suite (1,250+ tests) and zero `clippy -D warnings` warnings.
 - **Works with or without our LLM — three clean integration modes**:
   1. **Bring your own LLM** → call `POST /api/retrieve` to get hybrid evidence, Q2Q related questions, and graph context in milliseconds. **Never calls an LLM** on this route.
   2. **Use the built-in LLM for one-shot answers** → call `POST /api/query` (JSON) or `POST /api/query/stream` (SSE) with citations, routing metadata, stage timings (`timings_ms`), and claim-level `groundedness` verification. Tunable thinking-model latency via `reasoning_effort`.
@@ -191,10 +191,89 @@ For complete route and environment-variable mapping, see [`docs/RUST_PARITY.md`]
 
 ## MCP Integration
 
-`byrag-mcp` exposes 13 MCP tools:
+`byrag-mcp` exposes 14 MCP tools:
 
 - **Memory tools** (`memory_write`, `memory_search`, `memory_read`, `memory_get`, `memory_delete`, `memory_stats`, `memory_status`, `memory_context`): talk only to `/v1/memory/*` memory backends (BY_RAG `byrag-mem` or AMF gateway). **Never call document Q&A or LLM.**
-- **Document / Graph tools** (`rag_build`, `rag_query`, `graph_search`, `graph_neighbors`, `graph_path`): talk to `byrag-rag-server`.
+- **Fused context tool** (`context_pack`): queries memory (`byrag-mem` `POST /v1/memory/retrieve`) **and** document evidence (`POST /api/retrieve`) **concurrently** under one bounded budget. **Pure retrieval — never calls `/api/query`, `/api/query/stream`, Decision groundedness, or any LLM generation.** (May call the embedding/reranker HTTP services and, if `auto_route=true` is explicitly passed, the Decision channel router; `auto_route` defaults to `false`.)
+- **Document / Graph tools** (`rag_build`, `rag_query`, `graph_search`, `graph_neighbors`, `graph_path`): talk to `byrag-rag-server`. `rag_query` is the only tool that calls an LLM.
+
+### `context_pack` — dual memory + document context in one call
+
+Inspired by the 3-scenario A/B/C benchmark (AMF local FTS 5.3/10 → AMF `byrag` profile 7.3/10 → **dual memory + BY_RAG document retrieval 9.7/10**), `context_pack` gives an external LLM both memory facts (preferences, STM, WM, semantic facts, relation triples) and exact document-only parameters in a single tool call.
+
+| Argument | Type | Default | Meaning |
+|---|---|---|---|
+| `query` (required) | string | — | Non-empty query (1–4000 chars) used for both backends |
+| `top_k` | integer | `8` | Memory items per lane / preferences cap, clamped to `1..=50` |
+| `doc_top_k` | integer | `5` | Document chunks requested (`1..=50`), automatically clamped to BY_RAG's `1..=20` limit for `/api/retrieve` |
+| `tiers` | string[] | all tiers | Subset of `preferences`, `stm`, `wm`, `semantic`, `graph` |
+| `include_memory` | boolean | `true` | Query `byrag-mem` `/v1/memory/retrieve` |
+| `include_documents` | boolean | `true` | Query `byrag-rag` `/api/retrieve` |
+| `timeout_ms` | integer | `2000` | Overall per-backend budget in ms, clamped to `50..=10000` (never unbounded) |
+| `workspace_id` | string | `BYRAG_MCP_WORKSPACE_ID` | Workspace passed to memory (and to projected BY_RAG documents); **never** changes `tenant_id` |
+| `conversation_id` | string | unset | Enables a `stm` `read` lane; without it `stm` is retrieved via `search` |
+| `max_chars` | integer | `12000` | Maximum characters of the rendered text block (minimum `200`) |
+| `use_bm25` / `use_graph` / `use_rerank` | boolean | unset | Optional pass-through flags to `/api/retrieve` |
+| `auto_route` | boolean | `false` | `/api/retrieve` remote Decision channel routing (off by default to keep latency low and avoid Decision calls) |
+
+`context_pack` **does not accept** `tenant_id`, `actor_user_id`, or `actor_role` in tool arguments (`additionalProperties: false`).
+
+**Output**
+- Text block with labeled sections:
+  ```text
+  <memory_context>
+  [tier: preferences]
+  - [M1] (score=n/a) style: concise bullet points — preferences/alice.md
+  [tier: semantic]
+  - [M2] (score=0.9123) The team deploys every Tuesday — memory/2027-01-02.md:1
+  </memory_context>
+
+  <document_context>
+  - [D1] (source=networking.md, id=networking_size_500_chunk_0, score=0.9812) The gRPC client timeout is fixed at 120ms.
+  </document_context>
+  ```
+- MCP `structuredContent`:
+  - `memories`: array of `{lane, tier, score?, text, source?, entry_id?}`
+  - `documents`: array of `{id?, source, text, score?}`
+  - `timings_ms`: `{memory_ms, documents_ms, total_ms}`
+  - `degraded`: `boolean`
+  - `warnings`: `string[]`
+
+**Graceful partial degradation vs. fail-closed authorization**
+- **Fail closed on `401`/`403`**: if EITHER backend (`byrag-mem` `/v1/memory/retrieve` or `byrag-rag` `/api/retrieve`) returns HTTP `401` or `403`, `context_pack` returns `isError: true` immediately with **no `memories` and no `documents`** in text or `structuredContent` (`degraded: false`). A `401`/`403` means the caller's identity or authorization was rejected (e.g. deactivated user/tenant or bad key), never a transient outage — private memory from one side is never leaked when the other side rejects authorization.
+- **Memory-only reads under projection auth (`include_documents: false`)**: when `include_documents=false` and `context_pack` uses tenant projection (`RagAuth::Projection`), `context_pack` concurrently sends a lightweight `GET {BYRAG_MCP_RAG_URL}/api/me` with the same projection headers (`X-Byrag-Tenant-Key`, `X-Tenant-Id`, `X-Workspace-Id`, `X-Actor-User-Id` when set) to verify the tenant/user is still active in `byrag-rag`. `401`/`403` fails closed with zero memories; `200` returns memories without calling `/api/retrieve` (non-auth `/api/me` failures degrade gracefully with a warning). Bearer JWT callers are already verified against `/api/me` at MCP HTTP authentication, and `include_documents=true` relies on `/api/retrieve` itself (no extra `/api/me` call).
+- **Non-auth partial failures degrade gracefully**: a non-auth failure or timeout on one backend (connection error, HTTP `5xx`, HTTP `400` unbuilt corpus `"Missing required files: corpus metadata"`, other non-401/403 `4xx`, or non-empty `channel_errors` on HTTP `200` `/api/retrieve`) returns the surviving backend's results with `isError: false`, `degraded: true`, populated `warnings`, and a `DEGRADED` note in the text block.
+- Both requested backends fail with non-auth errors: returns an explicit tool error (`isError: true`), never a fake empty success.
+
+**Configuration & environment**
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BYRAG_MCP_MEMORY_URL` | `http://127.0.0.1:8080` | `byrag-mem` base URL |
+| `BYRAG_MCP_MEMORY_KEY` | unset | Service key sent as `x-agent-memory-service-key` to `byrag-mem` |
+| `BYRAG_MCP_RAG_URL` | `http://127.0.0.1:8000` | `byrag-rag-server` base URL |
+| `BYRAG_MCP_RAG_JWT` | unset | Static Bearer JWT for `byrag-rag` (used when the caller does not supply per-request identity) |
+| `BYRAG_MCP_RAG_PROJECTION_KEY` | unset | Shared tenant-projection key for `byrag-rag` (`X-Byrag-Tenant-Key`). When set (and the caller uses config/default scope), `context_pack` sends `X-Byrag-Tenant-Key`, `X-Tenant-Id`, `X-Workspace-Id` (and `X-Actor-User-Id` when known) to `byrag-rag` instead of `BYRAG_MCP_RAG_JWT`, so memory and documents are projected to the exact same `tenant_id`/`workspace_id` |
+| `BYRAG_MCP_TENANT_SERVICE_KEYS` | unset | JSON map `{"tenant-a": "<key-a>"}` (or `tenant-a=key-a,...`) mapping external `tenant_id` to its per-tenant MCP HTTP key |
+| `BYRAG_MCP_TENANT_ID` / `BYRAG_MCP_WORKSPACE_ID` | `tenant` / `workspace` | Default scope |
+| `BYRAG_MCP_ACTOR_USER_ID` / `BYRAG_MCP_ACTOR_ROLE` | unset / `user` | Default memory actor and role (tool arguments **never** override `actor_role`) |
+| `BYRAG_MCP_ALLOW_ACTOR_OVERRIDE` | `true` for stdio, `false` for HTTP | Whether unauthenticated/env-default callers may override `tenant_id`/`workspace_id`/`actor_user_id` via tool args on `memory_*` tools. Verified HTTP callers are **always** bound to their verified tenant regardless of this flag |
+| `BYRAG_MCP_MEMORY_TIMEOUT_MS` | `45000` | Default deadline of non-`context_pack` memory calls (`context_pack` uses its own `timeout_ms` budget) |
+| `BYRAG_MCP_RAG_TIMEOUT_MS` | `1200000` | Default deadline of RAG/graph calls (`context_pack` caps `/api/retrieve` at `timeout_ms`) |
+
+**Per-request multi-tenant auth on the MCP HTTP transport (`POST /mcp`)**
+
+One `byrag-mcp-http` server can serve many tenants safely:
+1. **`X-Byrag-Tenant-Key` + `X-Tenant-Id`** (optionally `X-Workspace-Id`, `X-Actor-User-Id`):
+   - Verified in constant time against the exact `tenant_id` entry in `BYRAG_MCP_TENANT_SERVICE_KEYS` or against master `BYRAG_MCP_RAG_PROJECTION_KEY`. Missing/unknown key → **HTTP 401**; another tenant's key → **HTTP 403** — rejected **before** any tool or upstream call runs.
+   - All `context_pack` and `memory_*` calls use the **verified** `X-Tenant-Id` (tool-arg `tenant_id` is ignored) and `actor_role: "user"`.
+   - `byrag-rag` calls receive `X-Byrag-Tenant-Key` (the caller's key when master key is unset, else `BYRAG_MCP_RAG_PROJECTION_KEY`), `X-Tenant-Id`, `X-Workspace-Id`, `X-Actor-User-Id` — **not** `BYRAG_MCP_RAG_JWT`.
+2. **`Authorization: Bearer <byrag-rag JWT>`**:
+   - Verified via `byrag-rag` `GET /api/me` (cached 20s per token SHA-256); `401` from `/api/me` → MCP HTTP `401` without touching `byrag-mem`.
+   - Memory calls use `/api/me`'s `tenant_id` and `username` (`actor_user_id = username`, `actor_role = "user"`). `/api/retrieve` is called with the **caller's** `Authorization: Bearer` token (never mixed with projection headers), so both backends operate on the same DB-resolved tenant.
+3. Header-free requests use `Config` defaults (`allow_actor_override=false` by default on HTTP, `true` on local stdio). Bind non-loopback only behind your own gate.
+
+Full reference: [`rust/byrag-mcp/README.md`](rust/byrag-mcp/README.md).
 
 ---
 
@@ -214,7 +293,7 @@ CI workflow `.github/workflows/full-stack-compose.yml` builds the full-stack Doc
 rust/
   byrag-rag/      # Document/graph RAG HTTP server + distributed worker (Axum)
   byrag-memory/   # Agent memory service binary (byrag-mem) & library
-  byrag-mcp/      # MCP adapter (stdio / HTTP, 13 tools)
+  byrag-mcp/      # MCP adapter (stdio / HTTP, 14 tools)
   byrag-vector/   # Vector index, embedding batching & coalescing, reranking
   byrag-types/    # Shared contract types
 static/           # 60fps Canvas Graph Studio & Portal (no build step required)

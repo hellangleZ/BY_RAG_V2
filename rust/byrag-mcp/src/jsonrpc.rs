@@ -39,6 +39,22 @@ pub fn tool_result(text: impl Into<String>, is_error: bool) -> Value {
     })
 }
 
+/// An MCP tool result with an optional `structuredContent` field.
+pub fn tool_result_with_structured(
+    text: impl Into<String>,
+    is_error: bool,
+    structured: Option<Value>,
+) -> Value {
+    match structured {
+        Some(value) => json!({
+            "content": [ { "type": "text", "text": text.into() } ],
+            "structuredContent": value,
+            "isError": is_error
+        }),
+        None => tool_result(text, is_error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

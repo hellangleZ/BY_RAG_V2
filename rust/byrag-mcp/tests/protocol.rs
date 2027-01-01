@@ -50,11 +50,11 @@ async fn ping_is_an_empty_result() {
 }
 
 #[tokio::test]
-async fn tools_list_returns_the_thirteen_tools_with_valid_schemas() {
+async fn tools_list_returns_the_fourteen_tools_with_valid_schemas() {
     let (_memory, _rag, server) = harness().await;
     let response = stdio_request(&server, rpc(3, "tools/list", json!({}))).await;
     let tools = response["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 14);
 
     let names: Vec<&str> = tools
         .iter()
@@ -63,6 +63,7 @@ async fn tools_list_returns_the_thirteen_tools_with_valid_schemas() {
     assert_eq!(
         names,
         vec![
+            "context_pack",
             "memory_context",
             "memory_write",
             "memory_search",
@@ -373,6 +374,7 @@ async fn every_listed_tool_answers_without_a_protocol_error() {
     let rag = Mock::start(&[]).await;
     let server = server(common::config(&memory, &rag));
     let minimal: &[(&str, serde_json::Value)] = &[
+        ("context_pack", json!({ "query": "q" })),
         ("memory_context", json!({ "query": "q" })),
         (
             "memory_write",
@@ -405,8 +407,8 @@ async fn every_listed_tool_answers_without_a_protocol_error() {
     }
     // Eight memory calls (context, write, search, read, get, delete, stats,
     // status) and five RAG calls (query, build, graph search, neighbors, path).
-    assert_eq!(memory.count(), 8);
-    assert_eq!(rag.count(), 5);
+    assert_eq!(memory.count(), 9);
+    assert_eq!(rag.count(), 6);
 }
 
 #[tokio::test]
@@ -438,7 +440,7 @@ async fn the_health_route_reports_the_server() {
     let value: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(value["status"], json!("ok"));
     assert_eq!(value["server"], json!("byrag-mcp"));
-    assert_eq!(value["tools"], json!(13));
+    assert_eq!(value["tools"], json!(14));
 }
 
 #[tokio::test]

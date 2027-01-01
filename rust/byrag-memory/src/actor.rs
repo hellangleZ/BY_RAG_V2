@@ -5,7 +5,7 @@
 //!   write other actors' private entries.
 //! * Private tiers (`stm`, `wm`, `preferences`) are visible only to their owner.
 
-use byrag_types::{paths, ApiError, ApiResult, Tier};
+use byrag_types::{ApiError, ApiResult, Tier};
 
 use crate::index::Viewer;
 
@@ -84,7 +84,7 @@ impl Actor {
     /// (no slashes, no dots, no control characters).
     pub fn path_part(&self) -> ApiResult<String> {
         let raw = self.user_id.as_deref().unwrap_or_default();
-        paths::validate_path_part(raw, "actor_user_id")
+        crate::path_id::encode_dir_component(raw, "actor_user_id")
     }
 
     /// Resolve the owner of a private entry.
@@ -235,9 +235,19 @@ mod tests {
             Actor::new(Some("用户甲"), None).path_part().unwrap(),
             "用户甲"
         );
-        // Dots are rejected so an actor id can never form a dot-segment or a
-        // hidden path; gateways must normalize ids such as `user@example.com`.
-        for bad in ["..", ".", "a.b", "user@example.com", "a/b", "a\\b", "a\nb"] {
+        // Dots and separators are percent-encoded so they can never form a
+        // dot-segment or a nested path; emails and dotted ids are accepted.
+        assert_eq!(
+            Actor::new(Some("user@example.com"), None)
+                .path_part()
+                .unwrap(),
+            "user@example%2Ecom"
+        );
+        assert_eq!(Actor::new(Some("a.b"), None).path_part().unwrap(), "a%2Eb");
+        assert_eq!(Actor::new(Some(".."), None).path_part().unwrap(), "%2E%2E");
+        assert_eq!(Actor::new(Some("a/b"), None).path_part().unwrap(), "a%2Fb");
+        assert_eq!(Actor::new(Some("a\\b"), None).path_part().unwrap(), "a%5Cb");
+        for bad in ["", "   "] {
             assert!(Actor::new(Some(bad), None).path_part().is_err(), "{bad:?}");
         }
     }

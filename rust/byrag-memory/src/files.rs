@@ -28,7 +28,8 @@ pub async fn get_memory(
     request: &GetRequest,
     actor: &Actor,
 ) -> ApiResult<GetResponse> {
-    let relative = byrag_types::paths::normalize_relative_path(&request.path)?;
+    let normalized = byrag_types::paths::normalize_relative_path(&request.path)?;
+    let relative = crate::path_id::canonical_private_path(&normalized)?;
     let start_line = request.start_line.unwrap_or(1);
     let max_lines = request
         .max_lines
@@ -149,6 +150,8 @@ pub async fn delete_entries(
         .path
         .as_deref()
         .map(byrag_types::paths::normalize_relative_path)
+        .transpose()?
+        .map(|normalized| crate::path_id::canonical_private_path(&normalized))
         .transpose()?;
     let entry_id = request
         .entry_id

@@ -23,7 +23,7 @@ async fn main() {
     );
 
     let result = if std::env::args().skip(1).any(|arg| arg == "--http") {
-        byrag_mcp::run_http(config).await
+        byrag_mcp::run_http(Config::from_env_http()).await
     } else {
         byrag_mcp::stdio::run(Arc::new(Server::new(config))).await
     };

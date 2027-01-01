@@ -58,6 +58,9 @@ pub fn validate(tool: &ToolSpec, args: &Value) -> Result<(), String> {
         {
             return Err("graph_search needs `query` or `name`".to_string());
         }
+        Some(Constraint::ContextPackNonEmptyQuery) => {
+            crate::context_pack::ContextPackInput::validate_args(&Value::Object(args.clone()))?;
+        }
         _ => {}
     }
     Ok(())
@@ -394,6 +397,9 @@ mod tests {
             }
             if tool.constraint == Some(Constraint::GraphSearchTarget) && args.is_empty() {
                 args.insert("query".to_string(), json!("k"));
+            }
+            if tool.constraint == Some(Constraint::ContextPackNonEmptyQuery) {
+                args.insert("query".to_string(), json!("context query"));
             }
             assert!(
                 validate(tool, &Value::Object(args)).is_ok(),

@@ -10,8 +10,10 @@ table and one request handler behind two transports:
 
 The memory tools speak the AMF-compatible `/v1/memory/*` contract of
 `byrag-mem`. **The memory path never calls an LLM** (with a vector backend it
-may call the embedding service and the reranker). `rag_query` is the one tool
-whose final answer is written by an LLM (on `byrag-rag-server`).
+may call the embedding service and the reranker). `context_pack` combines
+`byrag-mem` `/v1/memory/retrieve` and `byrag-rag-server` `/api/retrieve`
+concurrently — **also never calling `/api/query` or an LLM**. `rag_query` is
+the only tool whose final answer is written by an LLM (on `byrag-rag-server`).
 
 ## Build
 
@@ -41,39 +43,44 @@ body. `GET /mcp/health` reports liveness; `GET /mcp` is `405`.
 
 ## Environment
 
-Configuration comes from the environment only. Secrets are masked in `Debug`
-output (first four characters) and redacted from every tool result; they are
-never logged.
+Configuration comes from the environment only. Secrets (memory service key, RAG JWT, projection key, and every tenant service key value) are masked in `Debug` output and redacted from every tool result (including `structuredContent`); they are never logged.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `BYRAG_MCP_MEMORY_URL` | `http://127.0.0.1:8080` | Base URL of `byrag-mem` (or an AMF-compatible memory service) |
 | `BYRAG_MCP_MEMORY_KEY` | unset | Service key, sent as `x-agent-memory-service-key` on memory calls |
 | `BYRAG_MCP_RAG_URL` | `http://127.0.0.1:8000` | Base URL of `byrag-rag-server` |
-| `BYRAG_MCP_RAG_JWT` | unset | Bearer JWT, sent as `Authorization: Bearer …` on RAG and graph calls |
-| `BYRAG_MCP_TENANT_ID` | `tenant` | Tenant used when a call omits `tenant_id` |
-| `BYRAG_MCP_WORKSPACE_ID` | `workspace` | Workspace used when a call omits `workspace_id` |
-| `BYRAG_MCP_ACTOR_USER_ID` | unset | Default `actor_user_id` of memory calls (a call's `actor_user_id` overrides it) |
-| `BYRAG_MCP_ACTOR_ROLE` | `user` | Default `actor_role` of memory calls (a call's `actor_role` overrides it) |
+| `BYRAG_MCP_RAG_JWT` | unset | Bearer JWT, sent as `Authorization: Bearer …` on RAG and graph calls when the caller has no per-request identity |
+| `BYRAG_MCP_RAG_PROJECTION_KEY` | unset | Master tenant-projection key (`X-Byrag-Tenant-Key`) for `byrag-rag`. Also accepted as a master key on MCP HTTP alongside `X-Tenant-Id`. When set for config-default scope, `context_pack` uses projection headers with the **same** `tenant_id`/`workspace_id` sent to `byrag-mem` (instead of `BYRAG_MCP_RAG_JWT`) |
+| `BYRAG_MCP_TENANT_SERVICE_KEYS` | unset | Per-tenant MCP HTTP keys: JSON map `{"acme-corp": "key-a", "beta-corp": "key-b"}` (or `tenant-a=key-a,tenant-b=key-b`) |
+| `BYRAG_MCP_TENANT_ID` | `tenant` | Default tenant of memory calls and `context_pack` |
+| `BYRAG_MCP_WORKSPACE_ID` | `workspace` | Default workspace of memory calls and `context_pack` |
+| `BYRAG_MCP_ACTOR_USER_ID` | unset | Default `actor_user_id` of memory calls |
+| `BYRAG_MCP_ACTOR_ROLE` | `user` | Default `actor_role` of env-configured memory calls. **Tool arguments never override `actor_role`** (prevents callers from passing `admin`/`owner`/`service` to read private memories of other users). Verified HTTP callers always send `actor_role: "user"` to `byrag-mem` |
+| `BYRAG_MCP_ALLOW_ACTOR_OVERRIDE` | `true` on stdio, `false` on HTTP | Whether env-default callers may override `tenant_id` / `workspace_id` / `actor_user_id` via tool arguments on `memory_*` tools. Verified HTTP callers are always bound to their verified tenant regardless of this flag. `context_pack` **never** accepts a `tenant_id` argument in any mode |
 | `BYRAG_MCP_CONTEXT_URL` | unset | When set, `memory_context` posts to this URL verbatim (an AMF gateway `POST /v1/memory/context`) instead of composing `POST /v1/memory/retrieve` |
 | `BYRAG_MCP_BIND` | `127.0.0.1:8099` | Bind address of the HTTP transport |
-| `BYRAG_MCP_MEMORY_TIMEOUT_MS` | `15000` | Deadline of a memory call |
-| `BYRAG_MCP_RAG_TIMEOUT_MS` | `120000` | Deadline of a RAG or graph call |
+| `BYRAG_MCP_MEMORY_TIMEOUT_MS` | `45000` | Default deadline of non-`context_pack` memory calls (`context_pack` uses its per-call `timeout_ms` budget) |
+| `BYRAG_MCP_RAG_TIMEOUT_MS` | `1200000` | Default deadline of non-`context_pack` RAG/graph calls (`context_pack` caps `/api/retrieve` at `timeout_ms`) |
 
-Every `memory_*` tool accepts optional `tenant_id` / `workspace_id` and
-`actor_user_id` / `actor_role` that override the configured defaults. All of
-them are passed to the server, which is the only place authorization happens —
-the adapter never bypasses it. `byrag-rag-server` derives the tenant from the
-JWT, so the `tenant_id` argument of `rag_query`, `rag_build` and the graph tools
-is accepted but not forwarded.
+### Per-request authentication on HTTP (`POST /mcp`)
 
-The HTTP port has **no authentication of its own**: every credential used is the
-adapter's own and no caller-supplied credential is accepted. Keep it on
-loopback (the default) or put it behind your own gate.
+`POST /mcp` verifies per-request identity headers **before** executing any tool:
+
+1. **`X-Byrag-Tenant-Key` + `X-Tenant-Id`** (optional `X-Workspace-Id`, `X-Actor-User-Id`):
+   - The key is compared in constant time (SHA-256 digests) against `BYRAG_MCP_TENANT_SERVICE_KEYS["<X-Tenant-Id>"]` and/or `BYRAG_MCP_RAG_PROJECTION_KEY`.
+   - Missing `X-Tenant-Id` or `X-Byrag-Tenant-Key` when only one is sent → **401**; unknown key → **401**; a *different* tenant's bound key → **403**. On any rejection, **0 upstream calls** are made to `byrag-mem` or `byrag-rag`.
+   - Once verified: all `memory_*` and `context_pack` calls use the verified `X-Tenant-Id` (any tool-arg `tenant_id` is ignored), `X-Workspace-Id` (when present in headers), and `actor_role: "user"` toward `byrag-mem`.
+   - RAG/graph calls (`context_pack` `/api/retrieve`, plus `rag_*`/`graph_*` tools for verified callers) use projection headers `X-Byrag-Tenant-Key`, `X-Tenant-Id` (+ `X-Workspace-Id`, `X-Actor-User-Id`) and **omit** `Authorization`. `X-Byrag-Tenant-Key` sent to `byrag-rag` is `BYRAG_MCP_RAG_PROJECTION_KEY` when configured, otherwise the caller's verified key.
+2. **`Authorization: Bearer <byrag-rag JWT>`** (when `X-Byrag-Tenant-Key` is not sent):
+   - Verified by calling `GET {BYRAG_MCP_RAG_URL}/api/me` with the token. Non-200 → MCP HTTP **401**, `byrag-mem` is never called. Results are cached for 20s per token SHA-256 (bounded cache).
+   - Memory calls use `tenant_id` and `username` from `/api/me` (`actor_user_id = username`, `actor_role = "user"`).
+   - `/api/retrieve` (and RAG/graph calls) forward the **caller's own** `Authorization: Bearer <token>` (and never projection headers), so `byrag-rag` resolves the exact same DB-backed `tenant_id`.
+3. **No identity headers** → `Config` defaults (`BYRAG_MCP_ALLOW_ACTOR_OVERRIDE` defaults to `false` on HTTP). Bind non-loopback interfaces only behind an authenticating gateway.
 
 ## Tools
 
-Unknown arguments are rejected (`-32602`); `null` on an optional argument
+The adapter exposes **14** tools. Unknown arguments are rejected (`-32602`); `null` on an optional argument
 counts as "not given". The eight `memory_*` schemas match the strict union with
 AMF's `amf mcp` memory tools: the same `required` lists (`memory_context`:
 `["query"]`, `memory_write`: `["tier", "content"]`, `memory_search`:
@@ -84,7 +91,7 @@ an array in `inputSchema`, and every `memory_*` tool takes optional
 
 | Tool | Required | Optional | Upstream |
 |---|---|---|---|
-| `memory_context` | `query` | `conversation_id`, `user_id`, `max_chars` (int ≥ 1, default 6000), `top_k` (int), `tiers`, `scopes`, `memory_kinds`, `path_prefixes` (string arrays), `tenant_id`, `workspace_id`, `actor_user_id`, `actor_role` | `POST /v1/memory/retrieve`, or `BYRAG_MCP_CONTEXT_URL` |
+| `context_pack` | `query` | `top_k` (int, clamped 1–50, default 8), `doc_top_k` (int, clamped 1–50, sent to `/api/retrieve` as 1–20, default 5), `tiers` (string[] subset of `preferences`, `stm`, `wm`, `semantic`, `graph`), `include_memory` (bool, default `true`), `include_documents` (bool, default `true`), `timeout_ms` (int, clamped 50–10000, default 2000), `workspace_id`, `conversation_id`, `max_chars` (int, default 12000), `use_bm25`, `use_graph`, `use_rerank`, `auto_route` (bool, default `false`) | `POST /v1/memory/retrieve` + `POST /api/retrieve` **concurrently** — **never calls `/api/query` or any LLM** || `memory_context` | `query` | `conversation_id`, `user_id`, `max_chars` (int ≥ 1, default 6000), `top_k` (int), `tiers`, `scopes`, `memory_kinds`, `path_prefixes` (string arrays), `tenant_id`, `workspace_id`, `actor_user_id`, `actor_role` | `POST /v1/memory/retrieve`, or `BYRAG_MCP_CONTEXT_URL` |
 | `memory_write` | `tier`, `content` | `key`, `value` (any), `subject`, `relation`, `obj`, `conversation_id`, `task_id`, `scope`, `metadata` (object), `tenant_id`, `workspace_id`, `user_id`, `actor_user_id`, `actor_role` | `POST /v1/memory/write` |
 | `memory_search` | `query` | `top_k` (int), `tiers`, `scopes`, `memory_kinds`, `path_prefixes` (string arrays), `conversation_id`, `task_id`, `tenant_id`, `workspace_id`, `user_id`, `actor_user_id`, `actor_role` | `POST /v1/memory/search` |
 | `memory_read` | `tier` | `key`, `conversation_id`, `task_id`, `user_id`, `query`, `limit` (int), `top_k` (int), `tenant_id`, `workspace_id`, `actor_user_id`, `actor_role` | `POST /v1/memory/read` |
@@ -97,6 +104,28 @@ an array in `inputSchema`, and every `memory_*` tool takes optional
 | `graph_search` | `query` or `name` | `tenant_id` | `GET /graph/search?q=…`, or `GET /graph/entity/{name}/relations` when `name` is given (Neo4j document graph) |
 | `graph_neighbors` | `name` | `depth`, `tenant_id` | `GET /graph/entity/{name}/neighbors` (Neo4j document graph) |
 | `graph_path` | `from`, `to` | `max_depth`, `tenant_id` | `GET /graph/path` (Neo4j document graph) |
+
+### `context_pack` details
+
+`context_pack` fuses long-term/working agent memory and document corpus evidence without running an LLM on the server:
+
+* **Memory side** (`include_memory=true`): posts one batch `RetrieveRequest` to `{BYRAG_MCP_MEMORY_URL}/v1/memory/retrieve` with header `x-agent-memory-service-key: $BYRAG_MCP_MEMORY_KEY`, envelope `{tenant_id, workspace_id, actor_user_id, actor_role, timeout_ms, queries: [...]}` (`queries` are `preferences` read + `stm` read/search + `wm` search + `semantic` search + `graph` search filtered by `tiers`, capped at 16 lanes). `byrag-mem` executes each lane via `/read` or `/search` (SQLite FTS5 + optional Qdrant vector recall and reranker) — **zero LLM or Decision calls**.
+* **Document side** (`include_documents=true`): posts `RetrieveRequest` to `{BYRAG_MCP_RAG_URL}/api/retrieve` — exact fields `{"question": <query>, "top_k": min(doc_top_k, 20), "auto_route": <auto_route>}` plus `use_bm25` / `use_graph` / `use_rerank` only when explicitly provided (`/api/retrieve` uses `#[serde(deny_unknown_fields)]`, so `tenant_id` / `query` / `mode` are never sent). Authenticated per the resolved `RagAuth` (config JWT, per-caller Bearer JWT, or `X-Byrag-Tenant-Key` projection headers).
+* **Concurrency**: both futures run inside `tokio::join!`, each wrapped in `tokio::time::timeout` with `timeout_ms`. Two 200ms upstream calls complete in ~200ms, not 400ms.
+* **Non-LLM guarantee**: neither `/api/query` nor `/api/query/stream` is ever requested, and `byrag-mem` retrieval performs no LLM generation. By default `auto_route=false` so even BY_RAG's remote Decision channel router is not invoked.
+* **Cross-source tenant consistency**:
+  * `context_pack` never reads `tenant_id` from tool arguments.
+  * With `BYRAG_MCP_RAG_PROJECTION_KEY` set (config-default mode) or a verified per-request caller (tenant key or Bearer JWT), memory and documents use the **same** tenant/workspace by construction.
+* **Output**:
+  * Text block: `<memory_context>` (grouped by tier with `[M#]` citations, score, path) and `<document_context>` (`[D#]` citations with `source`, chunk `id`, score, text), preceded by `DEGRADED` / `Warnings` notes when partial.
+  * `structuredContent`: `{memories: [{lane, tier, score?, text, source?, entry_id?}], documents: [{id?, source, text, score?}], timings_ms: {memory_ms, documents_ms, total_ms}, degraded: bool, warnings: [string], tenant_id, workspace_id}`.
+* **Degradation rules (non-auth outages only) vs. fail-closed auth**:
+  * **Fail closed on `401`/`403`**: if either enabled backend (`byrag-mem` `/v1/memory/retrieve` or `byrag-rag` `/api/retrieve`) returns HTTP `401` or `403`, `context_pack` immediately returns `isError: true` with empty `memories: []` and `documents: []` in `structuredContent` and **no** memory/document items in the text block (`degraded: false`, `error_code` = the HTTP status). `401`/`403` indicates a rejected identity/authorization (deactivated user or tenant, invalid key), never a transient backend outage.
+  * **`include_documents: false` authorization probe**: when `include_documents=false` under `RagAuth::Projection` (verified `X-Byrag-Tenant-Key` callers, or `BYRAG_MCP_RAG_PROJECTION_KEY` config mode), `context_pack` runs `GET {BYRAG_MCP_RAG_URL}/api/me` concurrently with memory retrieval using the same projection headers. `401`/`403` fails closed with zero memories; `200` returns memories without calling `/api/retrieve`. Non-auth `/api/me` errors/timeouts degrade gracefully (`degraded: true`, warning recorded, memory results still returned). Bearer JWT callers are already verified via `/api/me` on MCP HTTP entry, and `include_documents=true` needs no extra probe because `/api/retrieve` enforces `is_active` itself.
+  * Memory non-auth failure/timeout (connection error, `5xx`, non-401/403 `4xx`), documents succeed → `isError: false`, documents returned, `degraded: true`, `warnings` lists the memory failure.
+  * Documents non-auth fail/timeout (including `HTTP 400` for a tenant with no built corpus yet), memory succeeds → `isError: false`, memories returned, `degraded: true`, `warnings` lists the document error. Non-empty `channel_errors` on an HTTP `200` `/api/retrieve` also sets `degraded: true` and adds a `document retrieval channel degradation: …` warning while keeping any returned documents and all memories.
+  * Memory `/v1/memory/retrieve` returns per-lane `ok: false` results (e.g. a timed-out lane) → items from successful lanes are still returned, `degraded: true`, lane failures recorded in `warnings`.
+  * **Both** requested backends fail with non-auth errors → `isError: true` with an explicit `context_pack failed` message and `structuredContent.warnings`.
 
 ### Graph: two different things
 
@@ -122,9 +151,7 @@ an array in `inputSchema`, and every `memory_*` tool takes optional
 lanes to `/v1/memory/retrieve`: `preferences` (read, limit 50, `user_id` from the
 argument or actor), `stm` (read, limit 2 — only when `conversation_id` is given),
 `semantic` (search, top_k 5) and `graph` (search, top_k 5 — relation triples).
-`actor_user_id` /
-`actor_role` set the envelope's actor (defaulting to `BYRAG_MCP_ACTOR_USER_ID` /
-`BYRAG_MCP_ACTOR_ROLE`); the filter arguments (`top_k`, `tiers`, `scopes`,
+The envelope's `actor_role` is always `BYRAG_MCP_ACTOR_ROLE` for env-configured calls (`"user"` for verified HTTP callers) — **never** the `actor_role` tool argument; `actor_user_id` is the tool argument only when `BYRAG_MCP_ALLOW_ACTOR_OVERRIDE` allows it, otherwise `BYRAG_MCP_ACTOR_USER_ID`; the filter arguments (`top_k`, `tiers`, `scopes`,
 `memory_kinds`, `path_prefixes`) are ignored in this mode. It renders the
 per-lane results as one text block of at most `max_chars` characters.
 
@@ -158,7 +185,7 @@ ignore on `/status`.
 ## Errors
 
 * A tool that fails is a **tool result** with `isError: true` and one text
-  block: `upstream error <status>: <server message>`, `upstream JSON-RPC error
+  block (`context_pack` also includes `structuredContent` with `warnings`; partial items appear there only for non-auth partial degradation — on `401`/`403` or the projection `/api/me` auth probe returning `401`/`403`, `context_pack` fails closed with `memories: []` and `documents: []`). When only one `context_pack` backend fails with a non-auth error, `context_pack` returns `isError: false` with `degraded: true`: `upstream error <status>: <server message>`, `upstream JSON-RPC error
   <code>: <message>`, `timeout: …`, `upstream request failed: …`, or
   `Unknown tool: <name>`.
 * A protocol problem is a **JSON-RPC error**: `-32700` parse, `-32600` invalid

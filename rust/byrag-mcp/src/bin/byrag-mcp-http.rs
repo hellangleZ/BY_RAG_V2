@@ -8,7 +8,7 @@ use byrag_mcp::config::Config;
 #[tokio::main]
 async fn main() {
     byrag_mcp::init_tracing();
-    let config = Config::from_env();
+    let config = Config::from_env_http();
     tracing::info!(
         memory_url = %config.memory_url,
         rag_url = %config.rag_url,

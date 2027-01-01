@@ -122,7 +122,7 @@ check "initialize reports protocol 2024-11-05 and server byrag-mcp" 1 '"protocol
 grep -qF '"serverInfo":{"name":"byrag-mcp"' "$DATA_DIR/mcp-stdout.jsonl" \
   && pass "serverInfo.name is byrag-mcp" || fail "serverInfo.name is not byrag-mcp"
 check "ping returns an empty result" 2 '"result":{}'
-check "tools/list returns 13 tools" 3 '"name":"graph_path"'
+check "tools/list returns 14 tools" 3 '"name":"context_pack"'
 check "memory_write succeeds" 4 '"isError":false'
 check "memory_search succeeds" 5 '"isError":false'
 check "memory_stats succeeds" 6 '"isError":false'
@@ -140,10 +140,10 @@ else
 fi
 
 TOOL_COUNT=$(grep -o '"name":"[a-z_]*","description"' "$DATA_DIR/mcp-stdout.jsonl" | wc -l | tr -d ' ')
-if [[ "$TOOL_COUNT" == "13" ]]; then pass "tools/list names 13 tools"; else fail "tools/list names $TOOL_COUNT tools"; fi
+if [[ "$TOOL_COUNT" == "14" ]]; then pass "tools/list names 14 tools"; else fail "tools/list names $TOOL_COUNT tools"; fi
 
 for tool in memory_context memory_write memory_search memory_read memory_get memory_delete \
-  memory_stats memory_status rag_query rag_build graph_search graph_neighbors graph_path; do
+  memory_stats memory_status rag_query rag_build graph_search graph_neighbors graph_path context_pack; do
   grep -qF "\"name\":\"$tool\"" "$DATA_DIR/mcp-stdout.jsonl" || fail "tools/list is missing $tool"
 done
 pass "tools/list contains every expected tool name"

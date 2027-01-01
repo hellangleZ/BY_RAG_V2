@@ -169,3 +169,35 @@ pub fn text_of(response: &Value) -> &str {
 pub fn is_error(response: &Value) -> bool {
     response["result"]["isError"].as_bool().expect("isError")
 }
+
+/// A live HTTP MCP server bound to `127.0.0.1:0` (so real HTTP status codes and
+/// headers can be asserted with `reqwest`).
+pub struct LiveHttp {
+    /// Base URL, e.g. `http://127.0.0.1:51234`.
+    pub base_url: String,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl LiveHttp {
+    /// Spawn the HTTP transport for `server` and serve until dropped.
+    pub async fn start(server: SharedServer) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind live http");
+        let addr = listener.local_addr().expect("addr");
+        let app = http::router(server);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Self {
+            base_url: format!("http://{addr}"),
+            handle,
+        }
+    }
+}
+
+impl Drop for LiveHttp {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
