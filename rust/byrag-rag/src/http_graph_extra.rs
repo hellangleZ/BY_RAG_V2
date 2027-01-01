@@ -744,7 +744,7 @@ async fn migrate_legacy_endpoint(
     request: Request,
 ) -> ApiResult<Json<Value>> {
     let principal = caller(&request)?;
-    migrate::require_legacy_migration_admin(&principal)?;
+    migrate::require_legacy_migration_admin(&state, &principal)?;
     let (parts, body) = request.into_parts();
     let payload: LegacyMigrateRequest = read_json(&parts.headers, body).await?;
     require_tenant_rate_limit(&state, &principal.tenant_id, "rate:migrate:legacy", 5)?;

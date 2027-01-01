@@ -346,6 +346,10 @@ pub struct CompatConfig {
     pub default_local_model_name: String,
     /// `DEFAULT_LOCAL_DEVICE`.
     pub default_local_device: String,
+    /// `BYRAG_ADMIN_USERS` (comma-separated usernames, `"*"` for any authenticated user).
+    pub admin_users: String,
+    /// `BYRAG_ALLOW_LEGACY_MIGRATION` (opt-in flag allowing any authenticated user to migrate legacy graphs).
+    pub allow_legacy_migration: bool,
     /// `LOCAL_JOB_MAX_INFLIGHT_PER_TENANT` (default 50; exceeding returns HTTP 429).
     pub local_job_max_inflight_per_tenant: usize,
     /// `LOCAL_JOB_HISTORY_PER_TENANT` (default 200; never evicts queued/running jobs).
@@ -524,6 +528,8 @@ impl Config {
                 max_file_size_mb: env.number("MAX_FILE_SIZE_MB", 30.0).clamp(1.0, 4096.0) as usize,
                 default_local_model_name: env.text("DEFAULT_LOCAL_MODEL_NAME").unwrap_or_else(|| "all-MiniLM-L6-v2".to_string()),
                 default_local_device: env.text("DEFAULT_LOCAL_DEVICE").unwrap_or_else(|| "cpu".to_string()),
+                admin_users: env.text("BYRAG_ADMIN_USERS").unwrap_or_default(),
+                allow_legacy_migration: env.text("BYRAG_ALLOW_LEGACY_MIGRATION").map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")).unwrap_or(false),
                 local_job_max_inflight_per_tenant: env.number("LOCAL_JOB_MAX_INFLIGHT_PER_TENANT", 50.0).clamp(1.0, 1_000_000.0) as usize,
                 local_job_history_per_tenant: env.number("LOCAL_JOB_HISTORY_PER_TENANT", 200.0).clamp(1.0, 1_000_000.0) as usize,
             },

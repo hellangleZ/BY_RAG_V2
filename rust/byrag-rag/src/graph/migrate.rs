@@ -153,12 +153,23 @@ pub fn is_legacy_migration_allowed(
     })
 }
 
-/// Authorize a `/graph/migrate-legacy` caller (uses process environment configuration).
-pub fn require_legacy_migration_admin(principal: &Principal) -> ApiResult<()> {
-    let admin_users = std::env::var("BYRAG_ADMIN_USERS").ok();
-    let allow_all = std::env::var("BYRAG_ALLOW_LEGACY_MIGRATION").ok();
-    if is_legacy_migration_allowed(&principal.username, admin_users.as_deref(), allow_all.as_deref())
-    {
+/// Authorize a `/graph/migrate-legacy` caller using configured `CompatConfig` (from env or lookup).
+pub fn require_legacy_migration_admin(state: &AppState, principal: &Principal) -> ApiResult<()> {
+    let env_admin = std::env::var("BYRAG_ADMIN_USERS").ok();
+    let admin_ref: Option<&str> = if !state.config.compat.admin_users.trim().is_empty() {
+        Some(state.config.compat.admin_users.as_str())
+    } else {
+        env_admin.as_deref()
+    };
+    let env_allow = std::env::var("BYRAG_ALLOW_LEGACY_MIGRATION").ok();
+    let allow_ref: Option<&str> = if state.config.compat.allow_legacy_migration {
+        Some("1")
+    } else {
+        env_allow.as_deref()
+    };
+    let admin_users = admin_ref;
+    let allow_all_str = allow_ref;
+    if is_legacy_migration_allowed(&principal.username, admin_users, allow_all_str) {
         Ok(())
     } else {
         Err(ApiError::forbidden(LEGACY_MIGRATION_FORBIDDEN_MESSAGE))
