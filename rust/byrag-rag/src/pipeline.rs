@@ -21,14 +21,12 @@ pub const NO_RESULTS_ANSWER: &str = "No relevant documents found for your query.
 
 /// `POST /api/query` body.
 ///
-/// Extra fields are ignored (Python Pydantic default); tenant scope always comes from JWT, never body.
+/// Unknown fields (including legacy `vectorizer_params`) are rejected with 422 so clients cannot inject embedding endpoints or keys (PR #2).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QueryRequest {
     /// The question, 1–4000 characters, not blank.
     pub question: String,
-    /// Optional vectorizer overrides (Python `vectorizer_params`; `query_prefix` is used for query embedding).
-    #[serde(default)]
-    pub vectorizer_params: Option<serde_json::Value>,
     /// Enable the lexical (BM25) channel.
     #[serde(default)]
     pub use_bm25: bool,
@@ -223,9 +221,8 @@ pub async fn prepare(state: &AppState, tenant_id: &str, question: &str, request:
     }
 
     let pool = candidate_k(top_k, route.use_rerank);
-    let query_prefix = query_prefix_of(request);
     let (retrieval, graph_context) = tokio::join!(
-        retrieval::retrieve_with_prefix(state, tenant_id, question, pool, route.use_bm25, query_prefix.as_deref()),
+        retrieval::retrieve(state, tenant_id, question, pool, route.use_bm25),
         async {
             if route.use_graph {
                 let service = crate::graph::GraphService::new(&state.neo4j, &state.config.graph);
@@ -312,29 +309,17 @@ pub async fn check_groundedness(state: &AppState, question: &str, prepared: &Pre
 
 /// Flags that take part in the cache key.
 pub fn cache_flags(request: &QueryRequest, top_k: u32) -> String {
-    let vp = request.vectorizer_params.as_ref().map(|v| v.to_string()).unwrap_or_default();
     format!(
-        "bm25={};graph={};rerank={:?};route={};ground={};k={};vp={}",
+        "bm25={};graph={};rerank={:?};route={};ground={};k={}",
         request.use_bm25,
         request.use_graph,
         request.use_rerank,
         request.auto_route,
         request.check_groundedness,
-        top_k,
-        vp
+        top_k
     )
 }
 
-/// Extract optional `query_prefix` from `vectorizer_params` if present and a string.
-pub fn query_prefix_of(request: &QueryRequest) -> Option<String> {
-    request
-        .vectorizer_params
-        .as_ref()
-        .and_then(|v| v.get("query_prefix"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .filter(|s| !s.is_empty())
-}
 
 /// Assemble the response body (without `cache_hit` / `latency_ms`).
 pub fn response_body(answer: String, prepared: &Prepared, groundedness: Option<Groundedness>) -> Value {
@@ -449,7 +434,6 @@ mod tests {
     fn request(question: &str) -> QueryRequest {
         QueryRequest {
             question: question.to_string(),
-            vectorizer_params: None,
             use_bm25: false,
             use_graph: false,
             use_rerank: None,
@@ -484,12 +468,11 @@ mod tests {
 
     #[test]
     fn unknown_fields_are_rejected() {
+        // PR #2: vectorizer_params and unknown fields are rejected outright (no endpoint/SSRF injection).
         let with_vp = r#"{"question":"q","vectorizer_params":{"query_prefix":"Query: "}}"#;
-        let parsed_vp: QueryRequest = serde_json::from_str(with_vp).unwrap();
-        assert!(parsed_vp.vectorizer_params.is_some(), "Python accepts vectorizer_params");
-        let extra = r#"{"question":"q","unexpected_param":1,"tenant_id":"spoof"}"#;
-        let parsed_extra: QueryRequest = serde_json::from_str(extra).unwrap();
-        assert_eq!(parsed_extra.question, "q", "extra fields are ignored like Python Pydantic");
+        assert!(serde_json::from_str::<QueryRequest>(with_vp).is_err());
+        let extra = r#"{"question":"q","unexpected_param":1}"#;
+        assert!(serde_json::from_str::<QueryRequest>(extra).is_err());
 
         let ok = r#"{"question":"q","use_bm25":true,"top_k":3}"#;
         let parsed: QueryRequest = serde_json::from_str(ok).unwrap();

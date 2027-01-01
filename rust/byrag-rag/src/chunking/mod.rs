@@ -8,11 +8,11 @@
 use crate::error::{ApiError, ApiResult};
 
 /// Smallest accepted chunk size.
-pub const MIN_CHUNK_SIZE: usize = 1;
+pub const MIN_CHUNK_SIZE: usize = 100;
 /// Largest accepted chunk size.
-pub const MAX_CHUNK_SIZE: usize = 10_000;
+pub const MAX_CHUNK_SIZE: usize = 50_000;
 /// Largest number of distinct chunk sizes accepted per request.
-pub const MAX_CHUNK_SIZES: usize = 20;
+pub const MAX_CHUNK_SIZES: usize = 3;
 
 /// Sentence separators, most preferred first.
 const SENTENCE_SEPARATORS: [&str; 8] = ["\n\n", "。", "！", "？", "\n", ". ", "! ", "? "];

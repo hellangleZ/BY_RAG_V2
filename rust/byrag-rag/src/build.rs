@@ -837,9 +837,9 @@ mod tests {
             100
         )
         .is_err());
-        // Chunk budget: 10 chunks of size 10 for a 100-character document, limit 5.
+        // Chunk budget: 6 chunks of size 100 for a 560-character document, limit 5.
         let error = validate(
-            &request(vec![document("a.md", &"x".repeat(100))], "10"),
+            &request(vec![document("a.md", &"x".repeat(560))], "100"),
             1000,
             5,
         )

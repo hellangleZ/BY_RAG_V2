@@ -565,33 +565,7 @@ pub(crate) fn url_slug(title: &str) -> String {
 /// Parse chunk sizes the way Python endpoints do (positive integers separated by commas).
 /// Returns `No valid chunk_sizes provided.` when none are valid, matching Python `api.py`.
 pub(crate) fn parse_python_chunk_sizes(raw: &str) -> ApiResult<Vec<usize>> {
-    let sizes: Vec<usize> = raw
-        .split(',')
-        .filter_map(|part| {
-            let trimmed = part.trim();
-            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            trimmed.parse::<usize>().ok().filter(|n| *n > 0)
-        })
-        .collect();
-    if sizes.is_empty() {
-        return Err(ApiError::unprocessable("No valid chunk_sizes provided."));
-    }
-    // Deduplicate preserving order (also validate the 1..=10000 bounds when parse_chunk_sizes agrees).
-    let mut deduped = Vec::new();
-    for size in sizes {
-        if !deduped.contains(&size) {
-            deduped.push(size);
-        }
-    }
-    if deduped.len() > MAX_CHUNK_SIZES {
-        return Err(ApiError::unprocessable(format!(
-            "At most {MAX_CHUNK_SIZES} chunk sizes are allowed (got {}).",
-            deduped.len()
-        )));
-    }
-    Ok(deduped)
+    crate::chunking::parse_chunk_sizes(raw)
 }
 
 /// Testable core of `/api/build-url` with injected fetcher and graph builder.
@@ -870,25 +844,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_python_chunk_sizes_caps_at_20_distinct_sizes() {
-        let twenty = (1..=20)
-            .map(|n| n.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        assert_eq!(parse_python_chunk_sizes(&twenty).unwrap().len(), 20);
-
-        let twenty_one = (1..=21)
-            .map(|n| n.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        let err = parse_python_chunk_sizes(&twenty_one).unwrap_err();
-        assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
-
-        // Repeating the same 20 sizes many times stays 20 distinct (allowed).
-        let repeated = std::iter::repeat_n(twenty.as_str(), 100)
-            .collect::<Vec<_>>()
-            .join(",");
-        assert_eq!(parse_python_chunk_sizes(&repeated).unwrap().len(), 20);
+    fn parse_python_chunk_sizes_caps_at_3_valid_sizes() {
+        assert_eq!(parse_python_chunk_sizes("100,200,50000").unwrap(), vec![100, 200, 50_000]);
+        assert_eq!(parse_python_chunk_sizes("100,200,200").unwrap(), vec![100, 200]);
+        for bad in ["100,200,300,400", "1", "99", "50001", "abc", "0", "-100", "100.5", "²"] {
+            assert_eq!(parse_python_chunk_sizes(bad).unwrap_err().status(), StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+        }
     }
 
     #[test]

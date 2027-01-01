@@ -113,26 +113,21 @@ async fn the_answer_prompt_carries_the_question_and_the_context() {
 
 #[tokio::test]
 async fn unknown_fields_are_rejected() {
-    // Python Pydantic ignores extra fields (`tenant_id` in body is never honoured — tenant comes from JWT).
+    // PR #2 parity: vectorizer_params and unknown fields are rejected outright (SSRF / key exfiltration prevention).
     let app = TestApp::start(Options::default()).await;
-    let (user, token) = app.register("alice").await;
-    app.seed_chunks(&TestApp::tenant_of(&user), &[("c0", "alice own corpus text")]);
+    let (_, token) = app.register("alice").await;
 
     for body in [
+        json!({ "question": "q", "vectorizer_params": { "api_base": "http://attacker.invalid" } }),
+        json!({ "question": "q", "vectorizer_params": null }),
         json!({ "question": "q", "use_bm25": true, "api_key": "x" }),
         json!({ "question": "q", "tenant_id": "other-tenant" }),
         json!({ "question": "q", "bogus_field": 1 }),
     ] {
         let (status, response) = app.post("/api/query", Some(&token), body.clone()).await;
-        assert_eq!(status, StatusCode::OK, "{body} -> {response}");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body} -> {response}");
     }
-    // Never forwarded to any tenant store as a different tenant; vector queries were scoped to alice's tenant.
-    let searches = app.mock.requests("qdrant.documents.search");
-    for s in searches {
-        let rendered = s.body.to_string();
-        assert!(rendered.contains(&TestApp::tenant_of(&user)), "query search must be scoped to JWT tenant: {rendered}");
-        assert!(!rendered.contains("other-tenant"), "body tenant_id must never reach Qdrant filter: {rendered}");
-    }
+    assert_eq!(app.mock.total_requests(), 0, "rejected requests never reached any service");
 }
 
 #[tokio::test]
@@ -1290,7 +1285,7 @@ async fn streaming_validation_errors_are_json_before_the_stream_starts() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(String::from_utf8_lossy(&bytes).contains("must not be blank"));
 
-    // Python parity: empty `vectorizer_params` is falsy -> defaults (accepted), invalid `top_k` -> 422.
+    // PR #2 parity: `vectorizer_params` is rejected (422), and invalid `top_k` -> 422.
     let (status, _) = app
         .send(
             "POST",
@@ -1299,7 +1294,7 @@ async fn streaming_validation_errors_are_json_before_the_stream_starts() {
             Some(json!({ "question": "q", "vectorizer_params": {} })),
         )
         .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
     let (status, _) = app
         .send(

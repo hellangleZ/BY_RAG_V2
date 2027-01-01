@@ -939,6 +939,7 @@ mod tests {
             max_seeds: 4,
             build_chunk_size: 4000,
             build_max_chunks: 32,
+            max_graph_chunks: 500,
             build_concurrency: 4,
         };
         let summary = summarize(
@@ -961,6 +962,7 @@ mod tests {
             max_seeds: 4,
             build_chunk_size: 4000,
             build_max_chunks: 32,
+            max_graph_chunks: 500,
             build_concurrency: 4,
         };
         let relations: Vec<Relation> = (0..20)

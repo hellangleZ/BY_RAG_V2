@@ -254,8 +254,10 @@ pub struct GraphConfig {
     pub max_seeds: usize,
     /// `GRAPH_BUILD_CHUNK_SIZE` — characters per extraction call.
     pub build_chunk_size: usize,
-    /// `GRAPH_BUILD_MAX_CHUNKS`.
+    /// `GRAPH_BUILD_MAX_CHUNKS` (cap per single build; also bounded by `MAX_GRAPH_CHUNKS`).
     pub build_max_chunks: usize,
+    /// `MAX_GRAPH_CHUNKS` (default 500 — original PR #2 graph extraction fan-out limit).
+    pub max_graph_chunks: usize,
     /// `GRAPH_BUILD_CONCURRENCY`.
     pub build_concurrency: usize,
 }
@@ -344,6 +346,10 @@ pub struct CompatConfig {
     pub default_local_model_name: String,
     /// `DEFAULT_LOCAL_DEVICE`.
     pub default_local_device: String,
+    /// `LOCAL_JOB_MAX_INFLIGHT_PER_TENANT` (default 50; exceeding returns HTTP 429).
+    pub local_job_max_inflight_per_tenant: usize,
+    /// `LOCAL_JOB_HISTORY_PER_TENANT` (default 200; never evicts queued/running jobs).
+    pub local_job_history_per_tenant: usize,
 }
 
 impl Config {
@@ -490,6 +496,7 @@ impl Config {
                 max_seeds: env.number("GRAPH_CONTEXT_MAX_SEEDS", 4.0).clamp(1.0, 20.0) as usize,
                 build_chunk_size: env.number("GRAPH_BUILD_CHUNK_SIZE", 4000.0).clamp(200.0, 50000.0) as usize,
                 build_max_chunks: env.number("GRAPH_BUILD_MAX_CHUNKS", 500.0).clamp(1.0, 500.0) as usize,
+                max_graph_chunks: env.number("MAX_GRAPH_CHUNKS", 500.0).clamp(1.0, 100_000.0) as usize,
                 build_concurrency: env.number("GRAPH_BUILD_CONCURRENCY", 4.0).clamp(1.0, 16.0) as usize,
             },
             tenant_data_root: PathBuf::from(
@@ -517,6 +524,8 @@ impl Config {
                 max_file_size_mb: env.number("MAX_FILE_SIZE_MB", 30.0).clamp(1.0, 4096.0) as usize,
                 default_local_model_name: env.text("DEFAULT_LOCAL_MODEL_NAME").unwrap_or_else(|| "all-MiniLM-L6-v2".to_string()),
                 default_local_device: env.text("DEFAULT_LOCAL_DEVICE").unwrap_or_else(|| "cpu".to_string()),
+                local_job_max_inflight_per_tenant: env.number("LOCAL_JOB_MAX_INFLIGHT_PER_TENANT", 50.0).clamp(1.0, 1_000_000.0) as usize,
+                local_job_history_per_tenant: env.number("LOCAL_JOB_HISTORY_PER_TENANT", 200.0).clamp(1.0, 1_000_000.0) as usize,
             },
             rate_limit: RateLimitConfig {
                 query_per_minute: env.number("RATE_LIMIT_QUERY_PER_MINUTE", 60.0).clamp(1.0, 100000.0) as u32,

@@ -23,7 +23,6 @@ async fn run_query_once(
 ) -> byrag_rag::pipeline::QueryResponse {
     let req = QueryRequest {
         question: question.to_string(),
-        vectorizer_params: None,
         use_bm25: true,
         use_graph: false,
         use_rerank: Some(false),
