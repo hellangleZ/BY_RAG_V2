@@ -2,6 +2,8 @@
 
 [简体中文](TENANT_PROJECTION_AND_SYNC.zh-CN.md) | English
 
+> **End-to-end guide:** see the [Enterprise Account Integration Guide](ENTERPRISE_ACCOUNT_INTEGRATION.md) ([中文](ENTERPRISE_ACCOUNT_INTEGRATION.zh-CN.md)) for choosing between native accounts, tenant projection, and explicit corpus binding, plus SOPs, AMF fanout, MCP `context_pack`, and security best practices.
+
 **Audience:** enterprises that already operate their own tenant / workspace / user system — for example **Agent-MemoryForge (AMF)**, an internal IAM, Keycloak, Auth0, or a multi-tenant SaaS control plane — and want to store documents, retrieval corpora, and knowledge graphs in **BY_RAG** *without* creating native BY_RAG accounts and passwords one by one.
 
 Enterprise tenant projection lets external software call every protected BY_RAG RAG endpoint (`/api/retrieve`, `/api/query`, `/graph/*`, `/api/build`, `/api/jobs/*`, `/api/corpus/stats`, `/api/tenant/users`, …) using either:
@@ -161,6 +163,7 @@ Every `internal_tenant_id` satisfies BY_RAG's strict filesystem/graph rule `^[A-
   - `anonymous` is never allocated as a projected internal tenant id (avoids colliding with `BYRAG_ALLOW_ANON` anonymous tenant).
   - Auto-derivation never claims an internal id that already belongs to a **native (non-projected)** BY_RAG tenant or another external tenant: on collision it deterministically tries `#retry:1`, `#retry:2`, … hashes.
   - `tenant_projections` enforces a **UNIQUE** index on `internal_tenant_id` so two distinct external mappings cannot silently alias the same internal corpus.
+  - The **only** exception to "never claim a native tenant id" is an explicit, authorized **corpus binding** (`binding_kind` = `master` or `invite`) created by the platform master key or via a native tenant invite code — see [Section 9](#9-explicit-corpus-binding-feature-a--feature-b). Auto-projection and `/api/tenant/sync/*` never gain that ability.
 
 ### 4.2 Workspace isolation semantics
 
@@ -168,6 +171,8 @@ Every `internal_tenant_id` satisfies BY_RAG's strict filesystem/graph rule `^[A-
 |---|---|---|
 | `separate` (**default**) | Each `(external_tenant_id, workspace_id)` pair resolves to a distinct `internal_tenant_id`. Workspace `w2` cannot read documents, retrieval results, or graph nodes uploaded under workspace `w1` (unless explicitly mapped to the same corpus by admin provisioning). Omitting `workspace_id` uses the tenant-level workspace key `''`. | Multi-workspace enterprises where each team/workspace must have isolated knowledge bases by default. |
 | `shared` | All workspaces of an external tenant share the tenant-level mapping (`external_workspace_id = ''` in `tenant_projections`) and the same `internal_tenant_id`. | One company-wide shared document knowledge base across all workspaces. |
+
+**Explicit bindings override workspace mode completely.** When `(external_tenant_id, '')` has `binding_kind IS NOT NULL` (an explicit master or invite binding), `resolve_tenant` returns that tenant-level row **first** for *every* `workspace_id` — even in `separate` mode, and even if per-workspace auto rows were created before binding (see [Section 9.5](#95-workspace-resolution-shadowing-and-unbinding-safety)).
 
 ### 4.3 `external_user_id` → local BY_RAG `Principal.username`
 
@@ -187,14 +192,34 @@ local_username = "ext_" + hex_lower(SHA-256("{len(internal_tenant_id)}:{internal
 
 On **every** projected request `byrag-rag` checks:
 1. `tenant_projections.is_active == 1` for the resolved projection — else **HTTP 403**.
-2. `external_user_mappings.is_active == 1` for `(internal_tenant_id, external_user_id)` — else **HTTP 403 `Inactive user`**.
-3. `users.is_active == 1` for the resolved `local_username` — else **HTTP 403**.
+2. For non-blank `external_user_id`, **`external_user_global_status` (when a row exists) `is_active == 1`** for `(external_tenant_id, external_user_id)` — else **HTTP 403 `Inactive user`** across **all** workspaces (including brand-new JIT workspaces; populated when `/api/tenant/sync/users` is called **without** `workspace_id`).
+3. `external_user_mappings.is_active == 1` for `(internal_tenant_id, external_user_id)` — else **HTTP 403 `Inactive user`**.
+4. `users.is_active == 1` for the resolved `local_username` — else **HTTP 403**.
 
 Setting `is_active: false` via `/api/tenant/sync/users` updates **both** `external_user_mappings.is_active = 0` and `users.is_active = 0`. Therefore:
 * In-flight service-key calls using `X-Actor-User-Id: <deactivated user>` are immediately rejected with **403** on the very next request.
 * A still-unexpired external OIDC JWT for that user is rejected with **403**.
 * Even a native BY_RAG HS256 JWT issued for that local user is rejected with **403** (because `AuthStore::authenticate` also checks `users.is_active`).
 * Re-sending `is_active: true` reactivates all three simultaneously. Sync endpoints authenticate the service key itself on entry, so a master key can still call `POST /api/tenant/sync/users` / `POST /api/tenant/sync/tenants` to reactivate a deactivated user or tenant even when passing their `X-Tenant-Id` header (normal protected routes such as `/api/me` stay blocked with 403 until reactivation).
+
+> **Deactivation contract — read this before production rollout:**
+> `byrag-rag` enforces `is_active` **only** in its own SQLite tables (`tenant_projections`, `external_user_mappings`, `users`) on each request. Disabling a user in an *external* IAM's own database — Agent-MemoryForge (AMF), Okta, Entra ID, Keycloak, or a custom ERP — **does NOT automatically update `byrag-rag`** unless the identity source or gateway actively tells `byrag-rag`:
+>
+> 1. **Push deactivation to BY_RAG (recommended, authoritative):** call `POST /api/tenant/sync/users` with `is_active: false`. Once written, every subsequent request for that user is rejected with `403` — `/api/retrieve`, `/api/query`, `/api/me`, `context_pack` with `include_documents: true`, **and** `context_pack` with `include_documents: false` (which runs the `GET /api/me` authorization probe under projection auth; `401`/`403` there fails closed with zero memories). Exact payload:
+>    ```bash
+>    curl -sS -X POST "$BYRAG_URL/api/tenant/sync/users" \
+>      -H "X-Byrag-Tenant-Key: $PROJ_KEY" \
+>      -H "Content-Type: application/json" \
+>      -d '{
+>            "external_tenant_id": "acme-corp",
+>            "users": [
+>              {"external_user_id": "zhang.san@corp.com", "is_active": false}
+>            ]
+>          }'
+>    ```
+>    (`workspace_id` is optional — for a bound tenant all users live inside the same bound `internal_tenant_id = N`, so sync without `workspace_id` writes directly to `(N, external_user_id)`.)
+> 2. **Offboard an entire external tenant:** `POST /api/tenant/sync/tenants` with `{"external_tenant_id": "acme-corp", "is_active": false}` → `403 Projected tenant is deactivated` on all workspaces (including bound corpora).
+> 3. **Gateway-enforced IAM check for Bearer JWT callers:** `byrag-rag` does **not** call back to AMF/Okta on every Bearer request. External OIDC JWTs are checked locally against JWKS signature + `exp` + BY_RAG `is_active` (so OIDC users only lose access when `exp` passes **unless** `is_active: false` is synced). Bearer JWTs verified by `byrag-mcp` also have a **20-second `/api/me` cache** inside `byrag-mcp` — so after syncing `is_active: false`, allow up to 20s for cached MCP Bearer sessions to expire, or front `byrag-rag` with an authenticating gateway that re-checks IAM session status in real time.
 
 ---
 
@@ -211,7 +236,7 @@ Base path: `/api/tenant/sync/*`. All four endpoints require **explicit** authent
 |---|---|
 | `POST /api/tenant/sync/tenants` | Create/update an external tenant (or workspace) projection and ensure its `tenants` row exists. |
 | `GET /api/tenant/sync/tenants` | List visible tenant projections (master sees all; per-tenant key sees only its bound tenant; native JWT sees projections in its own internal tenant). Optional query `?external_tenant_id=...`. |
-| `POST /api/tenant/sync/users` | Bulk idempotent user sync (1..=500 items per call; >500 returns **422**). |
+| `POST /api/tenant/sync/users` | Bulk idempotent user sync (1..=500 items per call; >500 returns **422**). **Omitting `workspace_id` applies tenant-wide across all existing and future workspaces**; setting `workspace_id` limits changes to that one workspace (unless a tenant-wide `is_active=false` ban exists — see §5.2). |
 | `GET /api/tenant/sync/users?external_tenant_id=...&workspace_id=...` | List synced external users with `is_active`, `role`, `local_username`, `created_at`, `updated_at`. `external_tenant_id` optional for per-tenant keys. |
 
 ### 5.1 `POST /api/tenant/sync/tenants`
@@ -265,7 +290,33 @@ Request body:
 * `is_active` optional (defaults to `true`).
 * Maximum 500 users per batch (`> 500` → **422**; empty batch → **422**). Split larger populations into chunks of 500.
 
-Response (`200 OK`):
+#### Tenant-wide vs per-workspace semantics (`workspace_id` omitted vs present)
+
+Under the default `BYRAG_TENANT_WORKSPACE_ISOLATION=separate`, a single external user can hold `external_user_mappings` rows in **multiple workspaces** — e.g. `u_leave@corp.com` has separate rows in `(T, "eng")` and `(T, "finance")` (AMF docs fanout always sends `X-Workspace-Id` from the caller's workspace).
+
+* **Omit `workspace_id` (or pass `""` / whitespace) → TENANT-WIDE user sync (recommended for HR / IAM offboarding):**
+  - Writes `external_user_global_status` for every `(external_tenant_id, external_user_id)` in the batch with the requested `is_active` and `updated_at`:
+    ```sql
+    CREATE TABLE IF NOT EXISTS external_user_global_status (
+      external_tenant_id TEXT NOT NULL,
+      external_user_id   TEXT NOT NULL,
+      is_active          INTEGER NOT NULL,
+      updated_at         TEXT NOT NULL,
+      PRIMARY KEY (external_tenant_id, external_user_id)
+    );
+    ```
+  - Syncs/upserts the canonical tenant-level mapping as before (so `created`/`updated`/`activated`/`deactivated` counts are computed on the canonical row **exactly as before** — workspace copies are **not** double-counted).
+  - **Propagates `is_active` to ALL existing per-workspace mappings** for that `external_tenant_id` (updating `external_user_mappings.is_active` and matching `users.is_active` for `derive_local_username(internal_tenant_id, euid)` across every `internal_tenant_id` in `tenant_projections` for that external tenant).
+  - `principal_for_external_user` also checks `external_user_global_status` **after** `projection.is_active` on every projected/OIDC request: if a row with `is_active = 0` exists, it immediately returns `403 "Inactive user"` — **even in a brand-new `X-Workspace-Id` that never existed before** (closing the JIT new-workspace bypass!).
+  - Sending `is_active: true` without `workspace_id` symmetrically sets `external_user_global_status.is_active = 1` and reactivates all existing per-workspace mappings, so users work again in every workspace.
+  - HTTP response adds one additive boolean field `"propagated_tenant_wide": true` (all existing fields and counts unchanged).
+* **Specify non-blank `workspace_id` → single-workspace sync (unchanged legacy behavior):**
+  - Only touches the mapping row for that workspace's `internal_tenant_id` and **does NOT write `external_user_global_status`** (so a per-workspace admin action never wipes out global status).
+  - **Global ban still vetoes:** if a prior tenant-wide `is_active: false` set `external_user_global_status.is_active = 0`, a single-workspace `is_active: true` updates that workspace's row but requests remain `403` until a tenant-wide `is_active: true` (omitting `workspace_id`) clears the ban. Clear rule: global `false` always vetoes; only global `true` clears it.
+  - HTTP response has `"propagated_tenant_wide": false`.
+* **`GET /api/tenant/sync/users` effective status:** when `external_user_global_status.is_active = 0` for `(external_tenant_id, external_user_id)`, listed user entries show `is_active: false` even if a stale per-workspace row differs.
+
+Response (`200 OK`) for a workspace-scoped request (`"propagated_tenant_wide": false`; omitting `workspace_id` returns `true`):
 ```json
 {
   "internal_tenant_id": "acme-corp_2ae1dc93",
@@ -273,6 +324,7 @@ Response (`200 OK`):
   "updated": 0,
   "activated": 0,
   "deactivated": 1,
+  "propagated_tenant_wide": false,
   "users": [
     { "external_user_id": "alice.chen@corp.com", "internal_tenant_id": "acme-corp_2ae1dc93", "is_active": true },
     { "external_user_id": "zhang.san@corp.com", "internal_tenant_id": "acme-corp_2ae1dc93", "is_active": true },
@@ -280,6 +332,16 @@ Response (`200 OK`):
   ]
 }
 ```
+
+**Recommended enterprise HR offboarding (cross-workspace safe):**
+```bash
+# Disable zhang.san in ALL workspaces — existing ("eng", "finance") AND future brand-new ones
+curl -sS -X POST "$BYRAG_URL/api/tenant/sync/users" \
+  -H "X-Byrag-Tenant-Key: $PROJ_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"external_tenant_id": "acme-corp", "users": [{"external_user_id": "zhang.san@corp.com", "is_active": false}]}'
+```
+This is also the default behavior of **AMF PR #8's admin `disable` / `sync-users` bridge** when `workspace_id` is omitted in its disable body — deactivation now reliably blocks that user in every workspace, on bound corpora, and in future JIT workspaces.
 
 ### 5.3 `GET /api/tenant/sync/users`
 
@@ -422,3 +484,283 @@ Because `byrag-mcp` passes the **same external `tenant_id`** to `byrag-mem` and 
 6. **Native BY_RAG registration/login unchanged.** `POST /api/auth/register` and `/api/auth/token` work as before. Native `tenants` (random UUID hex) are never auto-claimed by projection.
 7. **Secrets never leak.** Keys use the `Secret` redacted wrapper (`<redacted>` in `Debug`), are excluded from `/api/health`, and password hashes are never serialized. Sync error responses use `ApiError` client-safe messages.
 8. **Projected identities manage users exclusively via `/api/tenant/sync/users`.** `POST /api/tenant/users` returns **403** for projected credentials (both `X-Byrag-Tenant-Key` service keys and external OIDC JWTs) so deactivation (user- or tenant-level) cannot be bypassed via standalone local password accounts; native BY_RAG JWT callers keep the unchanged 201 behavior.
+
+---
+
+## 9. Explicit Corpus Binding (Feature A & Feature B)
+
+### 9.1 Why explicit binding exists (and why auto-projection never changes)
+
+By default, a native BY_RAG user registers via `POST /api/auth/register` and gets a random 32-hex `internal_tenant_id` (UUID without dashes) in `tenants`, and builds a document corpus under that id. Meanwhile an external enterprise system (AMF tenant `acme-corp`, Entra ID tenant GUID, SaaS tenant slug) arrives via projection (`X-Tenant-Id: acme-corp`).
+
+Automatic projection **deliberately refuses** to map `acme-corp` onto that native UUID tenant:
+- `derive_internal_tenant_id` maps clean external ids verbatim only when free; if the derived id already exists in `tenants` as a native non-projected tenant (or is already used by another projection), auto-allocation picks a `<clean_prefix>_<hash8>` id instead (`internal_id_taken`).
+- `POST /api/tenant/sync/tenants` with an `internal_tenant_id` override also rejects any id that already exists in `tenants` (`"internal_tenant_id belongs to an existing non-projected tenant."`), and makes `internal_tenant_id` immutable once set.
+
+**That security default is unchanged.** It prevents any external caller from guessing a native corpus id (or matching a clean string) and silently landing on someone else's documents. To attach an external tenant identity to an **already-existing native corpus `N`**, use one of two **explicit, authorized** binding mechanisms:
+
+| Feature | Who authorizes | How it works | Use case |
+|---|---|---|---|
+| **Feature A — Master-key binding** | Holder of `BYRAG_TENANT_PROJECTION_KEY` (`ServiceKeyScope::Master` only) | `POST /api/tenant/bindings` binds `external_tenant_id` → existing native `internal_tenant_id` | Platform operator / enterprise IAM admin attaches `acme-corp` to an existing BY_RAG corpus |
+| **Feature B — Native invite-code self-service binding** | Native BY_RAG user of corpus `N` creates a one-time invite code; external tenant redeems it | `POST /api/tenant/bindings/invites` (native JWT) → `POST /api/tenant/bindings/redeem` | BY_RAG corpus owner grants an external tenant access **without sharing the platform master key** |
+
+**No new environment variables are required.** Both features work purely at runtime via `auth.db` and existing credentials.
+
+### 9.2 Storage & audit model
+
+Idempotent, additive schema changes inside the existing `AUTH_DB_PATH` SQLite database (`PRAGMA table_info` + `ALTER TABLE ADD COLUMN`):
+
+- `tenant_projections` gains two nullable columns:
+  - `binding_kind TEXT` — `'master'` or `'invite'` for explicitly bound rows, `NULL` for ordinary auto/sync projection rows. Existing rows keep `NULL` (zero behavior change on upgrade).
+  - `bound_by TEXT` — audit label: `'platform_master_key'` for master-key bindings, or the native `username` that created the redeemed invite.
+- New table `tenant_binding_invites`:
+  ```sql
+  CREATE TABLE IF NOT EXISTS tenant_binding_invites (
+    id                           INTEGER PRIMARY KEY AUTOINCREMENT,
+    token_hash                   TEXT NOT NULL UNIQUE,
+    internal_tenant_id           TEXT NOT NULL,
+    external_tenant_id           TEXT,
+    created_by                   TEXT NOT NULL,
+    expires_at                   INTEGER NOT NULL,   -- unix seconds
+    redeemed_at                  INTEGER,            -- unix seconds
+    redeemed_by_external_tenant  TEXT,
+    revoked                      INTEGER NOT NULL DEFAULT 0,
+    created_at                   TEXT NOT NULL       -- RFC 3339
+  );
+  ```
+
+A binding is always stored on the **tenant-level row** `(external_tenant_id = T, external_workspace_id = '')` with `workspace_isolation = 'shared'`, `is_active = 1`, and `binding_kind` set. If an ordinary unbound row `(T, '')` already existed (for example from a prior auto-projection), it is **updated in place** (preserving its `created_at`) rather than duplicated.
+
+### 9.3 Feature A — Master-key binding API
+
+All Feature A endpoints require the **platform master key** in `X-Byrag-Tenant-Key` (`BYRAG_TENANT_PROJECTION_KEY`), verified directly by constant-time byte comparison against `state.config.projection.master_key`.
+
+**They NEVER accept:** per-tenant keys from `BYRAG_TENANT_SERVICE_KEYS` (→ `403`), native BY_RAG JWTs (→ `403`), or external OIDC JWTs (→ `403`). Missing credentials → `401` (even with `BYRAG_ALLOW_ANON=1`). On binding routes a service key is authenticated without requiring `X-Tenant-Id`, so master management calls need only `X-Byrag-Tenant-Key` (adding `X-Tenant-Id` is also fine).
+
+| Method & Path | Auth | Purpose | Success |
+|---|---|---|---|
+| `POST /api/tenant/bindings` | Master key only | Bind `external_tenant_id` to an **existing** native `internal_tenant_id` covering all workspaces. Optional `workspace_id` in body is accepted for forward compatibility; binding is tenant-level across all workspaces. | `201 Created` when new (`"created": true`), `200 OK` when re-affirming (`"created": false`) |
+| `GET /api/tenant/bindings` | Master key only | List all explicit bindings (`binding_kind IS NOT NULL`) joined with `tenants.name`. Never returns secrets. | `200 OK` |
+| `POST /api/tenant/bindings/unbind` | Master key **or** native BY_RAG JWT | Body `{"external_tenant_id": "..."}`. Master key can unbind **any** binding (`master` or `invite`). A native JWT can unbind **only** `invite` bindings on its **own** `internal_tenant_id` (otherwise `403`). | `200 OK` (`{"bound": false, "unbound": true, ...}`); `404` if not bound |
+| `DELETE /api/tenant/bindings?external_tenant_id=...` | Master key only | Same as unbind for master key, convenient for REST clients. | `200 OK`; `404` if not bound |
+
+**`POST /api/tenant/bindings` request body:**
+```json
+{
+  "external_tenant_id": "acme-corp",
+  "internal_tenant_id": "e2aad5b52b46484281f051ef6ad4f432"
+}
+```
+
+**Response (`201` on create, `200` on idempotent repeat):**
+```json
+{
+  "external_tenant_id": "acme-corp",
+  "internal_tenant_id": "e2aad5b52b46484281f051ef6ad4f432",
+  "binding_kind": "master",
+  "bound": true,
+  "created": true,
+  "is_active": true
+}
+```
+
+**Validation & errors on `POST /api/tenant/bindings`:**
+- Target `internal_tenant_id` **must already exist in `tenants`** (`SELECT 1 FROM tenants WHERE id = ?`). If it does not exist → **`404`** (`"Target internal_tenant_id does not exist in tenants."`). Binding never creates a fake native tenant — use `/api/auth/register` or `/api/tenant/sync/tenants` for new tenants.
+- `external_tenant_id` invalid / blank / >200 chars / control chars → `400` (or `422` from JSON schema).
+- **One native corpus ↔ at most ONE external tenant binding:** if `internal_tenant_id = N` is already bound to a *different* `external_tenant_id` (by either master or invite), binding fails with **`409 Conflict`**:
+  `"internal_tenant_id is already bound to external tenant '<existing-ext>'."`
+  Unbind the first external tenant before binding a second one. (The `tenant_projections` UNIQUE index on `internal_tenant_id` also prevents collisions with ordinary projections.)
+- Re-binding the **same** `external_tenant_id` to a *different* existing native corpus `N2` moves that external tenant to `N2` (releasing its previous binding on the old corpus).
+
+**`GET /api/tenant/bindings` response:**
+```json
+{
+  "bindings": [
+    {
+      "external_tenant_id": "acme-corp",
+      "internal_tenant_id": "e2aad5b52b46484281f051ef6ad4f432",
+      "binding_kind": "master",
+      "bound_by": "platform_master_key",
+      "is_active": true,
+      "tenant_name": "Native Corpus Owner Tenant",
+      "created_at": "2027-01-02T03:00:00+00:00",
+      "updated_at": "2027-01-02T03:00:00+00:00"
+    }
+  ]
+}
+```
+
+**Example — bind `acme-corp` to existing corpus `N` with `curl`:**
+```bash
+export BYRAG_URL="http://127.0.0.1:18000"
+export MASTER_PROJ_KEY="<your BYRAG_TENANT_PROJECTION_KEY>"
+
+# 1. Bind external tenant 'acme-corp' to existing native corpus N
+curl -sS -X POST "$BYRAG_URL/api/tenant/bindings" \
+  -H "X-Byrag-Tenant-Key: $MASTER_PROJ_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"external_tenant_id": "acme-corp", "internal_tenant_id": "e2aad5b52b46484281f051ef6ad4f432"}'
+
+# 2. List active bindings
+curl -sS "$BYRAG_URL/api/tenant/bindings" \
+  -H "X-Byrag-Tenant-Key: $MASTER_PROJ_KEY"
+
+# 3. Call /api/retrieve as acme-corp with ANY workspace (or none) -> reads corpus N!
+curl -sS -X POST "$BYRAG_URL/api/retrieve" \
+  -H "X-Byrag-Tenant-Key: $MASTER_PROJ_KEY" \
+  -H "X-Tenant-Id: acme-corp" \
+  -H "X-Workspace-Id: engineering" \
+  -H "X-Actor-User-Id: alice@acme.example" \
+  -H "Content-Type: application/json" \
+  -d '{"question": "ingestion quorum", "top_k": 5, "use_bm25": true, "auto_route": false}'
+
+# 4. Unbind (native corpus N and its documents are NOT deleted!)
+curl -sS -X POST "$BYRAG_URL/api/tenant/bindings/unbind" \
+  -H "X-Byrag-Tenant-Key: $MASTER_PROJ_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"external_tenant_id": "acme-corp"}'
+```
+
+### 9.4 Feature B — Native one-time invite-code self-service binding
+
+Use case: the owner of an existing BY_RAG native corpus `N` (logged in with a normal BY_RAG username/password JWT) wants to let an external IAM/AMF tenant `T` attach to `N` **without possessing the platform master key** and **without publicly broadcasting `N`**.
+
+**Who can create / list / revoke invites:** **native BY_RAG JWT only** (`Authorization: Bearer <native JWT>`):
+- `ProjectionAuth` callers (service keys, external OIDC JWTs) → **`403`**.
+- Unauthenticated / anonymous requests → **`401`** (never allowed even with `BYRAG_ALLOW_ANON=1`).
+- Inactive native users (`users.is_active = 0`) → `403` (or `401` at JWT validation).
+- Just like `POST /api/tenant/users`, any **active native member of tenant `N`** can create an invite for corpus `N` (`users` has no role column; `BYRAG_ADMIN_USERS` governs only legacy graph migration and is intentionally not overloaded here).
+
+| Method & Path | Auth | Purpose | Success / Errors |
+|---|---|---|---|
+| `POST /api/tenant/bindings/invites` | Native BY_RAG JWT | Create a one-time invite for caller's corpus. Body (all optional): `{"expires_in_secs": 1800, "external_tenant_id": "optional-restriction"}` | `201` returns plaintext `invite_token` **once** |
+| `GET /api/tenant/bindings/invites` | Native BY_RAG JWT | List invites for caller's `internal_tenant_id` — metadata only (`id`, `internal_tenant_id`, `external_tenant_id`, `created_by`, `expires_at`, `redeemed_at`, `redeemed_by_external_tenant`, `revoked`, `created_at`). **Never** returns `token_hash` or plaintext. | `200` |
+| `POST /api/tenant/bindings/invites/revoke` | Native BY_RAG JWT | Body `{"id": <int>}` — sets `revoked = 1` **only if** `internal_tenant_id == principal.tenant_id`. Another tenant's invite id → **`404`** (never touched). | `200` (metadata with `"revoked": true`); `404` |
+| `POST /api/tenant/bindings/redeem` | See redeem auth rules below | Redeem token for `external_tenant_id`. Atomically binds `(external_tenant_id, '')` → invite's native corpus and marks `redeemed_at`. | `200` |
+
+**Invite token properties:**
+- Format: `byrag_inv_` + **64 lowercase hex characters** (32 bytes = **256 bits** of CSPRNG entropy from `rand::rng().random::<[u8; 32]>()`). Total length 74 characters.
+- **Hash-only storage:** SQLite stores **only** `SHA-256(token)` hex digest (`token_hash`). Plaintext is returned **only** in the `POST /api/tenant/bindings/invites` response and is **never written to the database or logs**. If lost, revoke by `id` and create a new invite.
+- **Expiry (`expires_in_secs`):**
+  - Omitted → default **`1800` seconds (30 minutes)**.
+  - Clamped to **`60..=86400`** seconds (1 minute to 24 hours). Values like `10` or `0` clamp to `60`; values above `86400` clamp to `86400` (negative values also clamp to `60`).
+  - Expired (`expires_at <= now_unix`) → redeem fails with **`400`**.
+- **Single-use:** redeem sets `redeemed_at` and `redeemed_by_external_tenant` inside **one atomic SQLite transaction** (compare-and-swap `WHERE redeemed_at IS NULL AND revoked = 0 AND expires_at > now`). Concurrent redemptions of the same token serialize on the SQLite writer lock so **exactly one** succeeds; every subsequent redeem (even for the same external tenant) fails with **`400`**.
+
+**`POST /api/tenant/bindings/invites` → `201 Created` response:**
+```json
+{
+  "invite_token": "byrag_inv_9f8c0000000000000000000000000000000000000000000000000000000000ab",
+  "expires_at": 1767358800,
+  "internal_tenant_id": "e2aad5b52b46484281f051ef6ad4f432",
+  "external_tenant_id": "partner-corp"
+}
+```
+*(The example `invite_token` above is an illustrative format placeholder, not a real token.)*
+
+**`POST /api/tenant/bindings/redeem` request & response:**
+```json
+{
+  "invite_token": "byrag_inv_<64-hex-chars>",
+  "external_tenant_id": "partner-corp"
+}
+```
+`200 OK` response:
+```json
+{
+  "external_tenant_id": "partner-corp",
+  "internal_tenant_id": "e2aad5b52b46484281f051ef6ad4f432",
+  "binding_kind": "invite",
+  "bound": true,
+  "is_active": true
+}
+```
+
+**Redeem authentication rules (`POST /api/tenant/bindings/redeem`):**
+Allowed caller credentials for redeeming on behalf of `external_tenant_id`:
+1. **Platform master key** (`X-Byrag-Tenant-Key` == `BYRAG_TENANT_PROJECTION_KEY`) → may redeem for any `external_tenant_id`.
+2. **Per-tenant service key** (`X-Byrag-Tenant-Key` from `BYRAG_TENANT_SERVICE_KEYS`) → **only** if its bound tenant equals body `external_tenant_id` (mismatch → `403`). Note `X-Tenant-Id` header is not required on redeem because `external_tenant_id` is in the JSON body.
+3. **External OIDC JWT** (`Authorization: Bearer <OIDC JWT>` verified via JWKS) → **only** if the token's resolved external tenant claim equals body `external_tenant_id` (mismatch → `403`).
+4. **No projection master key configured on server (`BYRAG_TENANT_PROJECTION_KEY` unset/empty):** if no `Authorization` or `X-Byrag-Tenant-Key` header is sent, redeem is allowed with **only** `{"invite_token", "external_tenant_id"}` in the body — **possession of the unexpired, unused 256-bit secret is itself the capability token**. This lets self-hosted BY_RAG users who do not run service-key projection still redeem invites.
+   - **Important:** when `BYRAG_TENANT_PROJECTION_KEY` **is configured** (non-empty), anonymous/token-only redeem is rejected with **`401`** — a valid projection credential (rule 1 or 2) is required. Per-tenant keys alone do not enable anonymous redeem.
+5. **Native BY_RAG JWT** (`Authorization: Bearer <native JWT>`) → **`403`** (native user is the issuer side, never the redeemer).
+6. Redeem attempts are **rate-limited** (`30` per minute per target `external_tenant_id`, in-process per server instance → `429` when exceeded; `DISABLE_RATE_LIMIT=1` disables rate limits in dev).
+
+**Redeem error codes & consumption semantics (transactional):**
+
+| Status | Condition | Is the invite consumed? |
+|---|---|---|
+| `404` | `token_hash` not found in `tenant_binding_invites` (includes malformed `byrag_inv_` tokens that were never issued) | N/A (never existed) |
+| `403` | Invite has `external_tenant_id` restriction `"only-this-corp"` and body `external_tenant_id` is different (`"Invite is restricted to a specific external tenant."`) | **NO** — token stays valid for the right tenant |
+| `400` | Invite `revoked = 1`, already redeemed (`redeemed_at IS NOT NULL`), or expired (`expires_at <= now`) — always `"Invite is invalid, expired, revoked, or already used."` | Already unusable / consumed by design (non-enumerating message) |
+| `404` | Target `internal_tenant_id` no longer exists in `tenants` | NO (transaction rolls back) |
+| `409` | Target native corpus `internal_tenant_id` is already bound to a **different** `external_tenant_id` (one-corpus-one-binding guard, or UNIQUE collision with another projection) | **NO** — invite is not consumed; after unbinding the conflicting binding, this invite can still be redeemed before expiry |
+| `200` | Success — binding written, `redeemed_at` set | **YES** — single use enforced |
+
+**End-to-end invite `curl` example:**
+```bash
+# --- Step 1: Native corpus owner creates a restricted invite (1800s TTL) ---
+NATIVE_JWT=$(curl -sS -X POST "$BYRAG_URL/api/auth/token" \
+  -H "Content-Type: application/json" \
+  -d '{"username": "corpus_boss", "password": "<native-password>"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+curl -sS -X POST "$BYRAG_URL/api/tenant/bindings/invites" \
+  -H "Authorization: Bearer $NATIVE_JWT" \
+  -H "Content-Type: application/json" \
+  -d '{"expires_in_secs": 1800, "external_tenant_id": "partner-corp"}'
+
+# Optional: list / revoke invites as native owner
+curl -sS "$BYRAG_URL/api/tenant/bindings/invites" -H "Authorization: Bearer $NATIVE_JWT"
+curl -sS -X POST "$BYRAG_URL/api/tenant/bindings/invites/revoke" \
+  -H "Authorization: Bearer $NATIVE_JWT" -H "Content-Type: application/json" -d '{"id": 1}'
+
+# --- Step 2: External IAM admin redeems the invite ---
+# With master projection key:
+curl -sS -X POST "$BYRAG_URL/api/tenant/bindings/redeem" \
+  -H "X-Byrag-Tenant-Key: $MASTER_PROJ_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"invite_token": "byrag_inv_<64-hex>", "external_tenant_id": "partner-corp"}'
+
+# Or with partner-corp's own per-tenant service key (bound to partner-corp):
+curl -sS -X POST "$BYRAG_URL/api/tenant/bindings/redeem" \
+  -H "X-Byrag-Tenant-Key: $PARTNER_SERVICE_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"invite_token": "byrag_inv_<64-hex>", "external_tenant_id": "partner-corp"}'
+
+# --- Step 3: Partner-corp now retrieves corpus N's documents ---
+curl -sS -X POST "$BYRAG_URL/api/retrieve" \
+  -H "X-Byrag-Tenant-Key: $PARTNER_SERVICE_KEY" \
+  -H "X-Tenant-Id: partner-corp" \
+  -H "X-Workspace-Id: any-workspace" \
+  -H "Content-Type: application/json" \
+  -d '{"question": "your question", "top_k": 5, "auto_route": false}'
+```
+
+### 9.5 Workspace resolution, shadowing, and unbinding safety
+
+`TenantProjectionStore::resolve_tenant(external_tenant_id, workspace_id)` checks rows **in this order**:
+
+1. **Early explicit-binding check (highest priority):** load tenant-level row `(external_tenant_id, '')`. If it exists and `binding_kind IS NOT NULL`, **return it immediately** — regardless of `workspace_isolation` and regardless of the requested `workspace_id`.
+   - This guarantees deterministic corpus resolution: an external tenant bound to native corpus `N` lands on `N` whether callers send `X-Workspace-Id: engineering`, `X-Workspace-Id: ws_default`, any arbitrary workspace, or no workspace header — even when `BYRAG_TENANT_WORKSPACE_ISOLATION=separate`.
+   - **Shadowing protection:** during binding creation (both master and invite), any pre-existing ordinary `binding_kind IS NULL` per-workspace rows for `(external_tenant_id, <ws>)` (created earlier in `separate` mode before binding) are removed from `tenant_projections` and the early binding lookup also short-circuits them. Their old auto-allocated internal corpora on disk/Qdrant are **never deleted** (recoverable by an admin if ever needed).
+   - Users still resolve per user *inside* `N`: `external_user_id` / `X-Actor-User-Id` maps via `external_user_mappings` to `local_username = ext_<hash>` inside `internal_tenant_id = N`. `byrag-rag` does not merge native password users with projected users; native users keep their native `users` rows, and projected users get their own `ext_*` user records inside tenant `N` — both reading the **same document corpus `N`**.
+2. **Deactivation still wins on request:** if the bound row has `is_active = 0` (set via `POST /api/tenant/sync/tenants` with `is_active: false`), `resolve_tenant` returns it and `principal_for_external_user` immediately rejects with **`403 Projected tenant is deactivated`** for every workspace.
+3. **Unbound rows (fallback):** if `(external_tenant_id, '')` has `binding_kind IS NULL` (ordinary projection) or after unbinding removes the bound row, resolution falls back to the exact pre-existing logic unchanged:
+   - explicit per-workspace row `(ext_tenant, requested_ws)` first (unless tenant root is deactivated and no explicit ws row exists, in which case root `is_active=false` blocks);
+   - canonical workspace row;
+   - tenant-level shared row `(ext_tenant, '')` when `workspace_isolation = 'shared'`;
+   - otherwise deterministic `allocate_internal_tenant_id` (which **still never** auto-claims native `tenants` IDs or another bound `internal_tenant_id`).
+
+**Unbinding never destroys data:**
+- `unbind` deletes **only** rows in `tenant_projections` matching `external_tenant_id = ? AND binding_kind IS NOT NULL`.
+- It **never** touches `tenants`, `users`, `external_user_mappings`, `tenant_binding_invites` audit records, `<TENANT_DATA_ROOT>/<N>/corpus.sqlite`, Qdrant points, or Neo4j nodes.
+- Native users of `N` continue to read and write their corpus immediately with their native JWTs.
+- After unbinding, external `T` reverts to an isolated auto-allocated `internal_tenant_id` (≠ `N`) and can no longer read `N` (`/api/retrieve` on `T`'s fresh empty corpus returns `400 Missing required files: corpus metadata` until built, or no `N` documents).
+
+### 9.6 Security rules summary for explicit binding
+
+- Master-key binding verifies `X-Byrag-Tenant-Key` **directly** with constant-time byte comparison against `BYRAG_TENANT_PROJECTION_KEY`; native JWTs and per-tenant service keys are explicitly denied (`403`), and missing credentials are denied (`401`).
+- Invite plaintext tokens are 256-bit random secrets, never logged, never stored (SHA-256 hash only), and never returned by `GET /api/tenant/bindings/invites`.
+- Invite redeem runs in one atomic SQLite transaction with CAS on `redeemed_at`, guaranteeing single-use even under concurrent requests.
+- One native corpus can be bound by **at most one external tenant** at a time (`409` otherwise), preventing two enterprises from accidentally sharing a corpus.
+- Re-binding an `external_tenant_id` to a different native corpus moves that external tenant cleanly and removes its stale non-bound workspace rows from `tenant_projections` without deleting any corpus files.

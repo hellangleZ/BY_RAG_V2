@@ -26,12 +26,16 @@ CREATE TABLE IF NOT EXISTS tenant_projections (
   is_active              INTEGER NOT NULL DEFAULT 1,
   created_at             TEXT NOT NULL,
   updated_at             TEXT NOT NULL,
+  binding_kind           TEXT,
+  bound_by               TEXT,
   PRIMARY KEY (external_tenant_id, external_workspace_id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tenant_projections_internal_id
   ON tenant_projections(internal_tenant_id);
 CREATE INDEX IF NOT EXISTS idx_tenant_projections_internal_tenant
   ON tenant_projections(internal_tenant_id);
+CREATE INDEX IF NOT EXISTS idx_tenant_projections_binding_kind
+  ON tenant_projections(binding_kind);
 
 CREATE TABLE IF NOT EXISTS external_user_mappings (
   id                   INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -46,6 +50,29 @@ CREATE TABLE IF NOT EXISTS external_user_mappings (
 );
 CREATE INDEX IF NOT EXISTS idx_external_user_mappings_tenant
   ON external_user_mappings(internal_tenant_id);
+
+CREATE TABLE IF NOT EXISTS external_user_global_status (
+  external_tenant_id TEXT NOT NULL,
+  external_user_id   TEXT NOT NULL,
+  is_active          INTEGER NOT NULL,
+  updated_at         TEXT NOT NULL,
+  PRIMARY KEY (external_tenant_id, external_user_id)
+);
+
+CREATE TABLE IF NOT EXISTS tenant_binding_invites (
+  id                           INTEGER PRIMARY KEY AUTOINCREMENT,
+  token_hash                   TEXT NOT NULL UNIQUE,
+  internal_tenant_id           TEXT NOT NULL,
+  external_tenant_id           TEXT,
+  created_by                   TEXT NOT NULL,
+  expires_at                   INTEGER NOT NULL,
+  redeemed_at                  INTEGER,
+  redeemed_by_external_tenant  TEXT,
+  revoked                      INTEGER NOT NULL DEFAULT 0,
+  created_at                   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tenant_binding_invites_tenant
+  ON tenant_binding_invites(internal_tenant_id);
 "#;
 
 pub(super) fn generate_random_password_hash(cost: u32) -> ApiResult<String> {
@@ -55,6 +82,10 @@ pub(super) fn generate_random_password_hash(cost: u32) -> ApiResult<String> {
     hash_password(&format!("Aa{hex}"), cost)
 }
 
+pub(super) const PROJECTION_SELECT_COLS: &str = "external_tenant_id, external_workspace_id, \
+     internal_tenant_id, display_name, workspace_isolation, is_active, created_at, updated_at, \
+     binding_kind, bound_by";
+
 fn load_tenant_projection(
     connection: &Connection,
     external_tenant_id: &str,
@@ -62,16 +93,19 @@ fn load_tenant_projection(
 ) -> rusqlite::Result<Option<TenantProjectionRow>> {
     connection
         .query_row(
-            "SELECT external_tenant_id, external_workspace_id, internal_tenant_id, display_name, \
-                    workspace_isolation, is_active, created_at, updated_at \
-             FROM tenant_projections WHERE external_tenant_id = ?1 AND external_workspace_id = ?2",
+            &format!(
+                "SELECT {PROJECTION_SELECT_COLS} FROM tenant_projections \
+                 WHERE external_tenant_id = ?1 AND external_workspace_id = ?2"
+            ),
             params![external_tenant_id, canonical_ws],
             row_to_tenant_projection,
         )
         .optional()
 }
 
-fn row_to_tenant_projection(row: &rusqlite::Row<'_>) -> rusqlite::Result<TenantProjectionRow> {
+pub(super) fn row_to_tenant_projection(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<TenantProjectionRow> {
     Ok(TenantProjectionRow {
         external_tenant_id: row.get(0)?,
         external_workspace_id: row.get(1)?,
@@ -81,7 +115,24 @@ fn row_to_tenant_projection(row: &rusqlite::Row<'_>) -> rusqlite::Result<TenantP
         is_active: row.get::<_, i64>(5)? != 0,
         created_at: row.get(6)?,
         updated_at: row.get(7)?,
+        binding_kind: row.get(8)?,
+        bound_by: row.get(9)?,
     })
+}
+
+pub(super) fn load_global_user_active(
+    connection: &Connection,
+    external_tenant_id: &str,
+    external_user_id: &str,
+) -> rusqlite::Result<Option<bool>> {
+    connection
+        .query_row(
+            "SELECT is_active FROM external_user_global_status \
+             WHERE external_tenant_id = ?1 AND external_user_id = ?2",
+            params![external_tenant_id, external_user_id],
+            |row| Ok(row.get::<_, i64>(0)? != 0),
+        )
+        .optional()
 }
 
 pub(super) fn normalize_optional_text(
@@ -125,6 +176,8 @@ impl TenantProjectionStore {
                 .execute_batch(PROJECTION_SCHEMA_SQL)
                 .map_err(|err| ApiError::internal("apply tenant projection schema", err))?;
             ensure_column(connection, "tenant_projections", "display_name", "TEXT")?;
+            ensure_column(connection, "tenant_projections", "binding_kind", "TEXT")?;
+            ensure_column(connection, "tenant_projections", "bound_by", "TEXT")?;
             ensure_column(connection, "external_user_mappings", "role", "TEXT")?;
             Ok(())
         })?;
@@ -155,6 +208,15 @@ impl TenantProjectionStore {
             let transaction = connection
                 .unchecked_transaction()
                 .map_err(|err| ApiError::internal("begin projection transaction", err))?;
+
+            // Explicit corpus binding (master-key or redeemed invite) is bound at the
+            // tenant-level row and covers EVERY workspace deterministically, so prior
+            // per-workspace auto rows or `separate` mode never shadow the bound corpus.
+            if let Some(root) = load_tenant_projection(&transaction, &ext_tenant, "")? {
+                if root.binding_kind.is_some() {
+                    return Ok(root);
+                }
+            }
 
             // An explicitly deactivated tenant-level mapping blocks workspace requests
             // unless an explicitly active per-workspace mapping overrides it.
@@ -239,6 +301,8 @@ impl TenantProjectionStore {
                 is_active: true,
                 created_at: now.clone(),
                 updated_at: now,
+                binding_kind: None,
+                bound_by: None,
             })
         })
     }
@@ -378,19 +442,17 @@ impl TenantProjectionStore {
     ) -> ApiResult<Vec<TenantProjectionRow>> {
         self.auth.with_reader(|connection| {
             let sql = match external_tenant_id {
-                Some(_) => {
-                    "SELECT external_tenant_id, external_workspace_id, internal_tenant_id, display_name, \
-                            workspace_isolation, is_active, created_at, updated_at \
-                     FROM tenant_projections WHERE external_tenant_id = ?1 \
+                Some(_) => format!(
+                    "SELECT {PROJECTION_SELECT_COLS} FROM tenant_projections \
+                     WHERE external_tenant_id = ?1 \
                      ORDER BY external_tenant_id ASC, external_workspace_id ASC"
-                }
-                None => {
-                    "SELECT external_tenant_id, external_workspace_id, internal_tenant_id, display_name, \
-                            workspace_isolation, is_active, created_at, updated_at \
-                     FROM tenant_projections \
+                ),
+                None => format!(
+                    "SELECT {PROJECTION_SELECT_COLS} FROM tenant_projections \
                      ORDER BY external_tenant_id ASC, external_workspace_id ASC"
-                }
+                ),
             };
+            let sql = sql.as_str();
             let mut stmt = connection
                 .prepare(sql)
                 .map_err(|err| ApiError::internal("prepare list tenant projections", err))?;

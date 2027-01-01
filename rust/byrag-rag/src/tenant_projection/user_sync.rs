@@ -7,7 +7,10 @@ use crate::error::{ApiError, ApiResult};
 use crate::tenant_oidc::validate_external_id;
 use crate::util::{now_rfc3339, validate_tenant_id};
 
-use super::store::{generate_random_password_hash, normalize_optional_text, TenantProjectionStore};
+use super::store::{
+    generate_random_password_hash, load_global_user_active, normalize_optional_text,
+    TenantProjectionStore,
+};
 use super::{
     derive_local_username, derive_service_username, validate_external_tenant_input,
     BulkSyncUsersResult, ExternalUserMappingRow, SyncUserInput, SyncedUserRef, TenantProjectionRow,
@@ -15,7 +18,17 @@ use super::{
 };
 
 impl TenantProjectionStore {
-    /// Bulk idempotent user sync into `(external_tenant_id, workspace_id)`.
+    /// Bulk idempotent user sync.
+    ///
+    /// When `workspace_id` is omitted/blank, this is a **tenant-wide** sync:
+    /// `external_user_global_status` is updated for `(external_tenant_id, external_user_id)`
+    /// and `is_active` propagates to all existing per-workspace mappings of that external
+    /// tenant. Global `is_active = 0` also blocks future JIT workspaces. Top-level
+    /// `created`/`updated`/`activated`/`deactivated` counts still reflect only the
+    /// canonical row so existing callers stay 100% compatible.
+    ///
+    /// When `workspace_id` is explicitly non-blank, only that workspace's mapping row
+    /// is modified and `external_user_global_status` is not written.
     pub fn sync_users(
         &self,
         external_tenant_id: &str,
@@ -27,10 +40,13 @@ impl TenantProjectionStore {
                 "users batch exceeds the maximum of {MAX_SYNC_BATCH_USERS} items."
             )));
         }
+        let ws = normalize_optional_text(workspace_id, "workspace_id")?;
+        let tenant_wide = ws.is_none();
         let projection = self.resolve_tenant(external_tenant_id, workspace_id)?;
         if !projection.is_active {
             return Err(ApiError::forbidden("Projected tenant is deactivated."));
         }
+        let ext_tenant = projection.external_tenant_id.clone();
         let internal_tenant_id = projection.internal_tenant_id.clone();
 
         let mut normalized = Vec::with_capacity(items.len());
@@ -154,6 +170,74 @@ impl TenantProjectionStore {
                 });
             }
 
+            if tenant_wide {
+                let mut stmt = transaction
+                    .prepare(
+                        "SELECT DISTINCT internal_tenant_id FROM tenant_projections \
+                         WHERE external_tenant_id = ?1",
+                    )
+                    .map_err(|err| ApiError::internal("prepare tenant internal ids", err))?;
+                let mut internal_ids: Vec<String> = stmt
+                    .query_map(params![ext_tenant], |row| row.get::<_, String>(0))
+                    .map_err(|err| ApiError::internal("query tenant internal ids", err))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|err| ApiError::internal("read tenant internal ids", err))?;
+                drop(stmt);
+                if !internal_ids.contains(&internal_tenant_id) {
+                    internal_ids.push(internal_tenant_id.clone());
+                }
+
+                for (euid, _, active) in &normalized {
+                    let active_int = if *active { 1 } else { 0 };
+                    transaction
+                        .execute(
+                            "INSERT INTO external_user_global_status \
+                             (external_tenant_id, external_user_id, is_active, updated_at) \
+                             VALUES (?1, ?2, ?3, ?4) \
+                             ON CONFLICT(external_tenant_id, external_user_id) DO UPDATE SET \
+                               is_active = excluded.is_active, updated_at = excluded.updated_at",
+                            params![ext_tenant, euid, active_int, now],
+                        )
+                        .map_err(|err| ApiError::internal("upsert global user status", err))?;
+
+                    // Propagate is_active to all OTHER existing per-workspace mappings for
+                    // this external tenant (canonical row was already synced above).
+                    for other_internal in &internal_ids {
+                        if other_internal == &internal_tenant_id {
+                            continue;
+                        }
+                        let existing_local: Option<String> = transaction
+                            .query_row(
+                                "SELECT local_username FROM external_user_mappings \
+                                 WHERE internal_tenant_id = ?1 AND external_user_id = ?2",
+                                params![other_internal, euid],
+                                |row| row.get(0),
+                            )
+                            .optional()
+                            .map_err(|err| ApiError::internal("lookup workspace mapping", err))?;
+                        if let Some(local_name) = existing_local {
+                            transaction
+                                .execute(
+                                    "UPDATE external_user_mappings SET is_active = ?1, updated_at = ?2 \
+                                     WHERE internal_tenant_id = ?3 AND external_user_id = ?4",
+                                    params![active_int, now, other_internal, euid],
+                                )
+                                .map_err(|err| {
+                                    ApiError::internal("propagate mapping active flag", err)
+                                })?;
+                            transaction
+                                .execute(
+                                    "UPDATE users SET is_active = ?1 WHERE username = ?2",
+                                    params![active_int, local_name],
+                                )
+                                .map_err(|err| {
+                                    ApiError::internal("propagate users active flag", err)
+                                })?;
+                        }
+                    }
+                }
+            }
+
             transaction
                 .commit()
                 .map_err(|err| ApiError::internal("commit user sync", err))?;
@@ -186,9 +270,23 @@ impl TenantProjectionStore {
             .filter(|value| !value.is_empty())
         {
             Some(euid) => {
-                validate_external_id(euid, "external user id")
+                let euid_trimmed = euid.trim();
+                validate_external_id(euid_trimmed, "external user id")
                     .map_err(|err| ApiError::bad_request(err.to_string()))?;
-                if let Some(mapping) = self.find_user_mapping(internal_tenant_id, euid)? {
+                // Tenant-wide global status (set by sync without workspace_id) is an absolute
+                // veto across ALL workspaces, including brand-new JIT workspaces never seen before.
+                let global_active = self.auth.with_reader(|connection| {
+                    load_global_user_active(
+                        connection,
+                        &projection.external_tenant_id,
+                        euid_trimmed,
+                    )
+                    .map_err(|err| ApiError::internal("lookup global user status", err))
+                })?;
+                if global_active == Some(false) {
+                    return Err(ApiError::forbidden("Inactive user"));
+                }
+                if let Some(mapping) = self.find_user_mapping(internal_tenant_id, euid_trimmed)? {
                     if !mapping.is_active {
                         return Err(ApiError::forbidden("Inactive user"));
                     }
@@ -304,6 +402,23 @@ impl TenantProjectionStore {
         }
 
         self.auth.with_reader(|connection| {
+            let mut banned_users: Vec<String> = Vec::new();
+            {
+                let mut ban_stmt = connection
+                    .prepare(
+                        "SELECT external_user_id FROM external_user_global_status \
+                         WHERE external_tenant_id = ?1 AND is_active = 0",
+                    )
+                    .map_err(|err| ApiError::internal("prepare global bans", err))?;
+                let rows = ban_stmt
+                    .query_map(params![ext_tenant], |row| row.get::<_, String>(0))
+                    .map_err(|err| ApiError::internal("query global bans", err))?;
+                for row in rows {
+                    banned_users.push(
+                        row.map_err(|err| ApiError::internal("read global ban", err))?,
+                    );
+                }
+            }
             let mut mappings = Vec::new();
             for internal_id in &selected {
                 let mut stmt = connection
@@ -327,7 +442,12 @@ impl TenantProjectionStore {
                     })
                     .map_err(|err| ApiError::internal("query synced users", err))?;
                 for row in rows {
-                    mappings.push(row.map_err(|err| ApiError::internal("read synced user", err))?);
+                    let mut mapping =
+                        row.map_err(|err| ApiError::internal("read synced user", err))?;
+                    if !banned_users.is_empty() && banned_users.contains(&mapping.external_user_id) {
+                        mapping.is_active = false;
+                    }
+                    mappings.push(mapping);
                 }
             }
             Ok((selected, mappings))

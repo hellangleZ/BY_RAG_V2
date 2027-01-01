@@ -53,6 +53,7 @@ pub mod fusion;
 pub mod graph;
 pub mod grounding;
 pub mod http;
+pub mod http_binding;
 pub mod http_compat;
 pub mod http_graph_extra;
 pub mod http_projection;

@@ -8,6 +8,8 @@ BY_RAG_V2 将 **混合检索（Q2Q 问题匹配 + 向量检索 + 双语 BM25 + R
 
 ---
 
+> **企业 IAM / 多租户系统对接？** 请阅读 [**企业账户对接与租户集成指南**](docs/ENTERPRISE_ACCOUNT_INTEGRATION.zh-CN.md)（[English](docs/ENTERPRISE_ACCOUNT_INTEGRATION.md)）—— 涵盖原生账号、外部租户投影、把外部租户绑定到已有 BY_RAG 语料库（主密钥绑定或一次性邀请码自助绑定）三种模式对比、账号生命周期与停用 SOP、AMF 文档扇出与 `context_pack`。
+
 ## 核心亮点
 
 - **纯 Rust 生产级实现**：`byrag-rag-server`（Axum HTTP API + Web 控制台）、`byrag-worker`（Redis 队列分布式 Worker）、`byrag-mem`（Agent 记忆服务）、`byrag-mcp`（14 个工具的 MCP 适配器）。全量测试 1,250+ 项全部通过，`clippy -D warnings` 零警告。
@@ -309,6 +311,15 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/jobs/<job_id>
        -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"context_pack","arguments":{"query":"gRPC 客户端超时是多少？","top_k":5,"doc_top_k":5,"timeout_ms":2000}}}'
      ```
    - **安全警告 —— 无身份头时的默认作用域**：不携带任何身份头的请求也会被接受，并使用环境变量默认作用域执行（`BYRAG_MCP_TENANT_ID`=`tenant`、`BYRAG_MCP_WORKSPACE_ID`=`workspace`），文档侧使用 `BYRAG_MCP_RAG_PROJECTION_KEY`、记忆侧使用 `BYRAG_MCP_MEMORY_KEY`。`byrag-mcp-http` 对无身份头请求**没有额外的内置鉴权**——配置了默认作用域时务必保持 `BIND_ADDR=127.0.0.1`（仅本机回环），切勿直接暴露到局域网/公网（除非放在你自己的鉴权网关之后）。Compose 绝不会把 MCP 映射到宿主机 `8000` 端口。
+
+---
+
+### 企业账户对接与租户集成
+
+需要把已有的身份体系（AMF、Entra ID、Okta、Keycloak、自研 IAM）接入 BY_RAG，或者把**已有的 BY_RAG 文档语料库**授权给外部企业租户使用？请阅读以下双语指南：
+
+- **[企业账户对接与租户集成指南](docs/ENTERPRISE_ACCOUNT_INTEGRATION.zh-CN.md)**（[English](docs/ENTERPRISE_ACCOUNT_INTEGRATION.md)）—— 架构与身份映射图、三种集成模式对比（原生自建账户、外部租户投影、外部租户绑定已有语料库）、账号开通/停用/恢复 SOP、AMF 文档扇出、`context_pack` 接入、安全最佳实践、完整参数表与排错手册。
+- **[企业租户投影、同步与显式语料绑定](docs/TENANT_PROJECTION_AND_SYNC.zh-CN.md)**（[English](docs/TENANT_PROJECTION_AND_SYNC.md)）—— 服务密钥与 OIDC 投影细节，以及**显式语料绑定**：主密钥绑定与解绑（`POST/GET /api/tenant/bindings`、`POST /api/tenant/bindings/unbind`），以及原生一次性邀请码自助绑定（`POST /api/tenant/bindings/invites` → `POST /api/tenant/bindings/redeem`）。自动投影永不抢占原生 `tenants` ID；只有显式主密钥授权或有效邀请码才能把外部租户挂到已有原生语料库，解绑绝不删除任何数据。
 
 ---
 

@@ -34,10 +34,13 @@ const INVALID_CREDENTIALS: &str = "Could not validate credentials";
 /// Request-extension marker recording that the caller authenticated through
 /// external tenant projection (a service key or an external OIDC JWT) rather
 /// than a native BY_RAG session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectionAuth {
     /// Credential kind: `"service_key"` or `"oidc"`.
     pub source: &'static str,
+    /// External tenant id asserted by the projection credential, when known
+    /// (`X-Tenant-Id` header for service keys, OIDC tenant claim for OIDC JWTs).
+    pub external_tenant_id: Option<String>,
 }
 
 impl ProjectionAuth {
@@ -60,10 +63,17 @@ pub struct ResolvedPrincipal {
 }
 
 impl ResolvedPrincipal {
-    fn projected(principal: Principal, source: &'static str) -> Self {
+    fn projected(
+        principal: Principal,
+        source: &'static str,
+        external_tenant_id: Option<String>,
+    ) -> Self {
         Self {
             principal,
-            projection_auth: Some(ProjectionAuth { source }),
+            projection_auth: Some(ProjectionAuth {
+                source,
+                external_tenant_id,
+            }),
         }
     }
 
@@ -136,6 +146,7 @@ pub async fn resolve_projection_principal(
     headers: &HeaderMap,
 ) -> Option<ApiResult<ResolvedPrincipal>> {
     let sync_route = is_sync_route(path);
+    let binding_route = crate::http_binding::is_binding_route(path);
     if headers.contains_key(header::AUTHORIZATION) {
         let header_value = match header_raw(headers, header::AUTHORIZATION.as_str()) {
             Some(value) => value,
@@ -145,20 +156,26 @@ pub async fn resolve_projection_principal(
     }
 
     if headers.contains_key(HEADER_TENANT_KEY) {
-        if sync_route {
+        if sync_route || binding_route {
+            let header_ext = non_empty_header(headers, HEADER_TENANT_ID).map(str::to_string);
             return Some(
                 resolve_sync_route_service_key(state, headers)
                     .await
                     .map(|principal| {
-                        ResolvedPrincipal::projected(principal, ProjectionAuth::SERVICE_KEY)
+                        ResolvedPrincipal::projected(
+                            principal,
+                            ProjectionAuth::SERVICE_KEY,
+                            header_ext,
+                        )
                     }),
             );
         }
+        let header_ext = non_empty_header(headers, HEADER_TENANT_ID).map(str::to_string);
         return Some(
             resolve_service_key_headers(state, headers)
                 .await
                 .map(|principal| {
-                    ResolvedPrincipal::projected(principal, ProjectionAuth::SERVICE_KEY)
+                    ResolvedPrincipal::projected(principal, ProjectionAuth::SERVICE_KEY, header_ext)
                 }),
         );
     }
@@ -219,6 +236,7 @@ async fn resolve_bearer(state: &AppState, header_value: &str) -> ApiResult<Resol
         match state.tenant_oidc.verify_token(token).await {
             Ok(identity) => {
                 let store = state.tenant_projection.clone();
+                let external_tenant_id = identity.external_tenant_id.clone();
                 let principal = blocking(move || {
                     let projection = store.resolve_tenant(
                         &identity.external_tenant_id,
@@ -227,9 +245,11 @@ async fn resolve_bearer(state: &AppState, header_value: &str) -> ApiResult<Resol
                     store.principal_for_external_user(&projection, Some(&identity.external_user_id))
                 })
                 .await?;
+                let external_tenant_id = Some(external_tenant_id);
                 return Ok(ResolvedPrincipal::projected(
                     principal,
                     ProjectionAuth::OIDC,
+                    external_tenant_id,
                 ));
             }
             Err(error) => return Err(error),
@@ -316,10 +336,27 @@ pub async fn resolve_sync_caller(
     Ok(SyncCallerScope::Principal(principal.clone()))
 }
 
-enum ServiceKeyScope {
+pub(crate) enum ServiceKeyScope {
     Master,
     Bound(String),
     None,
+}
+
+pub(crate) fn authenticate_service_key_public(
+    state: &AppState,
+    presented_key: &str,
+    target_tenant: Option<&str>,
+) -> ApiResult<ServiceKeyScope> {
+    authenticate_service_key(state, presented_key, target_tenant)
+}
+
+pub(crate) fn header_tenant_key(headers: &HeaderMap) -> Option<&str> {
+    non_empty_header(headers, HEADER_TENANT_KEY)
+}
+
+pub(crate) fn is_master_key_direct(state: &AppState, presented_key: &str) -> bool {
+    let master = &state.config.projection.master_key;
+    !master.is_empty() && constant_time_eq(presented_key.as_bytes(), master.expose().as_bytes())
 }
 
 fn authenticate_service_key(
@@ -433,7 +470,9 @@ struct ListSyncQuery {
     workspace_id: Option<String>,
 }
 
-async fn read_json_body<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, Response> {
+pub(crate) async fn read_json_body<T: serde::de::DeserializeOwned>(
+    request: Request,
+) -> Result<T, Response> {
     let content_type = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -643,12 +682,22 @@ async fn sync_users_inner(state: Arc<AppState>, request: Request) -> ApiResult<R
         .ensure_tenant_access_async(&ext_tenant, &state)
         .await?;
 
+    let tenant_wide = body
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty);
+
     let store = state.tenant_projection.clone();
     let result: BulkSyncUsersResult =
         blocking(move || store.sync_users(&ext_tenant, body.workspace_id.as_deref(), &body.users))
             .await?;
 
-    Ok(Json(json!(result)).into_response())
+    let mut value = json!(result);
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("propagated_tenant_wide".to_string(), json!(tenant_wide));
+    }
+    Ok(Json(value).into_response())
 }
 
 async fn list_users_endpoint(State(state): State<Arc<AppState>>, request: Request) -> Response {
