@@ -4,22 +4,30 @@
 # Neo4j and Qdrant, and NO Redis. Ideal for a single machine / quick start.
 #
 # Prerequisites (.env in this directory or exported shell environment):
-#   Optional NEO4J_USER / NEO4J_PASSWORD (defaults neo4j / password123).
+#   Required strong secrets (no weak defaults — compose fails fast when unset):
+#     AUTH_SECRET_KEY=$(openssl rand -hex 32)
+#     NEO4J_PASSWORD=$(openssl rand -hex 24)   # avoid '/' for NEO4J_AUTH user/password delimiter
+#     QDRANT_API_KEY=$(openssl rand -hex 24)
+#   Optional NEO4J_USER (default neo4j).
 #   When NEO4J_HTTP_AUTH is unset, the container entrypoint computes
 #   Basic base64(NEO4J_USER:NEO4J_PASSWORD) automatically for the bundled Neo4j.
 #
 # Usage:
 #   docker compose -f docker-compose.rust.single.yml up -d --build
-#   # Web console: http://localhost:8000/
+#   # Web console: http://127.0.0.1:8000/ (loopback only by default; set BIND_ADDR=0.0.0.0
+#   # only behind an authenticating reverse proxy / firewall).
+#
+# Storage note: `single_tenant_data` is a LOCAL Docker named volume (local filesystem), so SQLite
+# WAL (`corpus.sqlite` and `auth.db`) works safely on one host. Do NOT mount it on NFS/EFS.
 
 services:
   neo4j:
     image: neo4j:5.26-community
     ports:
-      - "7474:7474"
-      - "7687:7687"
+      - "127.0.0.1:7474:7474"
+      - "127.0.0.1:7687:7687"
     environment:
-      - NEO4J_AUTH=${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:-password123}
+      - NEO4J_AUTH=${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:?Set NEO4J_PASSWORD (strong password)}
       - NEO4J_server_memory_heap_initial__size=1G
       - NEO4J_server_memory_heap_max__size=2G
       - NEO4J_server_memory_pagecache_size=1G
@@ -34,7 +42,9 @@ services:
   qdrant:
     image: qdrant/qdrant:v1.15.5
     ports:
-      - "6333:6333"
+      - "127.0.0.1:6333:6333"
+    environment:
+      - QDRANT__SERVICE__API_KEY=${QDRANT_API_KEY:?Set QDRANT_API_KEY (e.g. openssl rand -hex 24)}
     volumes:
       - qdrant_data:/qdrant/storage
     healthcheck:
@@ -53,7 +63,7 @@ services:
       - -c
       - |
         if [ -z "$${NEO4J_HTTP_AUTH:-}" ]; then
-          NEO4J_HTTP_AUTH="Basic $$(printf '%s:%s' "$${NEO4J_USER:-neo4j}" "$${NEO4J_PASSWORD:-password123}" | base64 | tr -d '\r\n')"
+          NEO4J_HTTP_AUTH="Basic $$(printf '%s:%s' "$${NEO4J_USER:-neo4j}" "$${NEO4J_PASSWORD}" | base64 | tr -d '\r\n')"
           export NEO4J_HTTP_AUTH
         fi
         exec "$$@"
@@ -70,20 +80,24 @@ services:
       - BYRAG_BIND=0.0.0.0:8000
       - PORT=8000
       - BYRAG_STATIC_DIR=/app/static
+      - AUTH_SECRET_KEY=${AUTH_SECRET_KEY:?Set AUTH_SECRET_KEY (32+ random bytes, e.g. openssl rand -hex 32)}
       - QDRANT_URL=${QDRANT_URL:-http://qdrant:6333}
+      - QDRANT_API_KEY=${QDRANT_API_KEY:?Set QDRANT_API_KEY (e.g. openssl rand -hex 24)}
+      - QDRANT_AUTH_MODE=${QDRANT_AUTH_MODE:-auto}
       - QDRANT_DOCUMENTS_COLLECTION=${QDRANT_DOCUMENTS_COLLECTION:-byrag_documents}
       - QDRANT_QUESTIONS_COLLECTION=${QDRANT_QUESTIONS_COLLECTION:-byrag_questions}
       - QDRANT_VECTOR_SIZE=${QDRANT_VECTOR_SIZE:-1024}
       - NEO4J_USER=${NEO4J_USER:-neo4j}
-      - NEO4J_PASSWORD=${NEO4J_PASSWORD:-password123}
+      - NEO4J_PASSWORD=${NEO4J_PASSWORD:?Set NEO4J_PASSWORD (strong password)}
       - NEO4J_URI=bolt://neo4j:7687
       - NEO4J_HTTP_URL=http://neo4j:7474/db/neo4j/tx/commit
       - NEO4J_HTTP_AUTH=${NEO4J_HTTP_AUTH:-}
       - TENANT_DATA_ROOT=/app/tenant_data
       - AUTH_DB_PATH=/app/tenant_data/auth.db
     ports:
-      - "8000:8000"
+      - "${BIND_ADDR:-127.0.0.1}:8000:8000"
     volumes:
+      # Local named volume (local filesystem — WAL-safe on one host; never NFS/EFS).
       - single_tenant_data:/app/tenant_data
     depends_on:
       neo4j:

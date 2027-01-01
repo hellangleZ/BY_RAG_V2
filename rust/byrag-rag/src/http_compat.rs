@@ -411,12 +411,24 @@ pub async fn consistency_handler(state: State<Arc<AppState>>, req: Request) -> R
         Ok(principal) => principal,
         Err(error) => return error.into_response(),
     };
-    let (message, report) = crate::consistency::consistency_report(&state, &principal.tenant_id);
-    json_ok(json!({
-        "status": "ok",
-        "message": message,
-        "core_logic_report": report,
-    }))
+    // `consistency_report` opens SQLite corpus readers synchronously; keep that off async workers.
+    let state_arc = state.0.clone();
+    let tenant_id = principal.tenant_id;
+    let report = crate::util::blocking(move || {
+        Ok(crate::consistency::consistency_report(
+            &state_arc,
+            &tenant_id,
+        ))
+    })
+    .await;
+    match report {
+        Ok((message, report)) => json_ok(json!({
+            "status": "ok",
+            "message": message,
+            "core_logic_report": report,
+        })),
+        Err(error) => error.into_response(),
+    }
 }
 
 /// `DELETE /api/corpus` — clear only the caller's tenant corpus artifacts and cache.
@@ -431,24 +443,15 @@ pub async fn clear_corpus_handler(state: State<Arc<AppState>>, req: Request) -> 
     }
 }
 
-fn node_id() -> String {
-    if let Ok(value) = std::env::var("NODE_ID") {
-        let trimmed = value.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    let hostname = std::env::var("HOSTNAME")
+const DEFAULT_DECISION_MODEL: &str = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16";
+
+/// Decision model label reported by `/api/cluster/status` (`DECISION_MODEL` env or default).
+fn decision_model_name() -> String {
+    std::env::var("DECISION_MODEL")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::fs::read_to_string("/etc/hostname")
-                .ok()
-                .map(|raw| raw.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "localhost".to_string());
-    format!("{hostname}-{}", std::process::id())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_DECISION_MODEL.to_string())
 }
 
 fn node_role() -> String {
@@ -484,7 +487,7 @@ pub async fn cluster_status_handler(state: State<Arc<AppState>>, req: Request) -
     let corpus_version = state.corpus_versions.get_async(&principal.tenant_id).await;
 
     json_ok(json!({
-        "node_id": node_id(),
+        "node_id": crate::util::node_id(),
         "node_role": node_role(),
         "models": {
             "llm": {
@@ -504,7 +507,7 @@ pub async fn cluster_status_handler(state: State<Arc<AppState>>, req: Request) -
             },
             "decision": {
                 "configured": state.decision.is_configured(),
-                "model": "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16",
+                "model": decision_model_name(),
             },
         },
         "cache": state.cache.stats(),
