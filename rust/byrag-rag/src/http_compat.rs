@@ -179,24 +179,33 @@ fn form_value(pairs: &[(String, String)], key: &str) -> Option<String> {
         .map(|(_, value)| value.clone())
 }
 
-/// Client key used for public endpoint rate limiting (peer socket IP if present, else `X-Forwarded-For` or `"unknown"`).
+/// Client key used for public endpoint rate limiting.
+///
+/// Always keys on the real peer socket IP when known (`ConnectInfo` or `SocketAddr`
+/// extension). `X-Forwarded-For` is honoured ONLY when the direct peer is loopback
+/// (a local reverse proxy) so remote callers cannot spoof per-IP rate-limit buckets.
+/// When no peer info is available (e.g. in-process tests without a socket), callers
+/// share a single conservative bucket rather than being able to forge distinct buckets.
 fn client_rate_key(headers: &HeaderMap, extensions: &axum::http::Extensions) -> String {
-    if let Some(connect) = extensions.get::<axum::extract::ConnectInfo<SocketAddr>>() {
-        return connect.0.ip().to_string();
+    let peer_ip = extensions
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip())
+        .or_else(|| extensions.get::<SocketAddr>().map(|a| a.ip()));
+    if let Some(ip) = peer_ip {
+        if ip.is_loopback() {
+            if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+                // Use the right-most non-empty IP appended by the trusted local proxy
+                // (left-most entries are client-controlled even behind a proxy).
+                if let Some(last) = xff.split(',').rev().map(str::trim).find(|s| !s.is_empty()) {
+                    if last.parse::<std::net::IpAddr>().is_ok() {
+                        return last.to_string();
+                    }
+                }
+            }
+        }
+        return ip.to_string();
     }
-    if let Some(addr) = extensions.get::<SocketAddr>() {
-        return addr.ip().to_string();
-    }
-    if let Some(forwarded) = headers
-        .get("x-forwarded-for")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|raw| raw.split(',').next())
-        .map(str::trim)
-        .filter(|ip| !ip.is_empty())
-    {
-        return forwarded.to_string();
-    }
-    "unknown".to_string()
+    "no-peer-bucket".to_string()
 }
 
 fn check_public_rate_limit(
@@ -576,4 +585,34 @@ pub fn principal_from_extensions(ext: &axum::http::Extensions) -> ApiResult<Prin
 /// Wrap a JSON value into a 200 OK response.
 pub fn json_ok(value: Value) -> Response {
     (StatusCode::OK, Json(value)).into_response()
+}
+
+#[cfg(test)]
+mod rate_key_tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn xff_cannot_be_spoofed_by_non_loopback_clients() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("1.1.1.1"));
+        let mut ext = axum::http::Extensions::new();
+        ext.insert(axum::extract::ConnectInfo(
+            "203.0.113.7:5555".parse::<SocketAddr>().unwrap(),
+        ));
+        assert_eq!(client_rate_key(&headers, &ext), "203.0.113.7");
+
+        // Loopback reverse proxy: right-most (proxy-appended) IP wins.
+        ext.insert(axum::extract::ConnectInfo(
+            "127.0.0.1:5555".parse::<SocketAddr>().unwrap(),
+        ));
+        headers.insert("x-forwarded-for", HeaderValue::from_static("1.1.1.1, 203.0.113.9"));
+        assert_eq!(client_rate_key(&headers, &ext), "203.0.113.9");
+
+        headers.insert("x-forwarded-for", HeaderValue::from_static("garbage"));
+        assert_eq!(client_rate_key(&headers, &ext), "127.0.0.1");
+
+        let empty_ext = axum::http::Extensions::new();
+        assert_eq!(client_rate_key(&headers, &empty_ext), "no-peer-bucket");
+    }
 }

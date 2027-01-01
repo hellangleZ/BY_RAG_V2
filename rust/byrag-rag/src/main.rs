@@ -70,7 +70,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = TcpListener::bind(&bind).await?;
     tracing::info!(bind = %bind, "byrag-rag listening");
-    let app = http::router(Arc::clone(&state)).into_make_service();
+    let app = http::router(Arc::clone(&state)).into_make_service_with_connect_info::<std::net::SocketAddr>();
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
