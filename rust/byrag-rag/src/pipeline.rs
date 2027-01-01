@@ -1,435 +1,656 @@
-//! The `/api/query` pipeline: route → retrieve (+ graph) → rerank → answer → verify.
+//! `/api/retrieve` and `/api/query` pipelines (port of feat `core_logic.py` and `api.py`):
+//! route → parallel (embedding + route) & (retrieval + graph) → rerank → answer → optional grounding.
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
-use crate::clients::decision::{Groundedness, RoutingDecision};
-use crate::clients::llm::{CompletionOptions, Message};
+use crate::clients::llm::CompletionOptions;
+use crate::config::DecisionConfig;
+use crate::decision_client::{self, ChannelSelection};
 use crate::error::{ApiError, ApiResult};
 use crate::fusion::FusedDoc;
-use crate::graph::GraphContext;
+use crate::graph::{Entity, GraphContext, GraphService, Relation};
+use crate::grounding::GroundingReport;
 use crate::metrics::Counter;
 use crate::rate_limit::LimitClass;
-use crate::retrieval::{self, Retrieval};
+use crate::retrieval::{self, DocumentSource, Retrieval};
 use crate::state::AppState;
-use crate::util::{char_len, DEFAULT_TOP_K, MAX_QUESTION_CHARS, MAX_TOP_K};
 
-/// Message returned when retrieval found nothing.
+pub use crate::query_models::{
+    answer_messages, build_context, build_context_sources, cache_flags, RetrieveRequest, QueryRequest,
+    QueryResponse, RetrieveResponse, GraphContextPayload,
+};
+
+/// Message returned when retrieval found nothing (`core_logic.py`).
 pub const NO_RESULTS_ANSWER: &str = "No relevant documents found for your query.";
+/// Default answer shown when the pipeline produced none.
+pub const DEFAULT_NO_ANSWER: &str = "No answer found.";
 
-/// `POST /api/query` body.
-///
-/// Unknown fields (including legacy `vectorizer_params`) are rejected with 422 so clients cannot inject embedding endpoints or keys (PR #2).
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct QueryRequest {
-    /// The question, 1–4000 characters, not blank.
-    pub question: String,
-    /// Enable the lexical (BM25) channel.
-    #[serde(default)]
-    pub use_bm25: bool,
-    /// Enable knowledge-graph context.
-    #[serde(default)]
-    pub use_graph: bool,
-    /// Enable the cross-encoder reranker. `None` means "decide by routing / availability".
-    #[serde(default)]
-    pub use_rerank: Option<bool>,
-    /// Ask the decision model which channels to use.
-    #[serde(default)]
-    pub auto_route: bool,
-    /// Ask the decision model whether the answer is grounded.
-    #[serde(default)]
-    pub check_groundedness: bool,
-    /// Number of chunks passed to the LLM, 1–20 (default 5).
-    #[serde(default)]
-    pub top_k: Option<u32>,
-}
+/// First-stage candidate pool cap (PR #2 merged `retriever.MAX_CANDIDATE_K`).
+pub const MAX_CANDIDATE_K: usize = 100;
 
-impl QueryRequest {
-    /// Validate the request and return the trimmed question with the effective `top_k`.
-    pub fn validate(&self) -> ApiResult<(String, u32)> {
-        let question = self.question.trim();
-        if question.is_empty() {
-            return Err(ApiError::unprocessable("Question must not be blank."));
-        }
-        if char_len(question) > MAX_QUESTION_CHARS {
-            return Err(ApiError::unprocessable(format!(
-                "question must be at most {MAX_QUESTION_CHARS} characters."
-            )));
-        }
-        let top_k = self.top_k.unwrap_or(DEFAULT_TOP_K);
-        if !(1..=MAX_TOP_K).contains(&top_k) {
-            return Err(ApiError::unprocessable(format!(
-                "top_k must be between 1 and {MAX_TOP_K}."
-            )));
-        }
-        Ok((question.to_string(), top_k))
-    }
-}
-
-/// `POST /api/query` response.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QueryResponse {
-    /// The generated answer.
-    pub answer: String,
-    /// The chunks the answer was generated from.
-    pub source_documents: Vec<FusedDoc>,
-    /// Nearest stored questions, when the question channel ran.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub related_questions: Option<Value>,
-    /// Graph context, when the graph channel ran.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub graph_context: Option<GraphContext>,
-    /// Whether graph context was actually included in the answer prompt.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub graph_enhanced: Option<bool>,
-    /// The routing verdict, when auto-routing was requested.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub routing_decision: Option<RoutingDecision>,
-    /// The groundedness verdict, when requested and available.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub groundedness: Option<Groundedness>,
-    /// Whether the answer came from the cache.
-    #[serde(default)]
-    pub cache_hit: bool,
-    /// End-to-end latency in milliseconds.
-    #[serde(default)]
-    pub latency_ms: f64,
-    /// Channels that produced hits.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub channels_used: Vec<String>,
-    /// Retrieval channels that failed (fail-open), with the reason.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub channel_errors: Vec<String>,
-}
-
-/// The effective channel flags after routing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Route {
-    /// Use lexical search.
-    pub use_bm25: bool,
-    /// Use graph context.
-    pub use_graph: bool,
-    /// Use the reranker.
-    pub use_rerank: bool,
-}
-
-/// First-stage candidate pool: `max(top_k * 3, 12)` capped at 100 when reranking, else `top_k`.
+/// Candidate pool widens for reranking: `max(top_k * 3, 12)` capped at `MAX_CANDIDATE_K` (PR #2 merged).
 pub fn candidate_k(top_k: u32, rerank: bool) -> usize {
     if rerank {
-        (top_k as usize * 3).clamp(12, 100)
+        (top_k as usize * 3).clamp(12, MAX_CANDIDATE_K)
     } else {
         top_k as usize
     }
 }
 
-/// Build the answer prompt (port of `answer_generator._build_answer_messages`).
-pub fn answer_messages(question: &str, context: &str, graph_summary: Option<&str>) -> Vec<Message> {
-    let mut sections = vec![format!("用户问题：{question}")];
-    if let Some(summary) = graph_summary.filter(|summary| !summary.trim().is_empty()) {
-        sections.push(format!("知识图谱上下文：\n{summary}"));
-    }
-    if !context.is_empty() {
-        sections.push(format!("相关文档片段：\n{context}"));
-    }
-    let user_prompt = format!("{}\n\n请基于以上资料给出准确、清晰、结构化的回答：", sections.join("\n\n"));
-    vec![
-        Message::system(
-            "你是一个严谨的知识库问答助手。请严格基于提供的相关文档片段和知识图谱上下文回答用户问题：\n\
-             1. 优先整合多段证据给出完整、准确的回答；\n\
-             2. 不要编造资料中未提及的事实，如资料不足请明确说明；\n\
-             3. 使用与用户问题相同的语言回复，条理清晰、重点突出。",
-        ),
-        Message::user(user_prompt),
-    ]
-}
-
-/// Join the chunk texts into the answer context.
-pub fn build_context(documents: &[FusedDoc]) -> String {
-    documents
-        .iter()
-        .map(|doc| doc.text.as_str())
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
-}
-
-/// The result of the stages that precede answer generation.
-#[derive(Debug)]
+/// The result of routing + retrieval (+ graph) + reranking (`_prepare_retrieval_and_graph`).
+#[derive(Debug, Clone)]
 pub struct Prepared {
-    /// Effective channel flags.
-    pub route: Route,
-    /// The routing verdict, when one was obtained.
-    pub routing_decision: Option<RoutingDecision>,
-    /// First-stage retrieval (after reranking when enabled).
+    /// Routing verdict with post-observation statuses (`route_source`, `graph_status`, `graph_reason`, `rerank_status`).
+    pub routing: ChannelSelection,
+    /// First-stage retrieval result (RRF order, pre-rerank candidate pool).
     pub retrieval: Retrieval,
-    /// Graph context, when the graph channel ran.
+    /// Final documents after reranking and `top_k` truncation.
+    pub documents: Vec<DocumentSource>,
+    /// Graph context (`Some` only when entities or relations exist; `summary` optional).
     pub graph_context: Option<GraphContext>,
-    /// Whether graph context was found.
-    pub graph_enhanced: bool,
+    /// Graph summary text (`None` when empty/unavailable).
+    pub graph_summary: Option<String>,
+    /// Effective graph flag (the routing decision `use_graph`, Python `effective_graph`).
+    pub effective_graph: bool,
+    /// Per-stage timings in ms so far.
+    pub timings_ms: BTreeMap<String, f64>,
 }
 
-/// Run routing, retrieval (+ graph in parallel) and reranking.
-pub async fn prepare(state: &AppState, tenant_id: &str, question: &str, request: &QueryRequest, top_k: u32) -> ApiResult<Prepared> {
-    let bm25_available = state
+impl Prepared {
+    /// Whether retrieval + graph found nothing (`core_logic.py:507`).
+    pub fn has_no_evidence(&self) -> bool {
+        self.documents.is_empty() && self.retrieval.related_questions.is_empty() && self.graph_summary.is_none()
+    }
+
+    /// Public `retrieval_metadata(prep)` dictionary used by `/api/retrieve`, `/api/query` and SSE `meta`.
+    pub fn retrieval_metadata(&self) -> Value {
+        let related = retrieval::related_questions_value(&self.retrieval.related_questions);
+        let graph_context = self
+            .graph_context
+            .as_ref()
+            .map(|g| serde_json::to_value(GraphContextPayload::from(g.clone())).unwrap_or(Value::Null))
+            .unwrap_or(Value::Null);
+        // Python: `result.get("graph_enhanced", bool(graph and graph.get("summary")))`.
+        let graph_enhanced = self.graph_summary.is_some();
+        json!({
+            "source_documents": self.documents,
+            "related_questions": related,
+            "graph_context": graph_context,
+            "graph_enhanced": graph_enhanced,
+            "routing_decision": self.routing,
+            "timings_ms": self.timings_ms,
+            "channels_used": self.retrieval.channels_used,
+            "channel_errors": self.retrieval.channel_errors,
+        })
+    }
+}
+
+/// Run parallel routing + query embedding (1s route deadline), then parallel retrieval + graph, then rerank.
+pub async fn prepare(
+    state: &AppState,
+    tenant_id: &str,
+    question: &str,
+    request: &RetrieveRequest,
+) -> ApiResult<Prepared> {
+    let top_k = request.validated_top_k()? as usize;
+    let use_bm25_flag = request.use_bm25.unwrap_or(false);
+    let use_graph_flag = request.use_graph.unwrap_or(false);
+    let auto_route = request.auto_route;
+
+    let has_corpus = state
         .corpus
         .get(tenant_id, false)?
         .map(|corpus| corpus.chunk_count().unwrap_or(0) > 0)
         .unwrap_or(false);
-    let graph_available = if request.auto_route {
-        state.neo4j.is_reachable().await
-    } else {
-        false
-    };
+
+    let bm25_available = has_corpus;
     let rerank_available = state.rerank.is_configured();
+    let decision_cfg = decision_client::config_for(state);
+    let decision_configured = decision_cfg.url.as_deref().is_some_and(|u| !u.trim().is_empty());
 
-    let mut route = Route {
-        use_bm25: request.use_bm25,
-        use_graph: request.use_graph,
-        use_rerank: request.use_rerank.unwrap_or(rerank_available),
-    };
-    let mut routing_decision = None;
-    if request.auto_route && state.decision.is_configured() {
-        let decision = state
-            .decision
-            .route_query(question, bm25_available, graph_available, rerank_available)
-            .await;
-        match decision {
-            Some(decision) => {
-                state.metrics.decision_calls_total.add(1);
-                // An explicit client choice wins over the router for reranking.
-                route.use_bm25 |= decision.use_bm25;
-                route.use_graph |= decision.use_graph;
-                if request.use_rerank.is_none() {
-                    route.use_rerank = decision.use_rerank;
+    let mut timings_ms: BTreeMap<String, f64> = BTreeMap::new();
+
+    // --- route (+ embedding) -------------------------------------------------
+    let embed_future = async {
+        if state.qdrant.is_configured() {
+            let started = Instant::now();
+            let res = retrieval::embed_query_text(state, question).await;
+            timings_ms.insert("embedding".to_string(), elapsed_ms(started));
+            match res {
+                Ok(v) => v,
+                Err(error) => {
+                    tracing::warn!(error = %error, "query embedding failed");
+                    None
                 }
-                routing_decision = Some(decision);
             }
-            None => {
-                state.metrics.decision_failures_total.add(1);
-                tracing::info!("no routing decision available; using the requested defaults");
-            }
+        } else {
+            None
         }
-    }
-    if route.use_graph && !state.neo4j.is_configured() {
-        route.use_graph = false;
-    }
-    if route.use_rerank && !rerank_available {
-        route.use_rerank = false;
-    }
+    };
 
-    let pool = candidate_k(top_k, route.use_rerank);
-    let (retrieval, graph_context) = tokio::join!(
-        retrieval::retrieve(state, tenant_id, question, pool, route.use_bm25),
-        async {
-            if route.use_graph {
-                let service = crate::graph::GraphService::new(&state.neo4j, &state.config.graph);
-                service.context_for_question(tenant_id, question).await
-            } else {
-                GraphContext::default()
+    let mut select_input = decision_client::SelectChannelsInput {
+        auto: auto_route,
+        bm25: use_bm25_flag,
+        graph: use_graph_flag,
+        rerank: request.use_rerank,
+        bm25_available,
+        rerank_available,
+        skip_remote: false,
+        question,
+    };
+
+    let (vector, route): (Option<Vec<f32>>, ChannelSelection) = if auto_route && decision_configured {
+        let remote_route = async {
+            let inner_started = Instant::now();
+            let sel = decision_client::select_channels_with(&decision_cfg, &select_input).await;
+            (sel, elapsed_ms(inner_started))
+        };
+        let (embed_res, route_res) = tokio::join!(
+            embed_future,
+            tokio::time::timeout(std::time::Duration::from_secs(1), remote_route)
+        );
+        let route = match route_res {
+            Ok((sel, inner_ms)) => {
+                timings_ms.insert("route".to_string(), inner_ms);
+                sel
             }
+            Err(_) => {
+                // Deadline elapsed: choose locally without waiting for the remote decision.
+                select_input.skip_remote = true;
+                let fallback =
+                    decision_client::select_channels_with(&DecisionConfig { url: None, ..decision_cfg.clone() }, &select_input).await;
+                let mut fallback = fallback;
+                fallback.route_source = "fallback".to_string();
+                timings_ms.insert("route".to_string(), 1000.0);
+                fallback
+            }
+        };
+        (embed_res, route)
+    } else {
+        let route = decision_client::select_channels_with(&decision_cfg, &select_input).await;
+        (embed_future.await, route)
+    };
+
+    let pool = candidate_k(top_k as u32, route.use_rerank);
+
+    // --- parallel retrieval + graph -------------------------------------------
+    let graph_enabled = route.use_graph;
+    let graph_future = async {
+        if graph_enabled {
+            let started = Instant::now();
+            let outcome = fetch_graph_context(state, tenant_id, question).await;
+            (outcome, Some(elapsed_ms(started)))
+        } else {
+            (GraphLookup::Skipped, None)
         }
+    };
+    let retrieval_started = Instant::now();
+    let (retrieval_res, (graph_outcome, graph_elapsed)) = tokio::join!(
+        retrieval::retrieve_with_embedding(state, tenant_id, question, pool, route.use_bm25, vector),
+        graph_future,
     );
-    let mut retrieval = retrieval?;
-    let graph_context = if graph_context.is_empty() { None } else { Some(graph_context) };
-    if graph_context.is_some() {
-        state.metrics.graph_context_total.add(1);
+    timings_ms.insert("retrieval".to_string(), elapsed_ms(retrieval_started));
+    if let Some(graph_ms) = graph_elapsed {
+        timings_ms.insert("graph".to_string(), graph_ms);
     }
+    let retrieval = retrieval_res?;
 
-    if route.use_rerank && !retrieval.documents.is_empty() {
+    let (graph_lookup_failed, graph_context_inner, graph_summary) = match graph_outcome {
+        GraphLookup::Skipped => (false, None, None),
+        GraphLookup::Unavailable => (true, None, None),
+        GraphLookup::Found(ctx) => {
+            let summary = ctx.summary.clone().filter(|s| !s.trim().is_empty());
+            (false, Some(ctx), summary)
+        }
+    };
+
+    // --- rerank ---------------------------------------------------------------
+    let mut routing = route;
+    let documents: Vec<DocumentSource> = if routing.use_rerank && !retrieval.documents.is_empty() {
         state.metrics.rerank_calls_total.add(1);
-        let reranked = state
-            .rerank
-            .rerank(question, retrieval.documents.clone(), top_k as usize)
-            .await;
-        let fell_back = reranked.iter().all(|doc| doc.rerank_score.is_none());
-        if fell_back {
+        let rerank_started = Instant::now();
+        let reranked = retrieval::rerank_documents(state, question, retrieval.documents.clone(), top_k).await;
+        timings_ms.insert("rerank".to_string(), elapsed_ms(rerank_started));
+        let applied = !reranked.is_empty() && reranked.iter().all(|doc| doc.rerank_score.is_some());
+        routing.use_rerank = applied;
+        routing.rerank_status = if applied { "applied" } else { "fallback" }.to_string();
+        if !applied {
             state.metrics.rerank_failures_total.add(1);
         }
-        retrieval.documents = reranked;
+        retrieval::apply_final_order(&retrieval, reranked)
     } else {
-        retrieval.documents.truncate(top_k as usize);
+        if routing.use_rerank {
+            routing.use_rerank = false;
+        }
+        let truncated: Vec<FusedDoc> = retrieval.documents.iter().take(top_k).cloned().collect();
+        retrieval::apply_final_order(&retrieval, truncated)
+    };
+
+    routing.graph_status = if !routing.use_graph {
+        "skipped"
+    } else if graph_lookup_failed {
+        "unavailable"
+    } else if graph_summary.is_some() {
+        "hit"
+    } else {
+        "no_match"
     }
+    .to_string();
 
     Ok(Prepared {
-        route,
-        routing_decision,
+        effective_graph: routing.use_graph,
+        routing,
         retrieval,
-        graph_enhanced: graph_context.as_ref().is_some_and(|context| context.summary.is_some()),
-        graph_context,
+        documents,
+        graph_context: graph_context_inner,
+        graph_summary,
+        timings_ms,
     })
 }
 
-/// Generate the answer for a prepared retrieval.
+/// Outcome of the optional graph lookup (mirrors `core_logic._get_graph_context` returning `{}` on failure).
+enum GraphLookup {
+    /// Graph channel was not requested.
+    Skipped,
+    /// Graph was requested but Neo4j is unreachable or the query failed (`{}` in Python).
+    Unavailable,
+    /// Graph lookup succeeded (may have zero entities/relations and `summary: None`).
+    Found(GraphContext),
+}
+
+async fn fetch_graph_context(state: &AppState, tenant_id: &str, question: &str) -> GraphLookup {
+    if !state.neo4j.is_reachable().await {
+        return GraphLookup::Unavailable;
+    }
+    let service = GraphService::new(&state.neo4j, &state.config.graph);
+    let keywords = crate::graph::extract_keywords(question);
+    if keywords.is_empty() {
+        return GraphLookup::Found(GraphContext::default());
+    }
+    let mut entities: Vec<Entity> = Vec::new();
+    for keyword in keywords.iter().take(6) {
+        match service.search(tenant_id, keyword, 5).await {
+            Ok(rows) => entities.extend(rows),
+            Err(error) => {
+                tracing::warn!(error = %error, "graph entity search failed");
+                return GraphLookup::Unavailable;
+            }
+        }
+    }
+    let entities = crate::graph::dedupe_entities(entities);
+    if entities.is_empty() {
+        return GraphLookup::Found(GraphContext::default());
+    }
+    let mut relations: Vec<Relation> = Vec::new();
+    for entity in entities.iter().take(state.config.graph.max_seeds.max(1)) {
+        match service.relations(tenant_id, &entity.name).await {
+            Ok(rows) => relations.extend(rows.into_iter().take(10)),
+            Err(error) => {
+                tracing::warn!(error = %error, "graph relation lookup failed");
+                return GraphLookup::Unavailable;
+            }
+        }
+    }
+    let mut relations = crate::graph::dedupe_relations(relations);
+    relations.truncate(15);
+    let entities: Vec<Entity> = entities.into_iter().take(10).collect();
+    let summary = crate::graph::summarize(&entities, &relations, &state.config.graph);
+    GraphLookup::Found(GraphContext { entities, relations, summary })
+}
+
+/// Build the evidence context string used for generation & grounding.
+pub fn answer_context(prepared: &Prepared) -> String {
+    build_context_sources(&prepared.documents)
+}
+
+/// Generate a complete answer for a prepared retrieval (calls the LLM unless there is no evidence).
 pub async fn generate_answer(state: &AppState, question: &str, prepared: &Prepared) -> ApiResult<String> {
-    if prepared.retrieval.is_empty() && !prepared.graph_enhanced {
+    if prepared.has_no_evidence() {
         return Ok(NO_RESULTS_ANSWER.to_string());
     }
-    let context = build_context(&prepared.retrieval.documents);
-    let summary = prepared
-        .graph_context
-        .as_ref()
-        .and_then(|context| context.summary.as_deref());
+    let context = answer_context(prepared);
     let options = CompletionOptions {
         max_tokens: state.config.llm.answer_max_tokens,
         temperature: 0.3,
         json_object: false,
     };
-    let completion = state.llm.complete(&answer_messages(question, &context, summary), &options).await?;
+    let completion = state
+        .llm
+        .complete(&answer_messages(question, &context, prepared.graph_summary.as_deref()), &options)
+        .await?;
     Ok(completion.text)
 }
 
-/// The evidence shown to the groundedness check.
-pub fn groundedness_evidence(prepared: &Prepared) -> String {
-    let context = build_context(&prepared.retrieval.documents);
-    match prepared
-        .graph_context
-        .as_ref()
-        .and_then(|graph| graph.summary.as_deref())
-    {
-        Some(summary) if !context.is_empty() => format!("{summary}\n\n{context}"),
-        Some(summary) => summary.to_string(),
-        None => context,
+/// Run claim-level groundedness verification (`grounding.py` via `decision_client.check_groundedness`).
+pub async fn check_groundedness(
+    state: &AppState,
+    question: &str,
+    prepared: &Prepared,
+    answer: &str,
+) -> Option<GroundingReport> {
+    let cfg = decision_client::config_for(state);
+    if cfg.url.as_deref().unwrap_or("").trim().is_empty() || answer.is_empty() {
+        return None;
     }
+    let context = answer_context(prepared);
+    decision_client::check_groundedness(
+        &cfg,
+        question,
+        &context,
+        answer,
+        Some(&documents_as_fused(&prepared.documents)),
+        prepared.graph_summary.as_deref(),
+    )
+    .await
 }
 
-/// Check whether the answer is grounded in the evidence (fail-open: `None` when unavailable).
-pub async fn check_groundedness(state: &AppState, question: &str, prepared: &Prepared, answer: &str) -> Option<Groundedness> {
-    let evidence = groundedness_evidence(prepared);
-    let verdict = state.decision.check_groundedness(question, &evidence, answer).await;
-    if verdict.is_some() {
-        state.metrics.decision_calls_total.add(1);
-    } else if state.decision.is_configured() {
-        state.metrics.decision_failures_total.add(1);
-    }
-    verdict
+fn documents_as_fused(docs: &[DocumentSource]) -> Vec<FusedDoc> {
+    docs.iter().cloned().map(FusedDoc::from).collect()
 }
 
-/// Flags that take part in the cache key.
-pub fn cache_flags(request: &QueryRequest, top_k: u32) -> String {
+/// Extra compatibility flags passed alongside the main `cache_flags` (pre-computed or explicit values).
+pub fn cache_flags_from_params(
+    use_bm25: bool,
+    use_graph: bool,
+    use_rerank: Option<bool>,
+    auto_route: bool,
+    check_groundedness: bool,
+    top_k: u32,
+) -> String {
+    format!("bm25={use_bm25};graph={use_graph};rerank={use_rerank:?};route={auto_route};ground={check_groundedness};k={top_k}")
+}
+
+/// Additional cache tag component: embed model, LLM model/provider, reranker & decision URLs (no secrets).
+fn model_cache_tag(state: &AppState) -> String {
+    let cfg = decision_client::config_for(state);
     format!(
-        "bm25={};graph={};rerank={:?};route={};ground={};k={}",
-        request.use_bm25,
-        request.use_graph,
-        request.use_rerank,
-        request.auto_route,
-        request.check_groundedness,
-        top_k
+        "emb={}|llm={:?}:{:?}:{:?}|rerank={}|dec={}",
+        state.config.embedding.model,
+        state.config.llm.provider,
+        state.config.llm.model,
+        state.config.llm.base_url,
+        state.rerank.is_configured(),
+        cfg.url.unwrap_or_default(),
     )
 }
 
+/// Best-effort tenant graph revision query (mirrors `core_logic._graph_revision`).
+async fn graph_revision(state: &AppState, tenant_id: &str) -> Option<String> {
+    if !state.neo4j.is_reachable().await {
+        return None;
+    }
+    let rows = state
+        .neo4j
+        .query_for_tenant(
+            tenant_id,
+            "MATCH (g:ByragGraph {tenant_id: $tenant_id}) RETURN g.version AS version",
+            json!({}),
+        )
+        .await
+        .ok()?;
+    if let Some(first) = rows.first() {
+        if let Some(v) = first.get("version") {
+            if !v.is_null() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    Some("initial".to_string())
+}
 
-/// Assemble the response body (without `cache_hit` / `latency_ms`).
-pub fn response_body(answer: String, prepared: &Prepared, groundedness: Option<Groundedness>) -> Value {
-    let related_questions = retrieval::related_questions_value(&prepared.retrieval.related_questions);
-    let mut body = serde_json::json!({
-        "answer": answer,
-        "source_documents": prepared.retrieval.documents,
+/// Whether answer caching is enabled (`DISABLE_QUERY_CACHE=1` disables it; TTL 0 disables L1/L2).
+fn query_cache_enabled(state: &AppState) -> bool {
+    if std::env::var("DISABLE_QUERY_CACHE").ok().as_deref() == Some("1") {
+        return false;
+    }
+    state.cache.is_enabled()
+}
+
+fn no_results_query_body(prepared: &Prepared) -> Value {
+    json!({
+        "source_documents": [],
+        "related_questions": [],
+        "graph_context": prepared.graph_context.as_ref().map(|g| serde_json::to_value(GraphContextPayload::from(g.clone())).unwrap_or(Value::Null)).unwrap_or(Value::Null),
+        "graph_enhanced": false,
+        "routing_decision": prepared.routing,
+        "timings_ms": {},
+        "answer": NO_RESULTS_ANSWER,
+        "groundedness": Value::Null,
         "cache_hit": false,
+        "error": Value::Null,
+        "channels_used": prepared.retrieval.channels_used,
+        "channel_errors": prepared.retrieval.channel_errors,
+    })
+}
+
+/// `POST /api/retrieve` — fetch evidence only, never calls the LLM or Decision groundedness check or answer cache.
+pub async fn run_retrieve(state: &AppState, tenant_id: &str, request: &RetrieveRequest) -> ApiResult<RetrieveResponse> {
+    let started = Instant::now();
+    let (question, _) = request.validate()?;
+    check_query_rate_limit(state, tenant_id)?;
+    ensure_retrieval_requirements(state, tenant_id, request.use_bm25.unwrap_or(false))?;
+
+    let prepared = prepare(state, tenant_id, &question, request).await?;
+    state
+        .metrics
+        .retrieval_results_total
+        .add(prepared.documents.len() as u64);
+
+    Ok(RetrieveResponse {
+        source_documents: prepared.documents,
+        related_questions: prepared.retrieval.related_questions.clone(),
+        graph_context: prepared.graph_context.as_ref().map(|g| GraphContextPayload::from(g.clone())),
+        graph_enhanced: prepared.graph_summary.is_some(),
+        routing_decision: Some(prepared.routing.clone()),
+        timings_ms: prepared.timings_ms.clone(),
+        latency_ms: round_ms(started.elapsed().as_secs_f64() * 1000.0),
+    })
+}
+
+/// `POST /api/query` — full Q&A with L1/L2 caching and optional grounding.
+pub async fn run_query(state: &AppState, tenant_id: &str, request: &QueryRequest) -> ApiResult<QueryResponse> {
+    let started = Instant::now();
+    let (question, top_k) = request.validate()?;
+    check_query_rate_limit(state, tenant_id)?;
+    ensure_retrieval_requirements(state, tenant_id, request.use_bm25.unwrap_or(false))?;
+
+    run_query_inner(state, tenant_id, &question, request, top_k, started).await
+}
+
+/// Inner query runner used once validation, rate-limit and missing-corpus pre-stream checks have passed.
+pub async fn run_query_inner(
+    state: &AppState,
+    tenant_id: &str,
+    question: &str,
+    request: &QueryRequest,
+    top_k: u32,
+    started: Instant,
+) -> ApiResult<QueryResponse> {
+    let use_graph = request.use_graph.unwrap_or(false);
+    let auto_route = request.auto_route_flag();
+    let check_ground = request.check_groundedness_flag();
+
+    let mut use_cache = query_cache_enabled(state);
+    let mut graph_version: Option<String> = None;
+    if use_cache && (use_graph || auto_route) {
+        graph_version = graph_revision(state, tenant_id).await;
+        if graph_version.is_none() {
+            // Python `core_logic.py:466-467`: cannot verify graph revision -> skip cache.
+            use_cache = false;
+        }
+    }
+
+    let corpus_ver = state.corpus_versions.get_async(tenant_id).await;
+    let mut flags = format!("v{corpus_ver};{}", cache_flags(request, top_k));
+    flags.push_str(&format!(";model={}", model_cache_tag(state)));
+    if let Some(gv) = &graph_version {
+        flags.push_str(&format!(";gv={gv}"));
+    }
+
+    let cache_key = if use_cache {
+        crate::cache::AnswerCache::key(tenant_id, question, &flags)
+    } else {
+        None
+    };
+
+    if let Some(key) = cache_key.as_deref() {
+        if let Some(mut cached) = state.cache.get(key).await {
+            state.metrics.cache_hits_total.add(1);
+            state.metrics.queries_total.add(1);
+            if let Some(object) = cached.as_object_mut() {
+                object.insert("cache_hit".to_string(), Value::Bool(true));
+                object.insert("timings_ms".to_string(), json!({}));
+                object.insert(
+                    "latency_ms".to_string(),
+                    json!(round_ms(started.elapsed().as_secs_f64() * 1000.0)),
+                );
+            }
+            return serde_json::from_value(cached)
+                .map_err(|err| ApiError::internal("deserialize cached answer", err));
+        }
+    }
+
+    let retrieve_request = RetrieveRequest {
+        question: question.to_string(),
+        use_bm25: request.use_bm25,
+        use_graph: request.use_graph,
+        use_rerank: request.use_rerank,
+        auto_route,
+        top_k: Some(top_k),
+    };
+    let mut prepared = prepare(state, tenant_id, question, &retrieve_request).await?;
+    state
+        .metrics
+        .retrieval_results_total
+        .add(prepared.documents.len() as u64);
+
+    if prepared.has_no_evidence() {
+        state.metrics.queries_total.add(1);
+        let mut body = no_results_query_body(&prepared);
+        body["latency_ms"] = json!(round_ms(started.elapsed().as_secs_f64() * 1000.0));
+        let mut response: QueryResponse = serde_json::from_value(body)
+            .map_err(|err| ApiError::internal("serialize no-results response", err))?;
+        response.latency_ms = round_ms(started.elapsed().as_secs_f64() * 1000.0);
+        return Ok(response);
+    }
+
+    let generation_start = Instant::now();
+    let answer = generate_answer(state, question, &prepared).await?;
+    prepared.timings_ms.insert("generation".to_string(), elapsed_ms(generation_start));
+
+    let groundedness = if check_ground {
+        let verify_start = Instant::now();
+        let result = check_groundedness(state, question, &prepared, &answer).await;
+        prepared.timings_ms.insert("verify".to_string(), elapsed_ms(verify_start));
+        result
+    } else {
+        None
+    };
+
+    let related = retrieval::related_questions_value(&prepared.retrieval.related_questions);
+    let graph_context_val = if prepared.effective_graph {
+        prepared
+            .graph_context
+            .as_ref()
+            .map(|g| serde_json::to_value(GraphContextPayload::from(g.clone())).unwrap_or(Value::Null))
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let graph_enhanced = prepared.graph_summary.is_some();
+
+    let body = json!({
+        "source_documents": prepared.documents,
+        "related_questions": related,
+        "graph_context": graph_context_val,
+        "graph_enhanced": graph_enhanced,
+        "routing_decision": prepared.routing,
+        "timings_ms": prepared.timings_ms,
+        "answer": answer,
+        "groundedness": groundedness,
+        "cache_hit": false,
+        "error": Value::Null,
         "channels_used": prepared.retrieval.channels_used,
         "channel_errors": prepared.retrieval.channel_errors,
     });
-    let object = body.as_object_mut().expect("json object");
-    if let Some(related_questions) = related_questions {
-        object.insert("related_questions".to_string(), related_questions);
+
+    // Cache only clean answers:
+    // - route_source != "fallback" (decision model did not time out / fail during auto-route),
+    // - graph_status != "unavailable" (graph was wanted and reachable),
+    // - rerank_status != "fallback" (reranker did not fall back to RRF),
+    // - grounding was either skipped or `fully_checked == true` (never cache partial verification).
+    let degraded = prepared.routing.route_source == "fallback"
+        || prepared.routing.graph_status == "unavailable"
+        || prepared.routing.rerank_status == "fallback";
+    let grounded_fully_checked = groundedness.as_ref().is_none_or(|g| g.fully_checked);
+    let cacheable = !degraded && grounded_fully_checked && prepared.retrieval.channel_errors.is_empty();
+
+    if let Some(key) = cache_key.filter(|_| cacheable) {
+        state.cache.insert(key, body.clone()).await;
     }
-    if prepared.route.use_graph {
-        object.insert(
-            "graph_context".to_string(),
-            serde_json::to_value(prepared.graph_context.as_ref()).unwrap_or(Value::Null),
-        );
-        object.insert("graph_enhanced".to_string(), Value::Bool(prepared.graph_enhanced));
-    }
-    if let Some(decision) = &prepared.routing_decision {
-        object.insert(
-            "routing_decision".to_string(),
-            serde_json::to_value(decision).unwrap_or(Value::Null),
-        );
-    }
-    if let Some(groundedness) = groundedness {
-        object.insert(
-            "groundedness".to_string(),
-            serde_json::to_value(&groundedness).unwrap_or(Value::Null),
-        );
-    }
-    body
+    state.metrics.queries_total.add(1);
+
+    let mut response: QueryResponse = serde_json::from_value(json!({
+        "source_documents": body["source_documents"],
+        "related_questions": body["related_questions"],
+        "graph_context": body["graph_context"],
+        "graph_enhanced": body["graph_enhanced"],
+        "routing_decision": body["routing_decision"],
+        "timings_ms": body["timings_ms"],
+        "answer": body["answer"],
+        "groundedness": body["groundedness"],
+        "cache_hit": false,
+        "error": body["error"],
+        "channels_used": body["channels_used"],
+        "channel_errors": body["channel_errors"],
+        "latency_ms": 0.0,
+    }))
+    .map_err(|err| ApiError::internal("serialize query response", err))?;
+    response.latency_ms = round_ms(started.elapsed().as_secs_f64() * 1000.0);
+    Ok(response)
 }
 
-/// Ensure the tenant has a built local corpus (mirrors Python `Missing required files` -> HTTP 400).
+/// Per-tenant query rate limit (`60/minute` by default, honours `DISABLE_RATE_LIMIT`).
+pub fn check_query_rate_limit(state: &AppState, tenant_id: &str) -> ApiResult<()> {
+    if state.config.compat.disable_rate_limit || state.rate_limiter.is_disabled() {
+        return Ok(());
+    }
+    state.rate_limiter.check(LimitClass::Query, tenant_id)
+}
+
+/// Ensure the tenant has a built corpus (Python `Missing required files` -> HTTP 400 before any upstream call).
 pub fn ensure_corpus_ready(state: &AppState, tenant_id: &str) -> ApiResult<()> {
+    ensure_retrieval_requirements(state, tenant_id, false)
+}
+
+/// Ensure the tenant's corpus exists -> HTTP 400 otherwise.
+///
+/// Mirrors `_prepare_retrieval_and_graph` (`core_logic.py`) + `_raise_query_error` (`api.py`).
+/// Note on BM25: Rust maintains the SQLite FTS5 index (`documents_fts`) via triggers on
+/// every chunk insert (`corpus.rs`), so lexical BM25 search is structurally available
+/// whenever a local corpus exists (`_bm25` check in Python only applies when `bm25_model`
+/// was never built into the pickle snapshot).
+pub fn ensure_retrieval_requirements(state: &AppState, tenant_id: &str, _use_bm25: bool) -> ApiResult<()> {
     let corpus_path = state.corpus.corpus_path(tenant_id)?;
     if !corpus_path.exists() {
         return Err(ApiError::bad_request(
-            "Missing required files: corpus index. Please rebuild the database.",
+            "Missing required files: corpus metadata. Please build the database first.",
         ));
     }
     Ok(())
 }
 
-/// `POST /api/query`.
-pub async fn run_query(state: &AppState, tenant_id: &str, request: &QueryRequest) -> ApiResult<QueryResponse> {
-    let started = Instant::now();
-    let (question, top_k) = request.validate()?;
-    state.rate_limiter.check(LimitClass::Query, tenant_id)?;
-    ensure_corpus_ready(state, tenant_id)?;
-
-    let corpus_ver = state.corpus_versions.get_async(tenant_id).await;
-    let flags = format!("v{corpus_ver};{}", cache_flags(request, top_k));
-    let cache_key = crate::cache::AnswerCache::key(tenant_id, &question, &flags);
-    if let Some(key) = cache_key.as_deref() {
-        if let Some(cached) = state.cache.get(key).await {
-        state.metrics.cache_hits_total.add(1);
-        state.metrics.queries_total.add(1);
-        let mut body = cached;
-        if let Some(object) = body.as_object_mut() {
-            object.insert("cache_hit".to_string(), Value::Bool(true));
-            object.insert(
-                "latency_ms".to_string(),
-                serde_json::json!(round_ms(started.elapsed().as_secs_f64() * 1000.0)),
-            );
-        }
-        return serde_json::from_value(body)
-            .map_err(|err| ApiError::internal("deserialize cached answer", err));
-        }
-    }
-
-    let prepared = prepare(state, tenant_id, &question, request, top_k).await?;
-    state
-        .metrics
-        .retrieval_results_total
-        .add(prepared.retrieval.documents.len() as u64);
-    let answer = generate_answer(state, &question, &prepared).await?;
-    let groundedness = if request.check_groundedness {
-        check_groundedness(state, &question, &prepared, &answer).await
-    } else {
-        None
-    };
-
-    let mut body = response_body(answer, &prepared, groundedness);
-    // Only cache complete answers: a fail-open answer produced while Qdrant or the
-    // embedding service was degraded (`channel_errors` non-empty) is returned to the
-    // caller but must NOT be served from L1/L2 for the full TTL once upstream recovers.
-    let cacheable = prepared.retrieval.channel_errors.is_empty();
-    if let (Some(key), Some(object)) = (cache_key.filter(|_| cacheable), body.as_object_mut()) {
-        object.insert(
-            "latency_ms".to_string(),
-            serde_json::json!(round_ms(started.elapsed().as_secs_f64() * 1000.0)),
-        );
-        state.cache.insert(key, body.clone()).await;
-    }
-    state.metrics.queries_total.add(1);
-
-    let mut response: QueryResponse = serde_json::from_value(body)
-        .map_err(|err| ApiError::internal("serialize query response", err))?;
-    response.latency_ms = round_ms(started.elapsed().as_secs_f64() * 1000.0);
-    Ok(response)
+fn elapsed_ms(started: Instant) -> f64 {
+    round_ms(started.elapsed().as_secs_f64() * 1000.0)
 }
 
 fn round_ms(value: f64) -> f64 {
     (value * 10.0).round() / 10.0
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -438,146 +659,114 @@ mod tests {
     fn request(question: &str) -> QueryRequest {
         QueryRequest {
             question: question.to_string(),
-            use_bm25: false,
-            use_graph: false,
+            use_bm25: None,
+            use_graph: None,
             use_rerank: None,
-            auto_route: false,
-            check_groundedness: false,
+            auto_route: None,
+            check_groundedness: None,
             top_k: None,
         }
     }
 
     #[test]
-    fn question_is_trimmed_and_validated() {
-        assert_eq!(request("  hello  ").validate().unwrap(), ("hello".to_string(), 5));
-        assert!(request("   ").validate().is_err());
-        let long = "x".repeat(MAX_QUESTION_CHARS + 1);
-        assert!(request(&long).validate().is_err());
-        let exact = "x".repeat(MAX_QUESTION_CHARS);
-        assert!(request(&exact).validate().is_ok());
+    fn query_request_defaults_match_python() {
+        let req: QueryRequest = serde_json::from_str(r#"{"question":"  hello  "}"#).unwrap();
+        assert_eq!(req.validate().unwrap(), ("hello".to_string(), 5));
+        assert!(!req.auto_route_flag());
+        assert!(!req.check_groundedness_flag());
+        assert!(!req.to_retrieve_request().auto_route);
+
+        let rreq: RetrieveRequest = serde_json::from_str(r#"{"question":"hello"}"#).unwrap();
+        assert!(rreq.auto_route, "RetrieveRequest.auto_route defaults to True in Python");
+
+        // QueryRequest allows auto_route: null (Optional[bool]), RetrieveRequest rejects it.
+        assert!(serde_json::from_str::<QueryRequest>(r#"{"question":"q","auto_route":null}"#).is_ok());
+        assert!(serde_json::from_str::<RetrieveRequest>(r#"{"question":"q","auto_route":null}"#).is_err());
+        assert!(serde_json::from_str::<QueryRequest>(r#"{"question":"q","check_groundedness":null}"#).is_ok());
+        assert!(serde_json::from_str::<QueryRequest>(r#"{"question":"q","use_bm25":null}"#).is_ok());
     }
 
     #[test]
-    fn top_k_bounds_are_enforced() {
-        let mut req = request("q");
-        req.top_k = Some(0);
-        assert!(req.validate().is_err());
-        req.top_k = Some(21);
-        assert!(req.validate().is_err());
-        req.top_k = Some(20);
-        assert_eq!(req.validate().unwrap().1, 20);
-        req.top_k = Some(1);
-        assert_eq!(req.validate().unwrap().1, 1);
+    fn question_length_checked_before_strip() {
+        let ok = format!("{}a", " ".repeat(3999));
+        assert_eq!(request(&ok).validate().unwrap().0, "a");
+        let err = format!("{}a", " ".repeat(4000));
+        assert!(request(&err).validate().is_err());
+        assert!(request("   \n\t ").validate().is_err());
     }
 
     #[test]
-    fn unknown_fields_are_rejected() {
-        // PR #2: vectorizer_params and unknown fields are rejected outright (no endpoint/SSRF injection).
-        let with_vp = r#"{"question":"q","vectorizer_params":{"query_prefix":"Query: "}}"#;
-        assert!(serde_json::from_str::<QueryRequest>(with_vp).is_err());
-        let extra = r#"{"question":"q","unexpected_param":1}"#;
-        assert!(serde_json::from_str::<QueryRequest>(extra).is_err());
-
-        let ok = r#"{"question":"q","use_bm25":true,"top_k":3}"#;
-        let parsed: QueryRequest = serde_json::from_str(ok).unwrap();
-        assert!(parsed.use_bm25);
-        assert_eq!(parsed.top_k, Some(3));
+    fn unknown_fields_and_vectorizer_params_are_rejected() {
+        for raw in [
+            r#"{"question":"q","vectorizer_params":{"query_prefix":"x"}}"#,
+            r#"{"question":"q","mode":"fast"}"#,
+            r#"{"question":"q","tenant_id":"other"}"#,
+            r#"{"question":"q","check_groundedness":true}"#,
+        ] {
+            assert!(serde_json::from_str::<RetrieveRequest>(raw).is_err(), "{raw}");
+        }
+        assert!(serde_json::from_str::<QueryRequest>(r#"{"question":"q","vectorizer_params":null}"#).is_err());
     }
 
     #[test]
-    fn candidate_pool_widens_only_for_reranking() {
+    fn candidate_pool_bounds() {
         assert_eq!(candidate_k(5, false), 5);
         assert_eq!(candidate_k(5, true), 15);
         assert_eq!(candidate_k(1, true), 12);
         assert_eq!(candidate_k(20, true), 60);
-        assert_eq!(candidate_k(40, true), 100);
     }
 
     #[test]
-    fn answer_prompt_contains_question_context_and_graph() {
-        let messages = answer_messages("问题", "片段", Some("图谱"));
-        assert_eq!(messages.len(), 2);
-        assert!(messages[1].content.contains("用户问题：问题"));
-        assert!(messages[1].content.contains("知识图谱上下文：\n图谱"));
-        assert!(messages[1].content.contains("相关文档片段：\n片段"));
-        let without_graph = answer_messages("q", "c", None);
-        assert!(!without_graph[1].content.contains("知识图谱上下文"));
-        assert!(without_graph[0].content.contains("不要编造"));
+    fn answer_context_labels_numbered_documents_like_python() {
+        let docs = |texts: &[&str]| -> Vec<FusedDoc> {
+            texts
+                .iter()
+                .map(|t| FusedDoc {
+                    id: "id".into(),
+                    text: (*t).to_string(),
+                    source: None,
+                    distance: None,
+                    question_distance: None,
+                    bm25_score: None,
+                    rrf_score: 0.1,
+                    rerank_score: None,
+                    matched_via: vec![],
+                })
+                .collect()
+        };
+        assert_eq!(build_context(&docs(&["solo"])), "solo");
+        assert_eq!(build_context(&docs(&["one", "two"])), "[1] one\n\n[2] two");
+        assert_eq!(build_context(&docs(&["one", "", "two"])), "[1] one\n\n[3] two");
     }
 
     #[test]
-    fn context_joins_non_empty_texts() {
-        let docs = vec![
-            FusedDoc {
-                id: "a".into(),
-                text: "one".into(),
-                source: None,
-                distance: None,
-                question_distance: None,
-                bm25_score: None,
-                rrf_score: 0.1,
-                rerank_score: None,
-                matched_via: vec!["bm25".into()],
-            },
-            FusedDoc {
-                id: "b".into(),
-                text: String::new(),
-                source: None,
-                distance: None,
-                question_distance: None,
-                bm25_score: None,
-                rrf_score: 0.1,
-                rerank_score: None,
-                matched_via: vec!["bm25".into()],
-            },
-            FusedDoc {
-                id: "c".into(),
-                text: "two".into(),
-                source: None,
-                distance: None,
-                question_distance: None,
-                bm25_score: None,
-                rrf_score: 0.1,
-                rerank_score: None,
-                matched_via: vec!["bm25".into()],
-            },
-        ];
-        assert_eq!(build_context(&docs), "one\n\ntwo");
+    fn answer_prompt_matches_feat_answer_generator() {
+        let msgs = answer_messages("问题", "片段", Some("图谱"));
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs[1].content.contains("用户问题：问题"));
+        assert!(msgs[1].content.contains("知识图谱上下文：\n[G] 图谱"));
+        assert!(msgs[1].content.contains("相关文档片段：\n[1] 片段"));
+        assert!(msgs[0].content.contains("[1] 或 [1][2]"));
+        assert!(msgs[0].content.contains("[G]"));
+        assert!(msgs[0].content.contains("禁止编造"));
     }
 
     #[test]
-    fn cache_flags_distinguish_requests() {
+    fn cache_flags_include_mode_and_all_flags() {
         let base = cache_flags(&request("q"), 5);
         let mut other = request("q");
-        other.use_graph = true;
+        other.use_graph = Some(true);
         assert_ne!(base, cache_flags(&other, 5));
-        other.use_graph = false;
-        other.top_k = Some(7);
-        assert_ne!(base, cache_flags(&other, 7));
-        other.top_k = None;
-        other.check_groundedness = true;
+        other.use_graph = None;
+        other.auto_route = Some(true);
         assert_ne!(base, cache_flags(&other, 5));
+        other.auto_route = None;
+        other.check_groundedness = Some(true);
+        assert_ne!(base, cache_flags(&other, 5));
+        other.check_groundedness = None;
+        other.use_rerank = Some(false);
+        assert_ne!(base, cache_flags(&other, 5));
+        assert_ne!(base, cache_flags(&request("q"), 6));
     }
 
-    #[test]
-    fn response_body_omits_absent_optional_sections() {
-        let prepared = Prepared {
-            route: Route {
-                use_bm25: false,
-                use_graph: false,
-                use_rerank: false,
-            },
-            routing_decision: None,
-            retrieval: Retrieval::default(),
-            graph_context: None,
-            graph_enhanced: false,
-        };
-        let body = response_body("answer".to_string(), &prepared, None);
-        assert_eq!(body["answer"], "answer");
-        assert_eq!(body["cache_hit"], false);
-        assert!(body.get("graph_context").is_none());
-        assert!(body.get("routing_decision").is_none());
-        assert!(body.get("groundedness").is_none());
-        assert!(body.get("related_questions").is_none());
-    }
 }

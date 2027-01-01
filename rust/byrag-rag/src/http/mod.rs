@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use crate::auth::{bearer_token, Principal, UserPublic};
 use crate::error::{ApiError, ApiResult};
 use crate::metrics::Counter;
-use crate::pipeline::{self, QueryRequest, QueryResponse};
+use crate::pipeline::{self, QueryRequest, QueryResponse, RetrieveRequest, RetrieveResponse};
 use crate::state::AppState;
 use crate::stream;
 
@@ -41,6 +41,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/me/", get(me))
         .route("/api/query", post(query))
         .route("/api/query/stream", post(query_stream))
+        .route("/api/retrieve", post(retrieve))
         .route("/api/build", post(crate::ingest_pipeline::build_endpoint))
         .route("/api/build/upload", post(crate::ingest_pipeline::build_endpoint))
         .route("/api/build-url", post(crate::url_fetch::build_url_endpoint))
@@ -81,7 +82,11 @@ async fn count_requests(State(state): State<Arc<AppState>>, request: Request, ne
     metrics.requests_total.inc();
     metrics.active_requests.inc();
     let _active = ActiveRequest(metrics.clone());
+    let started = std::time::Instant::now();
     let response = next.run(request).await;
+    let micros = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+    metrics.request_duration_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    metrics.request_duration_sum_us.fetch_add(micros, std::sync::atomic::Ordering::Relaxed);
     if response.status().is_client_error() || response.status().is_server_error() {
         metrics.request_errors_total.inc();
     }
@@ -206,6 +211,17 @@ async fn query(
     let (parts, body) = request.into_parts();
     let payload = read_json::<QueryRequest>(parts.headers, body).await?;
     let response = pipeline::run_query(&state, &principal.tenant_id, &payload).await?;
+    Ok(Json(response))
+}
+
+async fn retrieve(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> ApiResult<Json<RetrieveResponse>> {
+    let principal = caller(request.extensions())?;
+    let (parts, body) = request.into_parts();
+    let payload = read_json::<RetrieveRequest>(parts.headers, body).await?;
+    let response = pipeline::run_retrieve(&state, &principal.tenant_id, &payload).await?;
     Ok(Json(response))
 }
 

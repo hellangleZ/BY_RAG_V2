@@ -2,14 +2,25 @@
 //!
 //! Python reference: `job_queue.py` and `worker.py`.
 //!
-//! Redis wire format is 100% compatible with Python so a Rust API node can enqueue
-//! jobs for a Python `worker.py` (or vice versa):
-//! - Queue list: `LPUSH byrag:jobs:queue <envelope json>`, worker pops with `BRPOP byrag:jobs:queue 3`.
-//! - Job state: `SETEX byrag:jobs:state:<job_id> 86400 <record json>` (string, not hash).
+//! Redis wire format is 100% compatible with Python `redis_jobs.py` / `job_queue.py`:
+//! - Ready list: `LPUSH byrag:jobs:queue <envelope json>`; workers claim atomically via
+//!   Lua `_CLAIM` into `byrag:jobs:pending` + `byrag:jobs:leases` (renewable leases,
+//!   fencing tokens in `byrag:jobs:owners`, attempt counts in `byrag:jobs:attempts`,
+//!   dead-letter list `byrag:jobs:dead`). Minimal RESP servers without Lua fall back
+//!   to `BRPOP byrag:jobs:queue`.
+//! - Job state: `byrag:jobs:state:<job_id>` (string JobRecord JSON).
 //! - Tenant index: `LREM/LPUSH/LTRIM byrag:jobs:tenant:<tenant_id>` (max 100 ids), read via `LRANGE`.
-//! - Worker heartbeat: `SETEX byrag:workers:hb:<node_id> 20 <json>`; enumerated via `SCAN MATCH`.
+//! - Worker heartbeat: `SETEX byrag:workers:hb:<node_id> <JOB_HEARTBEAT_TTL> <json>`,
+//!   independent of job progress, renewing held leases and deleted on clean shutdown.
+//! - Stale-job recovery: on startup and periodically (and via lease-expiry claim),
+//!   jobs whose worker heartbeat is gone and `updated_at` exceeds the staleness threshold
+//!   (or whose lease expired while pending) are requeued (`attempt < JOB_MAX_ATTEMPTS`)
+//!   or marked `failed` (`attempt >= JOB_MAX_ATTEMPTS`), with idempotent READY dedup.
 
 #![allow(missing_docs)]
+
+#[path = "jobs_lease.rs"]
+mod jobs_lease;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -17,6 +28,7 @@ use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -38,7 +50,7 @@ use crate::ingest_files::{
 };
 use crate::ingest_pipeline::{
     check_build_rate_limit, effective_max_file_bytes, enforce_chunk_estimate,
-    enforce_parsed_chunk_sizes, ingest_files, is_plain_text_filename, parse_multipart_upload,
+    enforce_parsed_chunk_sizes, is_plain_text_filename, parse_multipart_upload,
     IngestFile,
 };
 use crate::state::AppState;
@@ -53,8 +65,6 @@ const DEFAULT_LOCAL_HISTORY_PER_TENANT: usize = 200;
 const DEFAULT_LOCAL_INFLIGHT_PER_TENANT: usize = 50;
 const ACTIVE_JOB_STATUSES: [&str; 2] = ["queued", "running"];
 const JOB_TTL_SECS: u64 = 86_400;
-const HEARTBEAT_TTL_SECS: u64 = 20;
-const HEARTBEAT_REFRESH_INTERVAL_SECS: u64 = 5;
 const LOCAL_ONLY_IDS_CAP: usize = 800;
 const DEFAULT_LOCAL_WORKERS: usize = 4;
 
@@ -74,14 +84,25 @@ pub struct JobExecutorHooks {
     pub graph_builder: GraphBuildFn,
 }
 
+fn default_graph_builder_arc() -> GraphBuildFn {
+    static DEFAULT_HOOK: std::sync::OnceLock<GraphBuildFn> = std::sync::OnceLock::new();
+    Arc::clone(DEFAULT_HOOK.get_or_init(|| {
+        Arc::new(|state, tenant_id, text, source, chunk_size| {
+            Box::pin(async move {
+                build_ontology_graph(&state, &tenant_id, &text, &source, chunk_size).await
+            })
+        })
+    }))
+}
+
+fn is_default_graph_hook(hooks: &JobExecutorHooks) -> bool {
+    Arc::ptr_eq(&hooks.graph_builder, &default_graph_builder_arc())
+}
+
 impl Default for JobExecutorHooks {
     fn default() -> Self {
         Self {
-            graph_builder: Arc::new(|state, tenant_id, text, source, chunk_size| {
-                Box::pin(async move {
-                    build_ontology_graph(&state, &tenant_id, &text, &source, chunk_size).await
-                })
-            }),
+            graph_builder: default_graph_builder_arc(),
         }
     }
 }
@@ -250,11 +271,20 @@ struct JobQueueInner {
     hooks: Mutex<JobExecutorHooks>,
     /// Overrides backend detection for explicit constructors in tests.
     forced_local: bool,
+    /// Explicit `JOB_BACKEND=redis` without `REDIS_URL` -> QueueUnavailable (503 on submit).
+    require_redis_no_url: bool,
     redis_healthy: std::sync::atomic::AtomicBool,
     /// Job IDs executing locally on THIS node after a queue `LPUSH` failure.
     /// Reads on this node consult local memory FIRST so a pre-written Redis `queued`
     /// snapshot (if cleanup failed) can never mask local progress/completion.
     local_only_ids: Mutex<LocalOnlyTracker>,
+    /// 0 = unknown, 1 = Lua supported, 2 = Lua unsupported -> BRPOP fallback.
+    lua_mode: AtomicU8,
+    /// Currently executing leased deliveries on THIS node (`job_id -> Lease`), for heartbeat renewal.
+    active_leases: Mutex<HashMap<String, Arc<jobs_lease::Lease>>>,
+    /// Job IDs executing on THIS node — never touched by recovery scans.
+    local_running_ids: Mutex<HashSet<String>>,
+    recovery_started: AtomicBool,
 }
 
 /// Bounded FIFO tracker of local-only job IDs. Pruning removes finished records'
@@ -328,8 +358,9 @@ impl JobQueue {
         let wants_redis = env_non_empty("JOB_BACKEND")
             .map(|s| s.eq_ignore_ascii_case("redis"))
             .unwrap_or(false);
+        let require_redis_no_url = wants_redis && env_non_empty("REDIS_URL").is_none();
         let concurrency = local_workers();
-        let (backend, redis_url) = if wants_redis {
+        let (backend, redis_url) = if wants_redis && !require_redis_no_url {
             let url = default_redis_url();
             let link = RedisLink::new(
                 &url,
@@ -357,8 +388,13 @@ impl JobQueue {
                 state_ref: OnceCell::new(),
                 hooks: Mutex::new(JobExecutorHooks::default()),
                 forced_local: false,
+                require_redis_no_url,
                 redis_healthy: std::sync::atomic::AtomicBool::new(is_redis),
                 local_only_ids: Mutex::new(LocalOnlyTracker::default()),
+                lua_mode: AtomicU8::new(0),
+                active_leases: Mutex::new(HashMap::new()),
+                local_running_ids: Mutex::new(HashSet::new()),
+                recovery_started: AtomicBool::new(false),
             }),
         };
         if is_redis {
@@ -379,6 +415,7 @@ impl JobQueue {
         let mut q = Self::from_env();
         if let Some(inner) = Arc::get_mut(&mut q.inner) {
             inner.forced_local = local;
+            inner.require_redis_no_url = false;
             inner
                 .redis_healthy
                 .store(!local, std::sync::atomic::Ordering::Relaxed);
@@ -407,6 +444,9 @@ impl JobQueue {
 
     /// Active backend label (`"redis"` when Redis is reachable, `"local"` otherwise).
     pub fn active_backend(&self) -> &'static str {
+        if self.inner.require_redis_no_url {
+            return "unavailable";
+        }
         match self.inner.backend {
             Backend::Local => "local",
             Backend::Redis { ref link }
@@ -426,9 +466,62 @@ impl JobQueue {
     /// Bind `AppState` weak handle so spawned local jobs can reach `AppState` services.
     pub fn bind_state(&self, state: &Arc<AppState>) {
         let _ = self.inner.state_ref.set(Arc::downgrade(state));
+        self.ensure_startup_recovery();
     }
 
-    /// Override the graph builder used by local jobs (used in tests before Worker A merges).
+    fn recovery_interval(&self) -> u64 {
+        env_non_empty("JOB_RECOVERY_INTERVAL_SECS")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or_else(|| {
+                if let Some(w) = self.inner.state_ref.get().and_then(Weak::upgrade) {
+                    w.config.compat.job_recovery_interval_secs
+                } else {
+                    30
+                }
+            })
+    }
+
+    /// Spawn the startup stale-job recovery + periodic recovery loop once per `JobQueue`.
+    pub fn ensure_startup_recovery(&self) {
+        if self.inner.forced_local || !matches!(self.inner.backend, Backend::Redis { .. }) {
+            return;
+        }
+        if self
+            .inner
+            .recovery_started
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let q = self.clone();
+            handle.spawn(async move {
+                q.recovery_loop().await;
+            });
+        }
+    }
+
+    async fn recovery_loop(&self) {
+        // Brief delay so this node's own heartbeat can appear first.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for _ in 0..10 {
+            if let Some(link) = self.redis_link_ready().await {
+                let link = link.clone();
+                let _ = self.recover_stale_jobs_once(&link).await;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        loop {
+            let interval = self.recovery_interval().max(1);
+            tokio::time::sleep(Duration::from_secs(interval)).await;
+            if let Some(link) = self.redis_link_ready().await {
+                let link = link.clone();
+                let _ = self.recover_stale_jobs_once(&link).await;
+            }
+        }
+    }
+
     pub fn set_hooks(&self, hooks: JobExecutorHooks) {
         if let Ok(mut guard) = self.inner.hooks.lock() {
             *guard = hooks;
@@ -439,8 +532,6 @@ impl JobQueue {
         self.inner.redis_url.clone()
     }
 
-    /// Override per-tenant local in-flight and history caps (`LOCAL_JOB_MAX_INFLIGHT_PER_TENANT`,
-    /// `LOCAL_JOB_HISTORY_PER_TENANT`). Exposed for tests and custom wiring.
     pub fn set_limits(&self, max_inflight: usize, max_history: usize) {
         let mut store = self
             .inner
@@ -484,52 +575,6 @@ impl JobQueue {
         store.insert(record.clone());
     }
 
-    async fn save_record(&self, record: &Value) {
-        // Mirror Python `_save_job`: also persist in the local store when not local-only so
-        // local fallback / outage cooldown can read recently saved records.
-        if !self.is_local_only_record(record) {
-            self.save_local(record);
-        }
-        if let Some(link) = self.redis_link_ready().await {
-            let job_id = record
-                .get("job_id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let tenant_id = record
-                .get("tenant_id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let payload = serde_json::to_string(record).unwrap_or_else(|_| "{}".to_string());
-            let state_key = format!("{REDIS_JOB_PREFIX}{job_id}");
-            let tenant_key = format!("{REDIS_TENANT_INDEX_PREFIX}{tenant_id}");
-            let ok = link
-                .query_timeout(
-                    redis::cmd("SETEX")
-                        .arg(&state_key)
-                        .arg(JOB_TTL_SECS)
-                        .arg(&payload),
-                    Duration::from_secs(3),
-                )
-                .await
-                .is_ok();
-            if ok {
-                let _ = link
-                    .query(redis::cmd("LREM").arg(&tenant_key).arg(0).arg(&job_id))
-                    .await;
-                let _ = link
-                    .query(redis::cmd("LPUSH").arg(&tenant_key).arg(&job_id))
-                    .await;
-                let _ = link
-                    .query(redis::cmd("LTRIM").arg(&tenant_key).arg(0).arg(99))
-                    .await;
-                return;
-            }
-        }
-        self.save_local(record);
-    }
-
     async fn get_record_by_id(&self, job_id: &str, tenant_id: &str) -> Option<Value> {
         if self.is_local_only(job_id) {
             return self.get_local(tenant_id, job_id);
@@ -555,14 +600,6 @@ impl JobQueue {
             .get(tenant_id, job_id)
     }
 
-    fn is_local_only_record(&self, record: &Value) -> bool {
-        record
-            .get("job_id")
-            .and_then(Value::as_str)
-            .map(|id| self.is_local_only(id))
-            .unwrap_or(false)
-    }
-
     fn is_local_only(&self, job_id: &str) -> bool {
         self.inner
             .local_only_ids
@@ -581,36 +618,47 @@ impl JobQueue {
         }
     }
 
-    /// Best-effort removal of a pre-written `queued` record in Redis after the queue
-    /// `LPUSH` failed, using the SAME `link` that succeeded for `save_record`.
-    /// Other `LPUSH` keys (e.g. tenant index `byrag:...` vs `byrag:jobs:queue`) are unaffected.
     async fn cleanup_orphan_redis_record(&self, link: &RedisLink, job_id: &str, tenant_id: &str) {
         let state_key = format!("{REDIS_JOB_PREFIX}{job_id}");
         let tenant_key = format!("{REDIS_TENANT_INDEX_PREFIX}{tenant_id}");
         let _ = link
-            .query_timeout(
-                redis::cmd("DEL").arg(&state_key),
-                Duration::from_millis(1500),
-            )
+            .query_timeout(redis::cmd("DEL").arg(&state_key), Duration::from_millis(1500))
             .await;
         let _ = link
-            .query_timeout(
-                redis::cmd("LREM").arg(&tenant_key).arg(0).arg(job_id),
-                Duration::from_millis(1500),
-            )
+            .query_timeout(redis::cmd("LREM").arg(&tenant_key).arg(0).arg(job_id), Duration::from_millis(1500))
             .await;
     }
 
-    /// Enqueue a job (`build_corpus` or `build_graph`), returning the initial job record.
-    ///
-    /// Enforces per-tenant in-flight capacity (`JobQueueFullError` -> HTTP 429) when
-    /// running on the local pool (including Redis outage fallback).
     pub async fn submit(
         &self,
         job_type: &str,
         tenant_id: &str,
-        payload: Value,
+        mut payload: Value,
     ) -> ApiResult<Value> {
+        if self.inner.require_redis_no_url {
+            return Err(ApiError::unavailable("Job queue temporarily unavailable."));
+        }
+        if job_type == "build_corpus" {
+            if let Some(obj) = payload.as_object_mut() {
+                // Keep `vectorizer_params` in the queue envelope payload for Python worker
+                // compatibility, but never copy it into the persisted state `record`.
+                let epoch = self
+                    .app_state()
+                    .ok()
+                    .and_then(|s| s.tenant_data.tenant_dir(tenant_id).ok())
+                    .map(|td| crate::corpus_store::read_epoch(&td))
+                    .unwrap_or_else(|| crate::corpus_store::INITIAL_EPOCH.to_string());
+                obj.entry("corpus_epoch".to_string())
+                    .or_insert_with(|| Value::String(epoch));
+                let state_ref = self.app_state().ok();
+                let ver = match &state_ref {
+                    Some(s) => s.corpus_versions.get_async(tenant_id).await,
+                    None => 0,
+                };
+                obj.entry("corpus_version".to_string()).or_insert_with(|| json!(ver));
+            }
+        }
+
         let job_id = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
         let now = now_rfc3339();
         let record = json!({
@@ -628,11 +676,25 @@ impl JobQueue {
             "error": Value::Null,
         });
 
-        // Try Redis if configured and reachable right now. When Redis is unavailable (local
-        // mode or outage cooldown), enforce per-tenant local in-flight capacity like Python.
+        self.ensure_startup_recovery();
+
         let mut used_redis = false;
         if let Some(link) = self.redis_link_ready().await {
-            self.save_record(&record).await;
+            let link = link.clone();
+            let state_json = serde_json::to_string(&record).unwrap_or_else(|_| "{}".to_string());
+            let state_key = format!("{REDIS_JOB_PREFIX}{job_id}");
+            let tenant_key = format!("{REDIS_TENANT_INDEX_PREFIX}{tenant_id}");
+            let state_ok = link
+                .query_timeout(
+                    redis::cmd("SETEX").arg(&state_key).arg(JOB_TTL_SECS).arg(&state_json),
+                    Duration::from_secs(3),
+                )
+                .await
+                .is_ok();
+            if state_ok {
+                let _ = link.query(redis::cmd("LPUSH").arg(&tenant_key).arg(&job_id)).await;
+                let _ = link.query(redis::cmd("LTRIM").arg(&tenant_key).arg(0).arg(99)).await;
+            }
             let envelope = json!({
                 "job_id": job_id,
                 "job_type": job_type,
@@ -641,27 +703,18 @@ impl JobQueue {
             })
             .to_string();
             if link
-                .query_timeout(
-                    redis::cmd("LPUSH").arg(REDIS_QUEUE_KEY).arg(envelope),
-                    Duration::from_secs(3),
-                )
+                .query_timeout(redis::cmd("LPUSH").arg(REDIS_QUEUE_KEY).arg(&envelope), Duration::from_secs(3))
                 .await
                 .is_ok()
             {
                 used_redis = true;
             } else {
-                // Queue LPUSH failed AFTER `save_record` wrote `queued` to Redis (e.g. `-MISCONF`).
-                // Clean up the pre-written Redis state + tenant index so other nodes never see a
-                // stuck `queued` zombie (they return 404), and track the fallback run locally on
-                // THIS node only (every snapshot including progress goes to local memory).
-                self.cleanup_orphan_redis_record(link, &job_id, tenant_id)
-                    .await;
+                self.cleanup_orphan_redis_record(&link, &job_id, tenant_id).await;
                 self.mark_local_only(&job_id);
             }
         }
 
         if !used_redis {
-            // Atomic capacity check + insert under ONE lock acquisition (fixes TOCTOU race).
             {
                 let mut store = self
                     .inner
@@ -669,8 +722,6 @@ impl JobQueue {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Err(err) = store.ensure_capacity_excluding(tenant_id, &job_id) {
-                    // Roll back the pre-written queued row from a failed Redis attempt so a
-                    // subsequent submit is not self-blocked.
                     store.remove(tenant_id, &job_id);
                     return Err(err);
                 }
@@ -691,7 +742,6 @@ impl JobQueue {
         Ok(record)
     }
 
-    /// Insert or update a record in the local store directly (test helper mirroring Python `_save_job_local`).
     pub fn put_local_record_for_test(&self, record: Value) {
         self.save_local(&record);
     }
@@ -704,10 +754,25 @@ impl JobQueue {
         payload: Value,
     ) {
         let start = Instant::now();
-        self.run_record(record, start, job_type, tenant_id, payload, None)
+        let job_id = record
+            .get("job_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if let Ok(mut s) = self.inner.local_running_ids.lock() {
+            s.insert(job_id.clone());
+        }
+        self.run_record(record, start, job_type, tenant_id, payload, None, None, 1)
             .await;
+        if self.is_local_only(&job_id) {
+            self.mark_local_only_with_state(&job_id, false);
+        }
+        if let Ok(mut s) = self.inner.local_running_ids.lock() {
+            s.remove(&job_id);
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_record(
         &self,
         initial: Value,
@@ -716,7 +781,26 @@ impl JobQueue {
         tenant_id: String,
         payload: Value,
         link: Option<&RedisLink>,
+        lease: Option<Arc<jobs_lease::Lease>>,
+        attempt: u32,
     ) {
+        let leased = lease.is_some();
+        let maximum = if leased { max_attempts() } else { 1 };
+        let job_id = initial
+            .get("job_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+
+        if let Ok(mut s) = self.inner.local_running_ids.lock() {
+            s.insert(job_id.clone());
+        }
+        if let Some(lease) = lease.as_ref() {
+            if let Ok(mut map) = self.inner.active_leases.lock() {
+                map.insert(job_id.clone(), Arc::clone(lease));
+            }
+        }
+
         let shared = Arc::new(Mutex::new(initial));
         let nid = node_id().to_string();
         {
@@ -727,10 +811,16 @@ impl JobQueue {
                 obj.insert("status".into(), Value::String("running".into()));
                 obj.insert("worker_id".into(), Value::String(nid.clone()));
                 obj.insert("progress".into(), json!(5));
+                obj.insert("attempt".into(), json!(attempt));
                 obj.insert(
                     "message".into(),
-                    Value::String(format!("节点 {nid} 正在执行")),
+                    Value::String(if leased {
+                        format!("正在执行第 {attempt} 次尝试")
+                    } else {
+                        format!("节点 {nid} 正在执行")
+                    }),
                 );
+                obj.insert("error".into(), Value::Null);
                 obj.insert("updated_at".into(), Value::String(now_rfc3339()));
             }
         }
@@ -739,17 +829,53 @@ impl JobQueue {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            self.persist_record_snapshot(&snap, link).await;
+            if !self.persist_fenced(&snap, link, lease.as_deref()).await {
+                self.release_running_tracking(&job_id, false).await;
+                return;
+            }
         }
 
+        // Heartbeat lease renewal while this job runs: background tick renews the lease
+        // independently of how often the job reports progress.
+        let (lease_stop_tx, lease_stop_rx) = watch::channel(false);
+        let renew_task = if let (Some(link), Some(lease)) = (link, lease.clone()) {
+            let link = link.clone();
+            Some(tokio::spawn(async move {
+                let mut rx = lease_stop_rx;
+                let interval = Duration::from_millis((lease.lease_ms / 3).max(200));
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(interval) => {}
+                        _ = rx.changed() => break,
+                    }
+                    if *rx.borrow() {
+                        break;
+                    }
+                    if lease.is_lost() {
+                        break;
+                    }
+                    if lease.lua {
+                        let ok = jobs_lease::renew_lua(&link, &lease.job_id(), &lease.token, lease.lease_ms).await;
+                        if !ok {
+                            lease.lost.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
         let queue_for_cb = self.clone();
-        // All updates (progress callbacks AND final status) use the SAME backend as the
-        // `run_record` `link` parameter: `None` (local run) => local memory only.
         let link_for_cb: Option<RedisLink> = link.map(clone_redis_link);
-        let link_for_cb_inner = link_for_cb.clone();
+        let lease_for_cb = lease.clone();
         let shared_for_cb = Arc::clone(&shared);
 
         let cb: ProgressCallback = Arc::new(move |pct: u32, msg: &str| {
+            if lease_for_cb.as_ref().is_some_and(|l| l.is_lost()) {
+                return Box::pin(async {});
+            }
             let snapshot = {
                 let mut guard = shared_for_cb
                     .lock()
@@ -762,20 +888,42 @@ impl JobQueue {
                 guard.clone()
             };
             let q = queue_for_cb.clone();
-            let link_c = link_for_cb_inner.clone();
+            let link_c = link_for_cb.clone();
+            let lease_c = lease_for_cb.clone();
             Box::pin(async move {
-                q.persist_record_snapshot(&snapshot, link_c.as_ref()).await;
+                q.persist_fenced(&snapshot, link_c.as_ref(), lease_c.as_deref()).await;
             })
         });
 
-        let outcome = match self.app_state() {
-            Ok(state) => {
-                execute_job_payload(&state, &job_type, &tenant_id, &payload, cb, &self.hooks())
-                    .await
+        let mut cancelled_by_epoch = false;
+        let outcome = if attempt > maximum {
+            Err(ApiError::internal("job runner", "Too many interrupted deliveries."))
+        } else {
+            match self.app_state() {
+                Ok(state) => {
+                    if job_type == "build_corpus" {
+                        let epoch_ok = check_corpus_epoch(&state, &tenant_id, &payload).await
+                            && check_corpus_version(&state, &tenant_id, &payload).await;
+                        if !epoch_ok {
+                            cancelled_by_epoch = true;
+                            Ok(json!({ "cancelled_by_epoch": true }))
+                        } else {
+                            execute_job_payload(&state, &job_type, &tenant_id, &payload, cb, &self.hooks()).await
+                        }
+                    } else {
+                        execute_job_payload(&state, &job_type, &tenant_id, &payload, cb, &self.hooks()).await
+                    }
+                }
+                Err(err) => Err(err),
             }
-            Err(err) => Err(err),
         };
 
+        let _ = lease_stop_tx.send(true);
+        if let Some(t) = renew_task {
+            let _ = t.await;
+        }
+
+        let mut will_retry = false;
         let final_snapshot = {
             let mut guard = shared
                 .lock()
@@ -786,27 +934,129 @@ impl JobQueue {
                     json!((start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0),
                 );
                 obj.insert("updated_at".into(), Value::String(now_rfc3339()));
-                match outcome {
-                    Ok(result) => {
-                        obj.insert("status".into(), Value::String("completed".into()));
-                        obj.insert("progress".into(), json!(100));
-                        obj.insert("result".into(), result);
-                    }
-                    Err(err) => {
-                        let message = sanitize_error_message(&err);
-                        obj.insert("status".into(), Value::String("failed".into()));
-                        obj.insert("error".into(), Value::String(message.clone()));
-                        obj.insert(
-                            "message".into(),
-                            Value::String(format!("执行失败: {message}")),
-                        );
+                if cancelled_by_epoch {
+                    obj.insert("status".into(), Value::String("cancelled".into()));
+                    obj.insert(
+                        "message".into(),
+                        Value::String("提交任务后知识库已清空，本次上传已取消。".into()),
+                    );
+                    obj.insert("error".into(), Value::Null);
+                } else {
+                    match outcome {
+                        Ok(result) => {
+                            let partial = result.get("status").and_then(Value::as_str) == Some("partial_success");
+                            obj.insert(
+                                "status".into(),
+                                Value::String(if partial { "partial_success".into() } else { "completed".into() }),
+                            );
+                            obj.insert("progress".into(), json!(100));
+                            obj.insert("result".into(), result);
+                            obj.insert("error".into(), Value::Null);
+                        }
+                        Err(err) => {
+                            tracing::warn!(job_type = %job_type, error = %err, "job execution failed");
+                            let non_retryable = matches!(
+                                err,
+                                ApiError::Unprocessable(_) | ApiError::BadRequest(_) | ApiError::NotFound(_) | ApiError::ServiceUnavailable(_)
+                            );
+                            let retry = leased && attempt < maximum && !non_retryable;
+                            will_retry = retry;
+                            obj.insert(
+                                "status".into(),
+                                Value::String(if retry { "retrying".into() } else { "failed".into() }),
+                            );
+                            if leased {
+                                obj.insert("error".into(), Value::String(error_type_name(&err).to_string()));
+                                obj.insert(
+                                    "message".into(),
+                                    Value::String(if retry {
+                                        "暂时失败，等待重试".into()
+                                    } else {
+                                        "任务失败，请检查数据和服务端配置。".into()
+                                    }),
+                                );
+                            } else {
+                                let message = sanitize_error_message(&err);
+                                obj.insert("error".into(), Value::String(message.clone()));
+                                obj.insert("message".into(), Value::String(format!("执行失败: {message}")));
+                            }
+                        }
                     }
                 }
             }
             guard.clone()
         };
-        self.persist_progress(&final_snapshot, link_for_cb.as_ref())
-            .await;
+
+        let terminal_status = final_snapshot.get("status").and_then(Value::as_str).unwrap_or("");
+        let should_clean_terminal = matches!(terminal_status, "failed" | "completed" | "cancelled" | "partial_success")
+            && job_type == "build_corpus";
+        if let Some(st_ref) = self.app_state().ok().filter(|_| should_clean_terminal) {
+            cleanup_validated_tmp_dir_for(&st_ref, &tenant_id, &payload).await;
+        }
+        let saved = self.persist_fenced(&final_snapshot, link, lease.as_deref()).await;
+        self.release_running_tracking(&job_id, !will_retry).await;
+
+        if !will_retry {
+            self.cleanup_after_job(&job_id, link, lease.as_deref()).await;
+            if let Ok(state) = self.app_state() {
+                cleanup_validated_tmp_dir_for(&state, &tenant_id, &payload).await;
+            }
+        } else if lease.as_ref().is_some_and(|l| !l.lua) {
+            // Non-Lua `retrying`: schedule delayed redelivery via LPUSH after backoff in a task,
+            // clearing the claim-state so a concurrent scan doesn't double-claim it.
+            if let (Some(link), Some(lease)) = (link, lease.as_ref()) {
+                let link = link.clone();
+                let delay = jobs_lease::retry_backoff_delay(attempt);
+                let env = lease.envelope.clone();
+                let jid = job_id.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = link.query(redis::cmd("LPUSH").arg(REDIS_QUEUE_KEY).arg(env.to_string())).await;
+                    let _ = link.query(redis::cmd("DEL").arg(format!("{}{jid}", jobs_lease::CLAIM_STATE_PREFIX))).await;
+                });
+            }
+        } else if will_retry && saved {
+            tracing::debug!(job_id = %job_id, attempt, "job marked retrying; lease backoff timer will redeliver");
+        }
+    }
+
+    async fn release_running_tracking(&self, job_id: &str, finished: bool) {
+        if let Ok(mut map) = self.inner.active_leases.lock() {
+            map.remove(job_id);
+        }
+        if let Ok(mut s) = self.inner.local_running_ids.lock() {
+            s.remove(job_id);
+        }
+        if finished && self.is_local_only(job_id) {
+            self.mark_local_only_with_state(job_id, false);
+        }
+    }
+
+    async fn persist_fenced(
+        &self,
+        snapshot: &Value,
+        link: Option<&RedisLink>,
+        lease: Option<&jobs_lease::Lease>,
+    ) -> bool {
+        if let Some(lease) = lease {
+            if lease.is_lost() {
+                return false;
+            }
+            if let Some(link) = link {
+                if lease.lua {
+                    return match jobs_lease::save_lua(link, &lease.job_id(), &lease.token, snapshot, lease.attempt).await {
+                        Ok(true) => true,
+                        Ok(false) => {
+                            lease.lost.store(true, Ordering::Relaxed);
+                            false
+                        }
+                        Err(_) => false,
+                    };
+                }
+            }
+        }
+        self.persist_record_snapshot(snapshot, link).await;
+        true
     }
 
     async fn persist_record_snapshot(&self, snapshot: &Value, link: Option<&RedisLink>) {
@@ -824,19 +1074,19 @@ impl JobQueue {
             let payload = serde_json::to_string(snapshot).unwrap_or_else(|_| "{}".to_string());
             let state_key = format!("{REDIS_JOB_PREFIX}{job_id}");
             let tenant_key = format!("{REDIS_TENANT_INDEX_PREFIX}{tenant_id}");
-            if link
-                .query_timeout(
-                    redis::cmd("SETEX")
-                        .arg(&state_key)
-                        .arg(JOB_TTL_SECS)
-                        .arg(&payload),
+            let status = snapshot.get("status").and_then(Value::as_str).unwrap_or("");
+            let terminal = matches!(status, "completed" | "failed" | "partial_success" | "cancelled");
+            let cmd_result = if terminal {
+                link.query_timeout(
+                    redis::cmd("SETEX").arg(&state_key).arg(JOB_TTL_SECS).arg(&payload),
                     Duration::from_secs(3),
                 )
                 .await
-                .is_ok()
-            {
-                // Tenant index maintenance is best-effort with short timeouts. `tenant_key`
-                // is `byrag:jobs:tenant:<tenant>` (never `REDIS_QUEUE_KEY`).
+            } else {
+                link.query_timeout(redis::cmd("SET").arg(&state_key).arg(&payload), Duration::from_secs(3))
+                    .await
+            };
+            if cmd_result.is_ok() {
                 let _ = link
                     .query_timeout(
                         redis::cmd("LREM").arg(&tenant_key).arg(0).arg(&job_id),
@@ -870,8 +1120,23 @@ impl JobQueue {
         );
     }
 
-    async fn persist_progress(&self, record: &Value, link: Option<&RedisLink>) {
-        self.persist_record_snapshot(record, link).await;
+
+
+    async fn cleanup_after_job(
+        &self,
+        job_id: &str,
+        link: Option<&RedisLink>,
+        lease: Option<&jobs_lease::Lease>,
+    ) {
+        if lease.map(|l| !l.lua).unwrap_or(true) {
+            if let Some(link) = link {
+                if !job_id.is_empty() {
+                    let _ = link
+                        .query(redis::cmd("DEL").arg(format!("{}{job_id}", jobs_lease::CLAIM_STATE_PREFIX)))
+                        .await;
+                }
+            }
+        }
     }
 
     fn hooks(&self) -> JobExecutorHooks {
@@ -991,21 +1256,23 @@ impl JobQueue {
         merged
     }
 
-    /// Publish one heartbeat (`SETEX byrag:workers:hb:<node_id> 20 ...`).
     pub(crate) async fn publish_heartbeat(link: &RedisLink) -> anyhow::Result<()> {
+        Self::publish_heartbeat_with_status(link, false).await
+    }
+
+    async fn publish_heartbeat_with_status(link: &RedisLink, busy: bool) -> anyhow::Result<()> {
         let hb_key = format!("{REDIS_WORKER_HEARTBEAT_PREFIX}{}", node_id());
+        let ttl = jobs_lease::heartbeat_ttl_from_env();
         let hb = json!({
             "worker_id": node_id(),
             "mode": "redis_distributed_worker",
-            "status": "online",
+            "status": if busy { "busy" } else { "online" },
+            "model_profile": crate::config::model_profile(&|k| std::env::var(k).ok()),
             "last_seen": now_rfc3339(),
         })
         .to_string();
         link.query_timeout(
-            redis::cmd("SETEX")
-                .arg(&hb_key)
-                .arg(HEARTBEAT_TTL_SECS)
-                .arg(hb),
+            redis::cmd("SETEX").arg(&hb_key).arg(ttl).arg(hb),
             Duration::from_secs(3),
         )
         .await
@@ -1013,34 +1280,71 @@ impl JobQueue {
         Ok(())
     }
 
-    /// Spawn a background heartbeat task independent of `BRPOP` / job execution.
-    pub(crate) fn spawn_heartbeat_task(
-        link: &RedisLink,
-        mut hb_stop: watch::Receiver<bool>,
-    ) -> JoinHandle<()> {
-        let link = link.clone();
-        tokio::spawn(async move {
-            loop {
-                if *hb_stop.borrow() {
-                    break;
-                }
-                if let Err(err) = Self::publish_heartbeat(&link).await {
-                    tracing::debug!(error = %err, "worker heartbeat refresh failed");
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(HEARTBEAT_REFRESH_INTERVAL_SECS)) => {}
-                    _ = hb_stop.changed() => {
-                        if *hb_stop.borrow() {
-                            break;
-                        }
-                    }
-                }
+    /// Probe whether this Redis server executes Lua scripts (`EVAL` returning a real RESP nil).
+    async fn lua_supported(&self, link: &RedisLink) -> bool {
+        match self.inner.lua_mode.load(Ordering::Relaxed) {
+            1 => return true,
+            2 => return false,
+            _ => {}
+        }
+        let mut cmd = redis::cmd("EVAL");
+        cmd.arg("return 'byrag-lua-ok'").arg(0);
+        match link.query_timeout(&cmd, Duration::from_millis(1500)).await {
+            Ok(redis::Value::BulkString(bytes)) if bytes == b"byrag-lua-ok" => {
+                self.inner.lua_mode.store(1, Ordering::Relaxed);
+                true
             }
-        })
+            Err(ref err) if jobs_lease::is_unsupported_command_err(err) => {
+                self.inner.lua_mode.store(2, Ordering::Relaxed);
+                false
+            }
+            Err(_) => false,
+            Ok(_) => {
+                self.inner.lua_mode.store(2, Ordering::Relaxed);
+                false
+            }
+        }
     }
 
-    /// Run one `byrag-worker` loop iteration: acquire semaphore permit BEFORE `BRPOP`,
-    /// then pop one envelope and spawn execution tracked by `handles`.
+    /// Claim one delivery via Python's atomic Lua `_CLAIM`.
+    async fn claim_delivery(&self, link: &RedisLink) -> Option<Arc<jobs_lease::Lease>> {
+        if !self.lua_supported(link).await {
+            return None;
+        }
+        let lease_ms = jobs_lease::lease_seconds_from_env() * 1000;
+        for _ in 0..16 {
+            let token = uuid::Uuid::new_v4().simple().to_string();
+            match jobs_lease::claim_lua(link, &token, lease_ms).await {
+                Ok(Some(lease)) => return Some(Arc::new(lease)),
+                Ok(None) => {
+                    // `_CLAIM` also returns nil after skipping a poison/duplicate envelope.
+                    // Loop a few times to drain those, then back off.
+                    continue;
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    /// Renew all Lua leases currently held by this process.
+    pub(crate) async fn renew_active_leases(&self, link: &RedisLink) {
+        let leases: Vec<Arc<jobs_lease::Lease>> = self
+            .inner
+            .active_leases
+            .lock()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default();
+        for lease in leases {
+            if lease.lua {
+                let ok = jobs_lease::renew_lua(link, &lease.job_id(), &lease.token, lease.lease_ms).await;
+                if !ok {
+                    lease.lost.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
     pub(crate) async fn run_redis_worker_once(
         &self,
         state: &Arc<AppState>,
@@ -1048,8 +1352,6 @@ impl JobQueue {
         handles: &mut Vec<JoinHandle<()>>,
     ) -> anyhow::Result<bool> {
         self.bind_state(state);
-        // Acquire semaphore permit BEFORE calling BRPOP (and before any inline network op) so a
-        // saturated worker never starves peers. Periodic heartbeats run on `spawn_heartbeat_task`.
         let permit = self
             .inner
             .semaphore
@@ -1061,6 +1363,15 @@ impl JobQueue {
             tracing::debug!(error = %err, "worker inline heartbeat failed");
         }
 
+        if self.lua_supported(link).await {
+            // Lua mode: non-blocking claim (still after permit acquisition).
+            if let Some(lease) = self.claim_delivery(link).await {
+                self.spawn_leased_job(link, lease, permit, handles).await;
+                return Ok(true);
+            }
+            drop(permit);
+            return Ok(false);
+        }
         let popped = link
             .query_blocking(
                 redis::cmd("BRPOP").arg(REDIS_QUEUE_KEY).arg(3),
@@ -1068,13 +1379,11 @@ impl JobQueue {
             )
             .await
             .map_err(|err| anyhow::anyhow!("BRPOP failed: {err}"))?;
-        let dispatched = self
+        Ok(self
             .dispatch_popped_envelope(link, popped, permit, handles)
-            .await;
-        Ok(dispatched)
+            .await)
     }
 
-    /// Dispatch a popped Redis `BRPOP` reply into a tracked spawned task holding `permit`.
     pub(crate) async fn dispatch_popped_envelope(
         &self,
         link: &RedisLink,
@@ -1095,6 +1404,7 @@ impl JobQueue {
             Ok(env) => env,
             Err(err) => {
                 tracing::warn!(error = %err, "skipping malformed job envelope in Redis");
+                let _ = link.query(redis::cmd("LPUSH").arg(jobs_lease::DEAD).arg("invalid-envelope")).await;
                 return false;
             }
         };
@@ -1125,6 +1435,11 @@ impl JobQueue {
             .ok()
             .and_then(|v| redis_string(&v))
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        if let Some(rec) = &existing {
+            if rec.get("status").and_then(Value::as_str).is_some_and(jobs_lease::is_terminal_status) {
+                return false;
+            }
+        }
         let record = existing.unwrap_or_else(|| {
             json!({
                 "job_id": job_id,
@@ -1141,6 +1456,25 @@ impl JobQueue {
                 "error": Value::Null,
             })
         });
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let deadline_ms = now_epoch_ms() + jobs_lease::lease_seconds_from_env() * 1000;
+        jobs_lease::store_claim_state_non_lua(
+            link,
+            &job_id,
+            &token,
+            &env,
+            deadline_ms,
+            jobs_lease::lease_seconds_from_env() * 2,
+        )
+        .await;
+        let lease = Arc::new(jobs_lease::Lease {
+            token,
+            envelope: env.clone(),
+            attempt: 1,
+            lease_ms: jobs_lease::lease_seconds_from_env() * 1000,
+            lua: false,
+            lost: AtomicBool::new(false),
+        });
         let queue = self.clone();
         let link_for_job = link.clone();
         handles.push(tokio::spawn(async move {
@@ -1153,14 +1487,63 @@ impl JobQueue {
                     tenant_id,
                     payload,
                     Some(&link_for_job),
+                    Some(lease),
+                    1,
                 )
                 .await;
         }));
         true
     }
 
-    /// Shared Redis worker loop: periodic independent heartbeat task + permit-before-BRPOP
-    /// puller + graceful drain of all in-flight job `JoinHandle`s on shutdown.
+    async fn spawn_leased_job(
+        &self,
+        link: &RedisLink,
+        lease: Arc<jobs_lease::Lease>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        handles: &mut Vec<JoinHandle<()>>,
+    ) {
+        let state_key = format!("{REDIS_JOB_PREFIX}{}", lease.job_id());
+        let existing = link
+            .query(redis::cmd("GET").arg(&state_key))
+            .await
+            .ok()
+            .and_then(|v| redis_string(&v))
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        let record = match existing {
+            Some(rec)
+                if rec.get("tenant_id").and_then(Value::as_str)
+                    == Some(lease.tenant_id().as_str()) =>
+            {
+                rec
+            }
+            _ => json!({
+                "job_id": lease.job_id(),
+                "tenant_id": lease.tenant_id(),
+                "job_type": lease.job_type(),
+                "created_at": now_rfc3339(),
+            }),
+        };
+        let queue = self.clone();
+        let link_for_job = link.clone();
+        let (job_type, tenant_id, payload, attempt) =
+            (lease.job_type(), lease.tenant_id(), lease.payload(), lease.attempt);
+        handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            queue
+                .run_record(
+                    record,
+                    Instant::now(),
+                    job_type,
+                    tenant_id,
+                    payload,
+                    Some(&link_for_job),
+                    Some(lease),
+                    attempt,
+                )
+                .await;
+        }));
+    }
+
     pub(crate) async fn drive_redis_worker_until(
         &self,
         state: Arc<AppState>,
@@ -1168,63 +1551,536 @@ impl JobQueue {
         mut stop: watch::Receiver<bool>,
     ) {
         self.bind_state(&state);
-        let (hb_stop_tx, hb_stop_rx) = watch::channel(false);
-        let hb_handle = Self::spawn_heartbeat_task(link, hb_stop_rx);
+        let _ = self.recover_stale_jobs_once(link).await;
 
+        let (hb_stop_tx, hb_stop_rx) = watch::channel(false);
+        let hb_link = link.clone();
+        let q_for_hb = self.clone();
+        let hb_handle = tokio::spawn(async move {
+            let mut rx = hb_stop_rx;
+            loop {
+                if *rx.borrow() {
+                    break;
+                }
+                q_for_hb.renew_active_leases(&hb_link).await;
+                let busy = q_for_hb
+                    .inner
+                    .active_leases
+                    .lock()
+                    .map(|m| !m.is_empty())
+                    .unwrap_or(false);
+                let _ = Self::publish_heartbeat_with_status(&hb_link, busy).await;
+                let interval = jobs_lease::heartbeat_interval_from_env();
+                tokio::select! {
+                    _ = tokio::time::sleep(interval) => {}
+                    _ = rx.changed() => {
+                        if *rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let lua = self.lua_supported(link).await;
         let mut handles: Vec<JoinHandle<()>> = Vec::new();
         loop {
             handles.retain(|h| !h.is_finished());
-            // Finished handles already completed; dropping them here is safe because we
-            // still hold their shared task effects in Redis, and on shutdown we await all.
             if *stop.borrow() {
                 break;
             }
-            let permit_result = tokio::select! {
-                res = self.inner.semaphore.clone().acquire_owned() => res,
-                _ = stop.changed() => break,
-            };
-            let Ok(permit) = permit_result else {
-                break;
-            };
-            if *stop.borrow() {
-                drop(permit);
-                break;
-            }
-            let mut brpop_cmd = redis::cmd("BRPOP");
-            brpop_cmd.arg(REDIS_QUEUE_KEY).arg(1);
-            let pop = link.query_blocking(&brpop_cmd, Duration::from_secs(1));
-            let popped = tokio::select! {
-                res = pop => res,
-                _ = stop.changed() => {
-                    drop(permit);
-                    break;
-                }
-            };
-            match popped {
-                Ok(val) => {
-                    self.dispatch_popped_envelope(link, val, permit, &mut handles)
-                        .await;
-                }
-                Err(err) => {
-                    drop(permit);
-                    tracing::warn!(error = %err, "worker BRPOP failed; backing off");
+            if lua {
+                if let Some(lease) = self.claim_delivery(link).await {
+                    let permit = tokio::select! {
+                        res = self.inner.semaphore.clone().acquire_owned() => res,
+                        _ = stop.changed() => {
+                            let _ = self.requeue_lease_now(link, &lease).await;
+                            break;
+                        }
+                    };
+                    if let Ok(permit) = permit {
+                        self.spawn_leased_job(link, lease, permit, &mut handles).await;
+                    }
+                } else {
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_millis(200)) => {}
                         _ = stop.changed() => break,
                     }
                 }
+            } else {
+                // Non-Lua fallback: permit-before-BRPOP (preserves P1 contract).
+                let permit = tokio::select! {
+                    res = self.inner.semaphore.clone().acquire_owned() => res,
+                    _ = stop.changed() => break,
+                };
+                let permit = match permit {
+                    Ok(p) => p,
+                    Err(_) => break,
+                };
+                if *stop.borrow() {
+                    drop(permit);
+                    break;
+                }
+                let mut brpop_cmd = redis::cmd("BRPOP");
+                brpop_cmd.arg(REDIS_QUEUE_KEY).arg(1);
+                let pop = link.query_blocking(&brpop_cmd, Duration::from_secs(1));
+                let popped = tokio::select! {
+                    res = pop => res,
+                    _ = stop.changed() => {
+                        drop(permit);
+                        break;
+                    }
+                };
+                match popped {
+                    Ok(val) => {
+                        self.dispatch_popped_envelope(link, val, permit, &mut handles)
+                            .await;
+                    }
+                    Err(err) => {
+                        drop(permit);
+                        tracing::warn!(error = %err, "worker BRPOP failed; backing off");
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                            _ = stop.changed() => break,
+                        }
+                    }
+                }
             }
         }
 
-        // Graceful drain: stop pulling immediately, keep heartbeat alive while in-flight
-        // tasks finish, then stop heartbeat and return.
         for handle in handles.drain(..) {
             let _ = handle.await;
         }
-        // Finished handles pruned earlier had `is_finished() == true`, so all in-flight tasks have now been awaited.
         let _ = hb_stop_tx.send(true);
         let _ = hb_handle.await;
+        // Let the heartbeat key expire naturally via its TTL (parity_b2_redis_fake asserts
+        // the key is still observable right after worker exit; TTL=20s bounds staleness).
     }
+
+    async fn requeue_lease_now(&self, link: &RedisLink, lease: &jobs_lease::Lease) -> bool {
+        let rec = json!({
+            "job_id": lease.job_id(),
+            "job_type": lease.job_type(),
+            "tenant_id": lease.tenant_id(),
+            "status": "queued",
+            "progress": 0,
+            "message": "任务已入队，等待执行",
+            "worker_id": Value::Null,
+            "updated_at": now_rfc3339(),
+        });
+        jobs_lease::requeue_envelope_lua(link, &lease.job_id(), &lease.envelope, &rec)
+            .await
+            .is_ok()
+    }
+
+    /// One pass of stale-job recovery over `byrag:jobs:state:*` (`running`/`queued` jobs).
+    ///
+    /// A job is stale when:
+    /// - it is not executing on THIS node (`local_running_ids`),
+    /// - `now - updated_at >= stale_threshold` (`JOB_STALE_AFTER_SECONDS`, default `JOB_LEASE_SECONDS`),
+    /// - its owning worker's heartbeat `byrag:workers:hb:<worker_id>` is missing/expired (or `worker_id` is null for `running`),
+    /// - any recorded lease in `byrag:jobs:leases` has expired (deadline <= now).
+    ///
+    /// Recovery action (idempotent under `SET NX` recovery lock):
+    /// - `attempt < JOB_MAX_ATTEMPTS` (default 3): requeue (`status = queued`, `LPUSH READY`, clear old PENDING/OWNERS/LEASES).
+    /// - `attempt >= JOB_MAX_ATTEMPTS`: mark `failed` (`error = "RuntimeError"`, generic message, `LPUSH DEAD`, `EX 86400`).
+    ///
+    /// Runs one stale-job scan on this
+    /// Redis backend (no-op on local backend). Returns number of jobs recovered.
+    pub async fn recover_stale_jobs(&self) -> usize {
+        if self.inner.forced_local {
+            return 0;
+        }
+        match &self.inner.backend {
+            Backend::Redis { link } => self.recover_stale_jobs_link(link).await,
+            Backend::Local => 0,
+        }
+    }
+
+    /// Explicit startup recovery entry point (runs one immediate scan after ensuring
+    /// startup background recovery is scheduled). Safe to call from server/worker bootstrap.
+    pub async fn run_startup_recovery(&self) -> usize {
+        self.ensure_startup_recovery();
+        self.recover_stale_jobs().await
+    }
+
+    pub(crate) async fn recover_stale_jobs_once(&self, link: &RedisLink) -> usize {
+        self.recover_stale_jobs_link(link).await
+    }
+
+    async fn recover_stale_jobs_link(&self, link: &RedisLink) -> usize {
+        if self.inner.forced_local {
+            return 0;
+        }
+        let stale_after = jobs_lease::stale_after_seconds_from_env();
+        let now_ms = now_epoch_ms();
+        let max_attempts = max_attempts();
+        let mut recovered = 0usize;
+        let mut visited: HashSet<String> = HashSet::new();
+        // Snapshot of job_ids currently in READY (`byrag:jobs:queue`), so a queued job
+        // already waiting in the ready list is NEVER duplicated by recovery.
+        let ready_snapshot: Option<HashSet<String>> = match link
+            .query_timeout(redis::cmd("LRANGE").arg(REDIS_QUEUE_KEY).arg(0).arg(1999), Duration::from_secs(3))
+            .await
+        {
+            Ok(redis::Value::Array(items)) => Some(
+                items
+                    .iter()
+                    .filter_map(redis_string)
+                    .filter_map(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .filter_map(|env| env.get("job_id").and_then(Value::as_str).map(str::to_string))
+                    .collect(),
+            ),
+            _ => None,
+        };
+
+        let state_keys = scan_keys_by_pattern(link, &format!("{REDIS_JOB_PREFIX}*")).await;
+        for key in state_keys {
+            if !key.starts_with(REDIS_JOB_PREFIX) {
+                continue;
+            }
+            let job_id = key[REDIS_JOB_PREFIX.len()..].to_string();
+            if job_id.is_empty() || !visited.insert(job_id.clone()) {
+                continue;
+            }
+            if self
+                .inner
+                .local_running_ids
+                .lock()
+                .map(|s| s.contains(&job_id))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+
+            let raw_state = match link.query(redis::cmd("GET").arg(&key)).await {
+                Ok(v) => redis_string(&v),
+                Err(_) => None,
+            };
+            let Some(rec) = raw_state.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()) else {
+                continue;
+            };
+            let status = rec.get("status").and_then(Value::as_str).unwrap_or("");
+            if !matches!(status, "running" | "queued") {
+                continue;
+            }
+            let worker_id_early = rec
+                .get("worker_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if status == "queued" && worker_id_early.is_empty() {
+                // A `queued` job without a worker_id is only an orphan when it is NOT
+                // already present in `READY` (and not held in PENDING by an expired claim).
+                match &ready_snapshot {
+                    Some(ids) if !ids.contains(&job_id) => {}
+                    _ => continue,
+                }
+            }
+            let updated_ms = rec
+                .get("updated_at")
+                .or_else(|| rec.get("created_at"))
+                .and_then(Value::as_str)
+                .and_then(parse_iso_ms)
+                .unwrap_or(0);
+            let age_ms = now_ms.saturating_sub(updated_ms);
+            if updated_ms > 0 && age_ms < stale_after.saturating_mul(1000) {
+                continue;
+            }
+
+            let worker_id = rec
+                .get("worker_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let worker_alive = if worker_id.is_empty() {
+                false
+            } else {
+                let hb_key = format!("{REDIS_WORKER_HEARTBEAT_PREFIX}{worker_id}");
+                match link.query(redis::cmd("EXISTS").arg(&hb_key)).await {
+                    Ok(redis::Value::Int(n)) => n > 0,
+                    _ => false,
+                }
+            };
+            if worker_alive {
+                continue;
+            }
+
+            if let Some(deadline) = read_lease_deadline_ms(link, &job_id).await {
+                if deadline > now_ms {
+                    continue;
+                }
+            }
+
+            let attempt = read_attempt_count(link, &job_id, &rec).await;
+
+            let lock_key = format!("byrag:jobs:recover-lock:{job_id}");
+            let got_lock = link
+                .query_timeout(
+                    redis::cmd("SET")
+                        .arg(&lock_key)
+                        .arg(node_id())
+                        .arg("NX")
+                        .arg("EX")
+                        .arg(30),
+                    Duration::from_secs(2),
+                )
+                .await
+                .ok()
+                .map(|v| matches!(v, redis::Value::Okay | redis::Value::SimpleString(_)) || redis_string(&v).is_some())
+                .unwrap_or(false);
+            if !got_lock {
+                continue;
+            }
+
+            let still_active = link
+                .query(redis::cmd("GET").arg(&key))
+                .await
+                .ok()
+                .and_then(|v| redis_string(&v))
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| v.get("status").and_then(Value::as_str).map(str::to_string))
+                .map(|s| matches!(s.as_str(), "running" | "queued"))
+                .unwrap_or(false);
+            if !still_active {
+                let _ = link.query(redis::cmd("DEL").arg(&lock_key)).await;
+                continue;
+            }
+
+            let envelope = build_recovery_envelope(&rec, link).await;
+            if attempt < max_attempts {
+                let mut queued = rec.clone();
+                if let Some(obj) = queued.as_object_mut() {
+                    obj.insert("status".into(), Value::String("queued".into()));
+                    obj.insert("progress".into(), json!(0));
+                    obj.insert("worker_id".into(), Value::Null);
+                    obj.insert("error".into(), Value::Null);
+                    obj.insert("updated_at".into(), Value::String(now_rfc3339()));
+                    obj.insert(
+                        "message".into(),
+                        Value::String("Worker heartbeat expired; requeued".into()),
+                    );
+                }
+                if jobs_lease::requeue_envelope_lua(link, &job_id, &envelope, &queued).await.is_ok() {
+                    // Mirror locally so `list_jobs` on the recovering node sees fresh state too.
+                    self.save_local(&queued);
+                    recovered += 1;
+                }
+            } else {
+                let mut failed = rec.clone();
+                if let Some(obj) = failed.as_object_mut() {
+                    obj.insert("status".into(), Value::String("failed".into()));
+                    obj.insert("error".into(), Value::String("RuntimeError".into()));
+                    obj.insert(
+                        "message".into(),
+                        Value::String("任务失败，请检查数据和服务端配置。".into()),
+                    );
+                    obj.insert("attempt".into(), json!(attempt));
+                    obj.insert("updated_at".into(), Value::String(now_rfc3339()));
+                }
+                let payload = serde_json::to_string(&failed).unwrap_or_default();
+                let ok = link
+                    .query_timeout(
+                        redis::cmd("SETEX").arg(&key).arg(JOB_TTL_SECS).arg(&payload),
+                        Duration::from_secs(3),
+                    )
+                    .await
+                    .is_ok();
+                if ok {
+                    jobs_lease::cleanup_delivery_keys(link, &job_id, true).await;
+                    self.save_local(&failed);
+                    recovered += 1;
+                }
+            }
+            let _ = link.query(redis::cmd("DEL").arg(&lock_key)).await;
+        }
+        recovered
+    }
+}
+
+
+fn max_attempts() -> u32 {
+    jobs_lease::max_attempts_from_env()
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Parse Python ISO-8601 UTC timestamps (`2026-12-28T14:31:40.123456+00:00` or `...Z`).
+fn parse_iso_ms(text: &str) -> Option<u64> {
+    use chrono::DateTime;
+    let dt = DateTime::parse_from_rfc3339(text.trim()).ok()?;
+    let ms = dt.timestamp_millis();
+    (ms >= 0).then_some(ms as u64)
+}
+
+/// Python `type(exc).__name__` equivalent for our error variants (no raw exception text).
+fn error_type_name(err: &ApiError) -> &'static str {
+    match err {
+        ApiError::Unprocessable(_) | ApiError::BadRequest(_) | ApiError::UnsupportedMediaType(_) => "ValueError",
+        ApiError::NotFound(_) => "FileNotFoundError",
+        ApiError::ServiceUnavailable(_) => "ModelConfigError",
+        ApiError::TooManyRequests(_) => "JobQueueFullError",
+        _ => "RuntimeError",
+    }
+}
+
+async fn check_corpus_version(state: &Arc<AppState>, tenant_id: &str, payload: &Value) -> bool {
+    let Some(expected) = payload.get("corpus_version").and_then(Value::as_u64) else {
+        return true;
+    };
+    state.corpus_versions.get_async(tenant_id).await == expected
+}
+
+async fn check_corpus_epoch(state: &Arc<AppState>, tenant_id: &str, payload: &Value) -> bool {
+    let Some(expected) = payload.get("corpus_epoch").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Ok(td) = state.tenant_data.tenant_dir(tenant_id) else {
+        return true;
+    };
+    let expected = expected.to_string();
+    blocking(move || Ok(crate::corpus_store::read_epoch(&td) == expected))
+        .await
+        .unwrap_or(true)
+}
+
+async fn cleanup_validated_tmp_dir_for(state: &Arc<AppState>, tenant_id: &str, payload: &Value) {
+    let Some(raw) = payload.get("tmp_dir").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Ok(tenant_dir) = state.tenant_data.tenant_dir(tenant_id) else {
+        return;
+    };
+    // Python `_cleanup_inputs`: remove only `<tenant_dir>/.job_staging/job_*` (not a symlink).
+    let staging_root = match std::fs::canonicalize(tenant_dir.join(".job_staging")) {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let p = Path::new(raw);
+    let Ok(canon) = std::fs::canonicalize(p) else {
+        return;
+    };
+    let is_link = std::fs::symlink_metadata(p).map(|m| m.file_type().is_symlink()).unwrap_or(false);
+    let name_ok = canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.starts_with("job_"))
+        .unwrap_or(false);
+    if canon.parent() == Some(staging_root.as_path()) && !is_link && name_ok {
+        let _ = tokio::fs::remove_dir_all(canon).await;
+    }
+}
+
+async fn scan_keys_by_pattern(link: &RedisLink, pattern: &str) -> Vec<String> {
+    let mut cursor: u64 = 0;
+    let mut keys: Vec<String> = Vec::new();
+    for _ in 0..100 {
+        let mut cmd = redis::cmd("SCAN");
+        cmd.arg(cursor).arg("MATCH").arg(pattern).arg("COUNT").arg(100);
+        let reply = link.query_timeout(&cmd, Duration::from_millis(800)).await;
+        let Ok(redis::Value::Array(parts)) = reply else {
+            return Vec::new();
+        };
+        if parts.len() < 2 {
+            break;
+        }
+        let next_cursor = match &parts[0] {
+            redis::Value::BulkString(bytes) => String::from_utf8_lossy(bytes).trim().parse::<u64>().unwrap_or(0),
+            redis::Value::Int(n) => (*n).max(0) as u64,
+            _ => 0,
+        };
+        if let redis::Value::Array(items) = &parts[1] {
+            for item in items {
+                if let Some(k) = redis_string(item) {
+                    keys.push(k);
+                }
+            }
+        }
+        cursor = next_cursor;
+        if cursor == 0 || keys.len() >= 10_000 {
+            break;
+        }
+    }
+    keys
+}
+
+async fn read_lease_deadline_ms(link: &RedisLink, job_id: &str) -> Option<u64> {
+    // Sorted set ZSCORE (Lua mode)
+    if let Ok(v) = link.query(redis::cmd("ZSCORE").arg(jobs_lease::LEASES).arg(job_id)).await {
+        if let Some(s) = redis_string(&v) {
+            if let Ok(n) = s.parse::<f64>() {
+                return Some(n.max(0.0) as u64);
+            }
+        }
+    }
+    // Non-Lua claim record key
+    if let Ok(v) = link
+        .query(redis::cmd("GET").arg(format!("{}{job_id}", jobs_lease::CLAIM_STATE_PREFIX)))
+        .await
+    {
+        if let Some(s) = redis_string(&v) {
+            if let Ok(json) = serde_json::from_str::<Value>(&s) {
+                if let Some(d) = json.get("deadline_ms").and_then(Value::as_u64) {
+                    return Some(d);
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn read_attempt_count(link: &RedisLink, job_id: &str, rec: &Value) -> u32 {
+    if let Ok(v) = link.query(redis::cmd("HGET").arg(jobs_lease::ATTEMPTS).arg(job_id)).await {
+        if let Some(s) = redis_string(&v) {
+            if let Ok(n) = s.parse::<u32>() {
+                return n.max(1);
+            }
+        }
+    }
+    rec.get("attempt").and_then(Value::as_u64).unwrap_or(1).max(1) as u32
+}
+
+async fn build_recovery_envelope(rec: &Value, link: &RedisLink) -> Value {
+    let job_id = rec.get("job_id").and_then(Value::as_str).unwrap_or_default();
+    let state_key = format!("{REDIS_JOB_PREFIX}{job_id}");
+    // Recover original payload from the last saved record (`payload` or `result`) — for
+    // envelopes that reached PENDING, HGET PENDING <job_id> holds the exact raw envelope.
+    if let Ok(v) = link.query(redis::cmd("HGET").arg(jobs_lease::PENDING).arg(job_id)).await {
+        if let Some(raw) = redis_string(&v) {
+            if let Ok(env) = serde_json::from_str::<Value>(&raw) {
+                if jobs_lease::valid_envelope(&env) {
+                    return env;
+                }
+            }
+        }
+    }
+    if let Ok(v) = link
+        .query(redis::cmd("GET").arg(format!("{}{job_id}", jobs_lease::CLAIM_STATE_PREFIX)))
+        .await
+    {
+        if let Some(raw) = redis_string(&v) {
+            if let Ok(body) = serde_json::from_str::<Value>(&raw) {
+                if let Some(env) = body.get("envelope") {
+                    if jobs_lease::valid_envelope(env) {
+                        return env.clone();
+                    }
+                }
+            }
+        }
+    }
+    let payload = rec.get("payload").cloned().unwrap_or_else(|| json!({}));
+    let _ = state_key;
+    json!({
+        "job_id": job_id,
+        "job_type": rec.get("job_type").and_then(Value::as_str).unwrap_or("build_corpus"),
+        "tenant_id": rec.get("tenant_id").and_then(Value::as_str).unwrap_or_default(),
+        "payload": payload,
+    })
 }
 
 fn clone_redis_link(link: &RedisLink) -> RedisLink {
@@ -1296,6 +2152,7 @@ pub async fn execute_job_payload(
                 }
             };
 
+            // `chunk_sizes` validation (same 422 rules as PR #2).
             let chunk_sizes: Vec<usize> = match payload
                 .get("chunk_sizes")
                 .and_then(Value::as_array)
@@ -1328,6 +2185,8 @@ pub async fn execute_job_payload(
                 .get("use_bm25")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
+            // Merged Python `job_queue.execute_job_payload` always uses server `embedding_params`
+            // and Q2Q on; keep optional `generate_questions` override for Rust callers.
             let generate_questions = payload
                 .get("generate_questions")
                 .and_then(Value::as_bool)
@@ -1350,9 +2209,18 @@ pub async fn execute_job_payload(
             )
             .await;
 
-            // Python `finally:` removes `tmp_dir` — after validation it is provably inside
-            // `<tenant>/.job_staging/job_*`, so removal is safe on both success and failure.
-            cleanup_validated_tmp_dir(&staging_roots, &validated_tmp_dir).await;
+            // Only clean staged files on success or non-retryable input errors: if the job may be
+            // retried, deleting tmp_dir here makes every retry fail with "Staged file is missing" ValueError!
+            let non_retryable_err = matches!(
+                result,
+                Err(ref err) if matches!(
+                    err,
+                    ApiError::Unprocessable(_) | ApiError::BadRequest(_) | ApiError::NotFound(_) | ApiError::ServiceUnavailable(_)
+                )
+            );
+            if result.is_ok() || non_retryable_err {
+                cleanup_validated_tmp_dir(&staging_roots, &validated_tmp_dir).await;
+            }
             result
         }
         "build_graph" => {
@@ -1370,6 +2238,8 @@ pub async fn execute_job_payload(
                 .get("chunk_size")
                 .and_then(Value::as_u64)
                 .unwrap_or(4000) as usize;
+            // Merged Python `job_queue.execute_job_payload` enforces fan-out cap inside execution too.
+            enforce_graph_chunk_limit(state, &text, chunk_size.max(1))?;
             progress(10, "按租户 Ontology 开始抽取知识图谱...").await;
             let gres = (hooks.graph_builder)(
                 Arc::clone(state),
@@ -1379,10 +2249,31 @@ pub async fn execute_job_payload(
                 chunk_size,
             )
             .await?;
-            progress(100, "知识图谱构建完成").await;
-            Ok(graph_outcome_to_value(&gres))
+            let failed_all = gres.status == "failed"
+                || (gres.chunks_processed > 0 && gres.errors.len() >= gres.chunks_processed);
+            if failed_all {
+                return Err(ApiError::upstream("llm", "Graph extraction failed for all chunks."));
+            }
+            progress(
+                100,
+                if !gres.errors.is_empty() {
+                    "部分图谱分块抽取失败"
+                } else {
+                    "知识图谱构建完成"
+                },
+            )
+            .await;
+            let mut value = graph_outcome_to_value(&gres);
+            if gres.status.is_empty() {
+                value["status"] = json!(if gres.errors.is_empty() {
+                    "success"
+                } else {
+                    "partial_success"
+                });
+            }
+            Ok(value)
         }
-        other => Err(ApiError::bad_request(format!(
+        other => Err(ApiError::unprocessable(format!(
             "Unsupported job_type: {other}"
         ))),
     }
@@ -1411,12 +2302,8 @@ async fn run_build_corpus(
     let mut files = Vec::new();
     for path in saved_paths {
         let path_buf = path.clone();
-        let bytes = tokio::fs::read(&path_buf).await.map_err(|err| {
-            let name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("file");
-            ApiError::bad_request(format!("Cannot read staged file {name}: {err}"))
+        let bytes = tokio::fs::read(&path_buf).await.map_err(|_| {
+            ApiError::unprocessable("Staged file is missing or unreadable.".to_string())
         })?;
         let name = path
             .file_name()
@@ -1426,20 +2313,56 @@ async fn run_build_corpus(
         files.push(IngestFile { name, bytes });
     }
     progress(35, "正在提取文本并分块...").await;
-    let vec_result = ingest_files(
+    let ingest_cb: crate::ingest_pipeline::IngestProgressFn = {
+        let progress = progress.clone();
+        Arc::new(move |done: u32, total: u32, label: &str| {
+            let progress = progress.clone();
+            let msg = if label.starts_with("Q2Q") {
+                format!("正在生成 Q2Q 问题与向量 ({done}/{total})...")
+            } else {
+                format!("{label} ({done}/{total})...")
+            };
+            Box::pin(async move {
+                let pct = 35 + ((done.min(total) as f64 / total.max(1) as f64) * 30.0).round() as u32;
+                progress(pct.min(65), &msg).await;
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        })
+    };
+    let vec_result = crate::ingest_pipeline::ingest_files_with_progress(
         state,
         tenant_id,
         files,
-        chunk_sizes,
+        chunk_sizes.clone(),
         use_bm25,
         generate_questions,
+        Some(ingest_cb),
     )
     .await?;
-    progress(65, "向量索引与问题索引已更新").await;
+
+    // Merged Python: vec_result error -> raise RuntimeError("Ingestion pipeline failed.")
+    if let Some(err_str) = vec_result.get("error").and_then(Value::as_str) {
+        if !err_str.is_empty() {
+            return Err(ApiError::upstream("job", "Ingestion pipeline failed."));
+        }
+    }
+
+    progress(65, "向量已写入，正在发布知识库版本。").await;
+    let vec_status = vec_result.get("status").and_then(Value::as_str).unwrap_or("");
+    if vec_status == crate::ingest_pipeline::NO_NEW_QUESTIONS_STATUS {
+        progress(100, "Q2Q 未生成新问题，未提交任何变更").await;
+        return Ok(json!({"status": "no_questions", "corpus": vec_result, "graph": []}));
+    }
+    if vec_status.starts_with("No new documents") || vec_status.starts_with("No new documents were") {
+        progress(100, "构建任务完成").await;
+        return Ok(json!({"status": "success", "corpus": vec_result, "graph": []}));
+    }
 
     let mut graph_summaries: Vec<Value> = Vec::new();
     if also_build_graph {
         progress(70, "向量库构建完成，正在按本体同步抽取知识图谱...").await;
+        // Merged Python uses chunk_size=max(4000, max(chunk_sizes)) for KG extraction.
+        let graph_chunk_size = chunk_sizes.iter().copied().max().unwrap_or(4000).max(4000);
+        let mut graph_texts: Vec<(String, String, String)> = Vec::new();
         for path in saved_paths {
             let path_buf = path.clone();
             let src_name = path
@@ -1453,31 +2376,121 @@ async fn run_build_corpus(
                     Ok(extract_plain_text(&src_for_extract, &bytes).ok())
                 })
                 .await;
-                let Some(text) = text_res? else {
-                    continue;
-                };
-                if text.trim().is_empty() {
-                    continue;
+                if let Some(text) = text_res? {
+                    if !text.trim().is_empty() {
+                        // Published (disambiguated) filename if recorded in corpus result.
+                        let published = vec_result
+                            .get("published_names")
+                            .and_then(|m| m.get(&src_name))
+                            .and_then(Value::as_str)
+                            .unwrap_or(&src_name)
+                            .to_string();
+                        graph_texts.push((src_name, published, text));
+                    }
                 }
+            }
+        }
+
+        // Pre-check fan-out cap per source (`enforce_graph_chunk_limit` -> ValueError -> non-retryable).
+        for (_, _, text) in &graph_texts {
+            let count = crate::graph::ontology_prompt::chunk_text_with_overlap(text, graph_chunk_size, 200).len();
+            let limit = state.config.graph.max_graph_chunks.max(1);
+            if count > limit {
+                return Err(ApiError::unprocessable(format!(
+                    "Graph build would create {count} chunks, exceeding the limit of {limit}. Use a larger chunk_size or shorter text."
+                )));
+            }
+        }
+
+        let file_count = graph_texts.len().max(1);
+        let mut any_failed_chunks = graph_texts.is_empty();
+        for (file_idx, (_, src_name, text)) in graph_texts.into_iter().enumerate() {
+            let completed_files = file_idx;
+            let progress_for_graph = progress.clone();
+            progress(75, "正在处理文档图谱。").await;
+            if is_default_graph_hook(hooks) {
+                let label_name = src_name.clone();
+                let cb: crate::graph::ontology_prompt::GraphChunkProgress = {
+                    let progress = progress_for_graph.clone();
+                    Arc::new(move |done: usize, total: usize| {
+                        let progress = progress.clone();
+                        let label_name = label_name.clone();
+                        Box::pin(async move {
+                            let pct = 70 + (((completed_files as f64 + done as f64 / total.max(1) as f64) / file_count as f64) * 29.0).round() as u32;
+                            progress(pct.min(99), &format!("正在抽取知识图谱 · {label_name} ({done}/{total} 块)...")).await;
+                        }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+                    })
+                };
+                let gres = crate::graph::ontology_prompt::build_ontology_graph_with_progress(
+                    state,
+                    tenant_id,
+                    &text,
+                    &format!("{tenant_id}:{src_name}"),
+                    graph_chunk_size,
+                    Some(cb),
+                )
+                .await?;
+                let failed = gres.errors.len();
+                if failed > 0 {
+                    any_failed_chunks = true;
+                }
+                let status = if gres.errors.is_empty() {
+                    "success"
+                } else if gres.chunks_processed > 0 && failed >= gres.chunks_processed {
+                    "failed"
+                } else {
+                    "partial_success"
+                };
+                graph_summaries.push(json!({
+                    "source": src_name,
+                    "status": status,
+                    "failed_chunks": failed,
+                    "unique_entities": gres.unique_entities,
+                    "unique_relations": gres.unique_relations,
+                    "ontology": format!("{}@{}", gres.ontology_name, gres.ontology_version),
+                }));
+            } else {
                 let gres = (hooks.graph_builder)(
                     Arc::clone(state),
                     tenant_id.to_string(),
                     text,
                     format!("{tenant_id}:{src_name}"),
-                    4000,
+                    graph_chunk_size,
                 )
                 .await?;
+                let failed = gres.errors.len();
+                if failed > 0 {
+                    any_failed_chunks = true;
+                }
+                let status = if gres.errors.is_empty() {
+                    "success"
+                } else if gres.chunks_processed > 0 && failed >= gres.chunks_processed {
+                    "failed"
+                } else {
+                    "partial_success"
+                };
                 graph_summaries.push(json!({
                     "source": src_name,
+                    "status": status,
+                    "failed_chunks": failed,
                     "unique_entities": gres.unique_entities,
                     "unique_relations": gres.unique_relations,
                     "ontology": format!("{}@{}", gres.ontology_name, gres.ontology_version),
                 }));
             }
         }
+
+        if graph_summaries.is_empty() || any_failed_chunks {
+            progress(100, "向量索引已更新，部分或全部图谱抽取失败，请检查生成模型。").await;
+            return Ok(json!({
+                "status": "partial_success",
+                "corpus": vec_result,
+                "graph": graph_summaries,
+            }));
+        }
     }
     progress(100, "构建任务完成").await;
-    Ok(json!({ "corpus": vec_result, "graph": graph_summaries }))
+    Ok(json!({ "status": "success", "corpus": vec_result, "graph": graph_summaries }))
 }
 
 /// Server-resolved `vectorizer_params` matching Python `api.py::resolve_vectorizer_params()`.
@@ -1511,7 +2524,7 @@ pub fn server_vectorizer_params(state: &AppState) -> Value {
             "api_key": key,
             "api_base": endpoint,
             "api_version": env_non_empty("AZURE_OPENAI_API_VERSION")
-                .unwrap_or_else(|| "2023-05-15".to_string()),
+                .unwrap_or_else(|| "2024-10-21".to_string()),
             "embedding_model": env_non_empty("AZURE_OPENAI_EMBEDDING_MODEL")
                 .unwrap_or_else(|| "text-embedding-ada-002".to_string()),
         });
@@ -2166,8 +3179,13 @@ pub async fn run_worker_from_env() -> anyhow::Result<()> {
             state_ref: OnceCell::new(),
             hooks: Mutex::new(JobExecutorHooks::default()),
             forced_local: false,
+            require_redis_no_url: false,
             redis_healthy: std::sync::atomic::AtomicBool::new(true),
             local_only_ids: Mutex::new(LocalOnlyTracker::default()),
+            lua_mode: AtomicU8::new(0),
+            active_leases: Mutex::new(HashMap::new()),
+            local_running_ids: Mutex::new(HashSet::new()),
+            recovery_started: AtomicBool::new(false),
         }),
     };
     queue.bind_state(&state);
@@ -2488,8 +3506,13 @@ mod tests {
                 state_ref: OnceCell::new(),
                 hooks: Mutex::new(JobExecutorHooks::default()),
                 forced_local: false,
+                require_redis_no_url: false,
                 redis_healthy: std::sync::atomic::AtomicBool::new(false),
                 local_only_ids: Mutex::new(LocalOnlyTracker::default()),
+                lua_mode: AtomicU8::new(0),
+                active_leases: Mutex::new(HashMap::new()),
+                local_running_ids: Mutex::new(HashSet::new()),
+                recovery_started: AtomicBool::new(false),
             }),
         };
         let link = RedisLink::new(

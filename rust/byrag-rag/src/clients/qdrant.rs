@@ -592,6 +592,46 @@ impl QdrantClient {
         }
         Ok(())
     }
+
+    /// `true` when `GET /collections` answers 2xx (best-effort health probe).
+    pub async fn health(&self) -> bool {
+        let Ok(base) = self.base_url() else { return false };
+        let url = join_url(base, "collections");
+        match self.send(reqwest::Method::GET, &url, None).await {
+            Ok((status, _)) => status.is_success(),
+            Err(_) => false,
+        }
+    }
+
+    /// Exact tenant-scoped point count for a collection (`POST .../points/count`).
+    ///
+    /// Returns `0` when the collection does not exist (404), matching
+    /// `vector_store.QdrantVectorStore.counts`. Always includes `tenant_id` filter.
+    pub async fn count_tenant_points(&self, collection: &str, tenant_id: &str) -> ApiResult<u64> {
+        validate_tenant_id(tenant_id)?;
+        let url = join_url(&self.collection_url(collection)?, "points/count");
+        let payload = json!({ "filter": tenant_filter(tenant_id, Vec::new()), "exact": true });
+        let (status, body) = self.send(reqwest::Method::POST, &url, Some(&payload)).await?;
+        if status.as_u16() == 404 {
+            return Ok(0);
+        }
+        if !status.is_success() {
+            return Err(ApiError::upstream(
+                "qdrant",
+                format!("count returned HTTP {status}: {}", body_snippet(&body.to_string())),
+            ));
+        }
+        Ok(body.get("result").and_then(|r| r.get("count")).and_then(Value::as_u64).unwrap_or(0))
+    }
+
+    /// Delete all points of `tenant_id` across both collections (`vector_store.delete_tenant`).
+    pub async fn delete_tenant(&self, tenant_id: &str) -> ApiResult<()> {
+        validate_tenant_id(tenant_id)?;
+        for collection in [self.documents_collection(), self.questions_collection()] {
+            self.delete_by_filter(collection, tenant_id, &json!({})).await?;
+        }
+        Ok(())
+    }
 }
 
 /// The tenant every rendered point belongs to (all points of one call share it).

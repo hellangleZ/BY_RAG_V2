@@ -1,29 +1,34 @@
 //! Ontology-guided knowledge graph construction (shared by `/graph/build`, URL ingest and jobs).
 //!
-//! Runs ontology-guided LLM extraction per chunk (bounded concurrency, `json_object`
-//! mode, `max_tokens=4000`, `temperature=0.2`), normalizes entities and relations via
-//! [`crate::ontology::Ontology::validate_and_normalize`], materializes missing
-//! relation-endpoint entities (so they are explicitly written with the default type),
-//! and upserts each non-empty chunk to Neo4j in one transaction scoped by `tenant_id`.
+//! Port of `graph_builder.py` (`origin/feat/fastapi-interface` `cf5edef`):
+//! - ontology-guided LLM extraction per chunk (bounded concurrency, `json_object` mode,
+//!   no `max_output_tokens` cap on extraction requests (reasoning models generate freely to natural completion), `temperature=0.2`, up to 1 contextual retry on failure);
+//! - noise / generic-alias filtering via `Ontology::validate_and_normalize_canonical_rels`;
+//! - evidence-preserving upsert via `graph_store::write_chunk` (`ByragGraph` revision + undo
+//!   invalidation committed atomically with each chunk);
+//! - optional guarded post-build entity resolution (`dedup::BuildResolutionSettings`);
+//! - `build_ontology_graph_with_progress` per-chunk completion callback preserved.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{self, StreamExt};
-use serde_json::{json, Value};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use crate::clients::llm::{CompletionOptions, Message};
 use crate::error::{ApiError, ApiResult};
-use crate::graph::neo4j::Statement;
-use crate::ontology::{
-    load_tenant_ontology, parse_json_object, NormalizedEntity, NormalizedRelation, Ontology,
-};
+use crate::graph::graph_store;
+use crate::ontology::{load_tenant_ontology, parse_json_object, NormalizedEntity, NormalizedRelation, Ontology};
 use crate::state::AppState;
 use crate::util::validate_tenant_id;
 
 /// Longest text accepted by graph text builds, in characters.
 pub const MAX_ONTOLOGY_BUILD_TEXT_CHARS: usize = 200_000;
-/// Hard cap on chunk count for a single build (a 200k-char input with chunk_size 100 stays below this).
+/// Hard cap on chunk count for a single build.
 pub const MAX_ONTOLOGY_BUILD_CHUNKS: usize = 2_500;
 /// Overlap characters used by Python `GraphBuilder` and `enforce_graph_chunk_limit`.
 pub const GRAPH_CHUNK_OVERLAP: usize = 200;
@@ -31,12 +36,13 @@ pub const GRAPH_CHUNK_OVERLAP: usize = 200;
 pub const PER_CHUNK_WARNING_LIMIT: usize = 10;
 /// Total warnings cap per build (Python `result.ontology_warnings[:50]`).
 pub const TOTAL_WARNING_LIMIT: usize = 50;
+/// Per-chunk extraction retries (`max_retries: int = 1` in `extract_from_chunk`).
+pub const EXTRACTION_MAX_RETRIES: usize = 1;
 
 const SENTENCE_SEPARATORS: [&str; 8] =
     ["\n\n", "。", "！", "？", "\n", ". ", "! ", "? "];
 
 /// Mirror of Python `_SECTION_BOUNDARY_RE` (`\n(?=\s*(?:...))`), matching without lookahead.
-/// Python `re` `\s` additionally includes U+001C..=U+001F (Rust regex `\s` omits them).
 fn section_boundary_re() -> &'static regex::Regex {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
@@ -53,11 +59,14 @@ fn py_strip(text: &str) -> &str {
     text.trim_matches(is_py_whitespace)
 }
 
+fn char_byte_indices(text: &str) -> Vec<usize> {
+    text.char_indices().map(|(index, _)| index).collect()
+}
+
 /// Split `text` like `data_loader.chunk_text` with an explicit `overlap` (mirrors Python).
 ///
-/// Differs from `crate::chunking::chunk_text` (default overlap `min(size/10, 200)`) because
-/// Python `GraphBuilder` and PR #2 `enforce_graph_chunk_limit` pass `overlap=200`
-/// (clamped to `0..=chunk_size/2`) for both counting and extraction.
+/// Preserves the exact chunk count and boundaries used by `enforce_graph_chunk_limit`
+/// and existing fan-out tests.
 pub fn chunk_text_with_overlap(text: &str, chunk_size: usize, overlap: usize) -> Vec<String> {
     if chunk_size == 0 || py_strip(text).is_empty() {
         return Vec::new();
@@ -66,7 +75,7 @@ pub fn chunk_text_with_overlap(text: &str, chunk_size: usize, overlap: usize) ->
         return vec![py_strip(text).to_string()];
     }
     let overlap = overlap.min(chunk_size / 2);
-    let char_indices: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
+    let char_indices = char_byte_indices(text);
     let char_to_byte =
         |chars: usize| -> usize { char_indices.get(chars).copied().unwrap_or(text.len()) };
     let char_len = char_indices.len();
@@ -84,7 +93,8 @@ pub fn chunk_text_with_overlap(text: &str, chunk_size: usize, overlap: usize) ->
             let mut snapped = false;
 
             for (index, _) in window.match_indices('\n').rev() {
-                let pos_chars = char_indices.partition_point(|offset| *offset < window_start + index);
+                let pos_chars =
+                    char_indices.partition_point(|offset| *offset < window_start + index);
                 if pos_chars <= start + half {
                     continue;
                 }
@@ -120,6 +130,30 @@ pub fn chunk_text_with_overlap(text: &str, chunk_size: usize, overlap: usize) ->
         start = if next > start { next } else { end };
     }
     chunks
+}
+
+/// Contextual header for a chunk (section heading + source label, mirroring `data_loader.py`).
+fn contextualize_chunk(chunk: &str, source: &str, full_text: &str) -> String {
+    let trimmed = chunk.trim_start();
+    let first_line = trimmed.split('\n').next().unwrap_or("").trim();
+    let short_section: Option<&str> = if first_line.is_empty() || first_line.chars().count() > 60 {
+        None
+    } else if first_line.starts_with('#')
+        || first_line.starts_with("第")
+        || first_line.starts_with("Chapter")
+        || first_line.starts_with("Section")
+    {
+        Some(first_line)
+    } else {
+        let _ = full_text;
+        None
+    };
+    let label = source.rsplit(':').next().unwrap_or(source);
+    match short_section {
+        Some(sec) => format!("[{label} | {sec}]\n{chunk}"),
+        None if !label.is_empty() => format!("[{label}]\n{chunk}"),
+        None => chunk.to_string(),
+    }
 }
 
 /// Effective graph fan-out chunk cap: `min(GRAPH_BUILD_MAX_CHUNKS, MAX_GRAPH_CHUNKS)` clamped to `1..=2500`.
@@ -180,118 +214,17 @@ pub struct OntologyGraphBuildOutcome {
     pub errors: Vec<String>,
 }
 
-fn entity_upsert_statement(
-    entities: &[NormalizedEntity],
-    source: &str,
-    ont_tag: &str,
-) -> Statement {
-    let rows: Vec<Value> = entities
-        .iter()
-        .map(|entity| {
-            let attributes_json = if entity.attributes.is_empty() {
-                String::new()
-            } else {
-                serde_json::to_string(&entity.attributes).unwrap_or_default()
-            };
-            json!({
-                "name": entity.name,
-                "type": entity.entity_type,
-                "description": entity.description,
-                "aliases": entity.aliases,
-                "attributes_json": attributes_json,
-            })
-        })
-        .collect();
-    Statement::new(
-        "UNWIND $entities AS ent
-         MERGE (e:Entity {tenant_id: $tenant_id, name: ent.name})
-         ON CREATE SET
-           e.type = ent.type,
-           e.description = ent.description,
-           e.aliases = ent.aliases,
-           e.attributes_json = ent.attributes_json,
-           e.source = $source,
-           e.sources = [$source],
-           e.ontology = $ont_tag,
-           e.created_at = datetime()
-         ON MATCH SET
-           e.type = COALESCE(ent.type, e.type),
-           e.description = CASE
-             WHEN e.description IS NULL OR e.description = '' THEN ent.description
-             ELSE e.description END,
-           e.aliases = reduce(acc = COALESCE(e.aliases, []), a IN ent.aliases |
-             CASE WHEN a IN acc THEN acc ELSE acc + a END),
-           e.attributes_json = CASE
-             WHEN (e.attributes_json IS NULL OR e.attributes_json = '') AND ent.attributes_json <> ''
-             THEN ent.attributes_json
-             ELSE COALESCE(e.attributes_json, '') END,
-           e.sources = CASE
-             WHEN $source IN COALESCE(e.sources, []) THEN COALESCE(e.sources, [$source])
-             ELSE COALESCE(e.sources, []) + $source END,
-           e.ontology = $ont_tag",
-        json!({
-            "entities": rows,
-            "source": source,
-            "ont_tag": ont_tag,
-        }),
-    )
-}
-
-fn relation_upsert_statement(
-    relations: &[NormalizedRelation],
-    source: &str,
-    ont_tag: &str,
-) -> Statement {
-    let rows: Vec<Value> = relations
-        .iter()
-        .map(|relation| {
-            json!({
-                "source": relation.source,
-                "target": relation.target,
-                "relation": relation.relation,
-                "description": relation.description,
-                "confidence": relation.confidence,
-            })
-        })
-        .collect();
-    Statement::new(
-        "UNWIND $relations AS rel
-         MERGE (a:Entity {tenant_id: $tenant_id, name: rel.source})
-         ON CREATE SET a.type = 'Concept', a.description = '', a.aliases = [], a.source = $source, a.sources = [$source], a.ontology = $ont_tag, a.created_at = datetime()
-         MERGE (b:Entity {tenant_id: $tenant_id, name: rel.target})
-         ON CREATE SET b.type = 'Concept', b.description = '', b.aliases = [], b.source = $source, b.sources = [$source], b.ontology = $ont_tag, b.created_at = datetime()
-         MERGE (a)-[r:RELATES {tenant_id: $tenant_id, type: rel.relation}]->(b)
-         ON CREATE SET
-           r.description = rel.description,
-           r.confidence = rel.confidence,
-           r.source = $source,
-           r.ontology = $ont_tag,
-           r.created_at = datetime()
-         ON MATCH SET
-           r.confidence = CASE
-             WHEN rel.confidence > COALESCE(r.confidence, 0.0) THEN rel.confidence
-             ELSE COALESCE(r.confidence, rel.confidence) END,
-           r.description = CASE
-             WHEN r.description IS NULL OR r.description = '' THEN rel.description
-             ELSE r.description END",
-        json!({
-            "relations": rows,
-            "source": source,
-            "ont_tag": ont_tag,
-        }),
-    )
-}
-
-/// Upsert normalized entities and relations in a single Neo4j transaction, scoped by `tenant_id`.
+/// Upsert normalized entities and relations via `graph_store.write_chunk` in one transaction.
 ///
-/// Returns `(written_entities, written_relations)` following Python `_write_to_neo4j`.
+/// Kept as a public helper for callers/tests (`migrate.rs` uses it for legacy import).
+/// Uses chunk index 0 when chunk-specific indexing is not tracked by the caller.
 pub async fn write_normalized_to_neo4j(
     state: &AppState,
     tenant_id: &str,
     source: &str,
     ontology: &Ontology,
     entities: &[NormalizedEntity],
-    relations: &[NormalizedRelation],
+    relations: &[crate::ontology::NormalizedRelation],
 ) -> ApiResult<(usize, usize)> {
     validate_tenant_id(tenant_id)?;
     if entities.is_empty() && relations.is_empty() {
@@ -303,15 +236,40 @@ pub async fn write_normalized_to_neo4j(
         ));
     }
     let ont_tag = format!("{}:{}", ontology.name, ontology.version);
-    let mut statements = Vec::with_capacity(2);
-    if !entities.is_empty() {
-        statements.push(entity_upsert_statement(entities, source, &ont_tag));
+    graph_store::write_chunk(
+        state,
+        tenant_id,
+        source,
+        0,
+        entities,
+        relations,
+        &ont_tag,
+        "",
+    )
+    .await
+    .map_err(crate::error::ApiError::from)
+}
+
+static SCHEMA_READY: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+/// Ensure `ByragGraph` uniqueness constraint and entity indexes once per process.
+pub async fn ensure_graph_schema(client: &crate::graph::neo4j::Neo4jClient) {
+    let cache = SCHEMA_READY.get_or_init(|| std::sync::Mutex::new(HashSet::new()));
+    let key = format!("{client:p}");
+    {
+        if let Ok(guard) = cache.lock() {
+            if guard.contains(&key) {
+                return;
+            }
+        }
     }
-    if !relations.is_empty() {
-        statements.push(relation_upsert_statement(relations, source, &ont_tag));
+    let stmts = graph_store::graph_schema_statements();
+    if client.run(&stmts).await.is_ok() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(key);
+        }
     }
-    state.neo4j.run_for_tenant(tenant_id, &statements).await?;
-    Ok((entities.len(), relations.len()))
 }
 
 /// Parse an LLM chunk response into a JSON object (fences and surrounding prose tolerated).
@@ -332,14 +290,20 @@ fn parse_chunk_json(raw: &str) -> Result<Value, ()> {
 }
 
 /// Append stub entities (default type, e.g. `Concept`) for relation endpoints not in `entities`.
+///
+/// Mirrors `graph_store.write_chunk` `implicit=True` facts for relation-only endpoints
+/// while skipping noise / 1-char / generic alias names.
 pub fn add_missing_endpoint_entities(
     entities: &mut Vec<NormalizedEntity>,
-    relations: &[NormalizedRelation],
+    relations: &[crate::ontology::NormalizedRelation],
     default_entity_type: &str,
 ) {
     let mut known: HashSet<String> = entities.iter().map(|entity| entity.name.clone()).collect();
     for relation in relations {
         for name in [&relation.source, &relation.target] {
+            if crate::ontology::is_noise_entity_name(name) || name.chars().count() == 1 {
+                continue;
+            }
             if known.insert(name.clone()) {
                 entities.push(NormalizedEntity {
                     name: name.clone(),
@@ -360,15 +324,71 @@ struct ChunkOutcome {
     error: Option<String>,
 }
 
-/// Run ontology-guided extraction + normalization + Neo4j upsert for `text` under `tenant_id`.
-///
-/// `source` is stored as the entity `source`/`sources` tag (callers pass `<tenant_id>:<name>` for full files).
+async fn extract_chunk_once(
+    state: &AppState,
+    ontology: &Ontology,
+    prompt: &str,
+    chunk_index: usize,
+    options: &CompletionOptions,
+    timeout_dur: Duration,
+) -> std::result::Result<(Vec<NormalizedEntity>, Vec<NormalizedRelation>, Vec<String>), String> {
+    let completion = tokio::time::timeout(
+        timeout_dur,
+        state.llm.complete(&[Message::user(prompt)], options),
+    )
+    .await
+    .map_err(|_| format!("Chunk {chunk_index}: extraction failed (Timeout)."))?
+    .map_err(|err| {
+        tracing::warn!(chunk = chunk_index, error = %err, "graph extraction llm.complete failed");
+        format!("Chunk {chunk_index}: extraction failed (LlmError).")
+    })?;
+
+    let value = parse_chunk_json(&completion.text)
+        .map_err(|_| format!("Chunk {chunk_index}: extraction failed (JsonDecodeError)."))?;
+    let raw_entities: Vec<Value> = value
+        .get("entities")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let raw_relations: Vec<Value> = value
+        .get("relations")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let (entities, relations, warnings) =
+        ontology.validate_and_normalize_canonical_rels(&raw_entities, &raw_relations);
+    Ok((entities, relations, warnings))
+}
+
+fn sha256_hex(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Run ontology-guided extraction + normalization + evidence upsert for `text` under `tenant_id`.
 pub async fn build_ontology_graph(
     state: &AppState,
     tenant_id: &str,
     text: &str,
     source: &str,
     chunk_size: usize,
+) -> ApiResult<OntologyGraphBuildOutcome> {
+    build_ontology_graph_with_progress(state, tenant_id, text, source, chunk_size, None).await
+}
+
+/// Per-chunk completion callback `(done_chunks, total_chunks)` for live progress reporting.
+pub type GraphChunkProgress = Arc<
+    dyn Fn(usize, usize) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+/// Like [`build_ontology_graph`], invoking `on_progress` after each chunk finishes (including Neo4j write).
+pub async fn build_ontology_graph_with_progress(
+    state: &AppState,
+    tenant_id: &str,
+    text: &str,
+    source: &str,
+    chunk_size: usize,
+    on_progress: Option<GraphChunkProgress>,
 ) -> ApiResult<OntologyGraphBuildOutcome> {
     validate_tenant_id(tenant_id)?;
     let start = Instant::now();
@@ -380,13 +400,11 @@ pub async fn build_ontology_graph(
             "text must be at most {MAX_ONTOLOGY_BUILD_TEXT_CHARS} characters"
         )));
     }
-    // Internal callers (jobs, URL ingest) may pass 0 for "default"; HTTP routes validate 422 first.
     let chunk_size = if chunk_size == 0 {
         state.config.graph.build_chunk_size.clamp(100, 50_000)
     } else {
         chunk_size
     };
-    // PR #2 fan-out cap: enforce before any Neo4j/LLM work (mirrors enforce_graph_chunk_cap).
     enforce_graph_chunk_limit(state, text, chunk_size)?;
     if !state.neo4j.is_configured() {
         return Err(ApiError::unavailable(
@@ -418,94 +436,115 @@ pub async fn build_ontology_graph(
     }
 
     let options = CompletionOptions {
-        max_tokens: 4000,
+        // No application output token cap for graph extraction (reasoning models need full budget);
+        // the overall timeout (LLM_TIMEOUT, default 1200s) still bounds wall-clock time.
+        max_tokens: 0,
         temperature: 0.2,
         json_object: true,
     };
     let concurrency = state.config.graph.build_concurrency.max(1);
     let chunk_timeout = state.llm.timeout().max(Duration::from_secs(1));
 
-    let ontology = std::sync::Arc::new(ontology);
-    let indexed_results: Vec<(usize, ChunkOutcome)> = stream::iter(
-        chunks
-            .into_iter()
-            .enumerate()
-            .map(|(index, chunk)| {
-                let prompt = ontology.build_extraction_prompt(&chunk);
-                let options = options.clone();
-                let ontology = std::sync::Arc::clone(&ontology);
-                async move {
-                    let outcome = match tokio::time::timeout(
-                        chunk_timeout,
-                        state.llm.complete(&[Message::user(prompt)], &options),
-                    )
-                    .await
-                    {
-                        Ok(Ok(completion)) => match parse_chunk_json(&completion.text) {
-                            Ok(value) => {
-                                let raw_entities: Vec<Value> = value
-                                    .get("entities")
-                                    .and_then(Value::as_array)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                let raw_relations: Vec<Value> = value
-                                    .get("relations")
-                                    .and_then(Value::as_array)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                let (mut entities, relations, warnings) =
-                                    ontology.validate_and_normalize_canonical_rels(
-                                        &raw_entities,
-                                        &raw_relations,
-                                    );
-                                add_missing_endpoint_entities(
-                                    &mut entities,
-                                    &relations,
-                                    &ontology.default_entity_type(),
-                                );
-                                ChunkOutcome {
-                                    entities,
-                                    relations,
-                                    warnings,
-                                    error: None,
+    let ontology_base = Arc::new(ontology);
+    let source_version = Arc::new(sha256_hex(text));
+    let total_chunks = chunks.len();
+    let done_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let source_arc = Arc::new(source.to_string());
+    let text_arc = Arc::new(text.to_string());
+
+    let on_progress_arc = on_progress.map(Arc::new);
+    let ontology = Arc::clone(&ontology_base);
+    let chunk_stream = stream::iter(chunks.into_iter().enumerate().map(move |(index, chunk)| {
+        let ontology = Arc::clone(&ontology);
+        let options = options.clone();
+        let on_progress = on_progress_arc.clone();
+        let done_counter = Arc::clone(&done_counter);
+        let ontology_outer = Arc::clone(&ontology);
+        let ontology = ontology_outer;
+        let source_version = Arc::clone(&source_version);
+        let source_arc = Arc::clone(&source_arc);
+        let text_arc = Arc::clone(&text_arc);
+        let contextual = contextualize_chunk(&chunk, &source_arc, &text_arc);
+        let prompt = ontology.build_extraction_prompt(&contextual);
+        async move {
+            let mut last_error: Option<String> = None;
+            for attempt in 0..=EXTRACTION_MAX_RETRIES {
+                match extract_chunk_once(state, &ontology, &prompt, index, &options, chunk_timeout).await {
+                    Ok((mut entities, relations, warnings)) => {
+                        add_missing_endpoint_entities(
+                            &mut entities,
+                            &relations,
+                            &ontology.default_entity_type(),
+                        );
+                        // Persist inside the worker as chunks complete so per-chunk progress reflects durable writes.
+                        if !entities.is_empty() || !relations.is_empty() {
+                            let ont_tag = format!("{}:{}", ontology.name, ontology.version);
+                            match graph_store::write_chunk(
+                                state,
+                                tenant_id,
+                                &source_arc,
+                                index,
+                                &entities,
+                                &relations,
+                                &ont_tag,
+                                &source_version,
+                            )
+                            .await
+                            {
+                                Ok(_) => {}
+                                Err(err) => {
+                                    tracing::warn!(chunk = index, error = %err, "graph chunk write failed");
+                                    last_error = Some(format!("chunk {index}: graph write failed"));
+                                    if attempt < EXTRACTION_MAX_RETRIES {
+                                        tokio::time::sleep(Duration::from_millis(200)).await;
+                                        continue;
+                                    }
                                 }
-                            }
-                            Err(()) => {
-                                tracing::warn!(chunk = index, "graph extraction response was not valid JSON");
-                                ChunkOutcome {
-                                    entities: Vec::new(),
-                                    relations: Vec::new(),
-                                    warnings: Vec::new(),
-                                    error: Some(format!("chunk {index}: JSON parse error in extraction response")),
-                                }
-                            }
-                        },
-                        Ok(Err(error)) => {
-                            tracing::warn!(chunk = index, error = %error, "graph extraction LLM call failed");
-                            ChunkOutcome {
-                                entities: Vec::new(),
-                                relations: Vec::new(),
-                                warnings: Vec::new(),
-                                error: Some(format!("chunk {index}: extraction error (LLM call failed)")),
                             }
                         }
-                        Err(_) => ChunkOutcome {
-                            entities: Vec::new(),
-                            relations: Vec::new(),
-                            warnings: Vec::new(),
-                            error: Some(format!("chunk {index}: extraction timed out")),
-                        },
-                    };
-                    (index, outcome)
+                        let outcome = ChunkOutcome {
+                            entities,
+                            relations,
+                            warnings,
+                            error: None,
+                        };
+                        if let Some(cb) = &on_progress {
+                            let done = done_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                            cb(done, total_chunks).await;
+                        }
+                        return (index, outcome);
+                    }
+                    Err(msg) => {
+                        last_error = Some(msg);
+                        if attempt < EXTRACTION_MAX_RETRIES {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                        }
+                    }
                 }
-            }),
-    )
-    .buffer_unordered(concurrency)
-    .collect()
-    .await;
+            }
+            let err_text = last_error.unwrap_or_else(|| format!("Chunk {index}: extraction failed (Error)."));
+            tracing::warn!(chunk = index, error = %err_text, "graph extraction failed after retries");
+            let outcome = ChunkOutcome {
+                entities: Vec::new(),
+                relations: Vec::new(),
+                warnings: Vec::new(),
+                error: Some(err_text),
+            };
+            if let Some(cb) = &on_progress {
+                let done = done_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                cb(done, total_chunks).await;
+            }
+            (index, outcome)
+        }
+    }))
+    .buffer_unordered(concurrency);
 
-    let mut ordered: Vec<(usize, ChunkOutcome)> = indexed_results;
-    ordered.sort_by_key(|(index, _)| *index);
+    let mut ordered: Vec<(usize, ChunkOutcome)> = Vec::with_capacity(total_chunks);
+    let mut stream = std::pin::pin!(chunk_stream);
+    while let Some((index, chunk)) = futures_util::StreamExt::next(&mut stream).await {
+        ordered.push((index, chunk));
+    }
+    ordered.sort_by_key(|(idx, _)| *idx);
 
     let mut total_entities = 0usize;
     let mut total_relations = 0usize;
@@ -520,19 +559,6 @@ pub async fn build_ontology_graph(
             errors.push(error.clone());
         }
         ontology_warnings.extend(chunk.warnings.iter().take(PER_CHUNK_WARNING_LIMIT).cloned());
-
-        if !chunk.entities.is_empty() || !chunk.relations.is_empty() {
-            write_normalized_to_neo4j(
-                state,
-                tenant_id,
-                source,
-                &ontology,
-                &chunk.entities,
-                &chunk.relations,
-            )
-            .await?;
-        }
-
         total_entities += chunk.entities.len();
         total_relations += chunk.relations.len();
         for entity in &chunk.entities {
@@ -551,9 +577,18 @@ pub async fn build_ontology_graph(
 
     let status = if errors.is_empty() {
         "success"
+    } else if errors.len() >= chunks_processed {
+        "failed"
     } else {
         "partial_success"
     };
+
+    // Opt-in guarded post-build entity resolution (off by default, matching `cf5edef` review policy).
+    let settings = crate::graph::dedup::BuildResolutionSettings::from_env();
+    if settings.enabled {
+        let _ = crate::graph::dedup::run_post_build_resolution(state, tenant_id, settings).await;
+    }
+
     Ok(OntologyGraphBuildOutcome {
         status: status.to_string(),
         total_entities,
@@ -562,8 +597,8 @@ pub async fn build_ontology_graph(
         unique_relations: unique_relations.len(),
         chunks_processed,
         duration_seconds: round3(start.elapsed().as_secs_f64()),
-        ontology_name: ontology.name.clone(),
-        ontology_version: ontology.version.clone(),
+        ontology_name: ontology_base.name.clone(),
+        ontology_version: ontology_base.version.clone(),
         ontology_warnings,
         errors,
     })
@@ -579,19 +614,19 @@ mod tests {
 
     #[test]
     fn stubs_fill_missing_endpoints_in_order() {
-        let relations = vec![NormalizedRelation {
-            source: "A".to_string(),
-            target: "B".to_string(),
-            relation: "R".to_string(),
+        let relations = vec![crate::ontology::NormalizedRelation {
+            source: "Alice".to_string(),
+            target: "Bob".to_string(),
+            relation: "KNOWS".to_string(),
             description: String::new(),
             confidence: 0.85,
         }];
         let mut entities = Vec::new();
         add_missing_endpoint_entities(&mut entities, &relations, "Concept");
         assert_eq!(entities.len(), 2);
-        assert_eq!(entities[0].name, "A");
+        assert_eq!(entities[0].name, "Alice");
         assert_eq!(entities[0].entity_type, "Concept");
-        assert_eq!(entities[1].name, "B");
+        assert_eq!(entities[1].name, "Bob");
     }
 
     #[test]
@@ -638,7 +673,6 @@ mod tests {
             53,
             "200k chars at size 4000 overlap 200 yields 53 chunks"
         );
-        // overlap=200 is clamped to chunk_size // 2 = 50 for chunk_size=100.
         let text = "x".repeat(500);
         assert_eq!(
             chunk_text_with_overlap(&text, 100, 200).len(),

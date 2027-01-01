@@ -1176,7 +1176,8 @@ async fn dedup_scan_online_offline_and_params() {
 
 #[tokio::test]
 async fn dedup_confirm_decision_llm_and_similarity_fallbacks() {
-    // 1. Decision API configured and answering yes/no.
+    // cf5edef `confirm_duplicate_with_llm`: LLM (if configured) -> Decision -> _inconclusive.
+    // 1. LLM configured and returning a valid verdict short-circuits Decision.
     let app = TestApp::start(Options {
         decision: true,
         ..Options::default()
@@ -1185,7 +1186,11 @@ async fn dedup_confirm_decision_llm_and_similarity_fallbacks() {
     let (_, token) = user_token(&app, "confirm_decision").await;
     app.mock.always(
         "decide",
-        decision_reply(json!({"same_entity": {"choice": "yes", "confidence": 0.987654}})),
+        decision_reply(json!({"same_entity": {"choice": "no", "confidence": 0.987654}})),
+    );
+    app.mock.always(
+        "llm.responses",
+        responses_reply("{\"are_duplicates\":true,\"confidence\":0.91,\"reasoning\":\"同一人物\",\"suggested_name\":\"田小娥\"}"),
     );
     let e1 =
         json!({"name": "田小娥", "type": "Character", "aliases": ["小娥"], "description": "女主"});
@@ -1199,76 +1204,74 @@ async fn dedup_confirm_decision_llm_and_similarity_fallbacks() {
         .await;
     assert_eq!(status, StatusCode::OK, "{verdict}");
     assert_eq!(verdict["are_duplicates"], true);
-    assert_eq!(verdict["confidence"], 0.9877);
-    assert_eq!(verdict["suggested_name"], "田小娥");
-    assert!(verdict["reasoning"].as_str().unwrap().contains("Nemotron"));
-    assert!(verdict["reasoning"].as_str().unwrap().contains("42ms"));
-    assert_eq!(
-        app.mock.count("llm.responses"),
-        0,
-        "Decision verdict short-circuits LLM"
-    );
+    assert_eq!(verdict["confidence"], 0.91);
+    assert_eq!(verdict["reasoning"], "同一人物");
+    assert_eq!(app.mock.count("decide"), 0, "valid LLM verdict short-circuits Decision");
 
-    // Missing fields -> 422.
+    // Missing fields -> 422 before LLM call.
     let (status, _) = app
         .post("/graph/dedup/confirm", Some(&token), json!({"entity1": e1}))
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
-    // 2. Decision fails/unconfigured -> LLM fallback.
-    let app_llm = TestApp::start(Options {
-        decision: true,
-        ..Options::default()
-    })
-    .await;
-    let (_, token_llm) = user_token(&app_llm, "confirm_llm").await;
-    app_llm
-        .mock
-        .always("decide", Reply::json(500, json!({"error": "boom"})));
-    app_llm.mock.always(
+    // 2. Invalid LLM verdict falls back to Decision (with 0.55 margin and no raw aliases).
+    app.mock.always(
         "llm.responses",
-        responses_reply("{\"are_duplicates\":true,\"confidence\":0.93,\"reasoning\":\"同一人物\",\"suggested_name\":\"田小娥\"}"),
+        responses_reply("{\"are_duplicates\":\"yes\",\"confidence\":1.0}"),
     );
-    let (status, verdict_llm) = app_llm
+    app.mock.always(
+        "decide",
+        decision_reply(json!({"same_entity": {"choice": "yes", "confidence": 0.987654}})),
+    );
+    let (status, v_dec) = app
         .post(
             "/graph/dedup/confirm",
-            Some(&token_llm),
+            Some(&token),
             json!({"entity1": e1, "entity2": e2}),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{verdict_llm}");
-    assert_eq!(verdict_llm["are_duplicates"], true);
-    assert_eq!(verdict_llm["confidence"], 0.93);
-    assert_eq!(verdict_llm["reasoning"], "同一人物");
-    assert_eq!(verdict_llm["suggested_name"], "田小娥");
+    assert_eq!(status, StatusCode::OK, "{v_dec}");
+    assert_eq!(v_dec["are_duplicates"], true);
+    assert_eq!(v_dec["confidence"], 0.9877);
+    assert_eq!(v_dec["suggested_name"], "田小娥");
+    assert!(v_dec.get("skip").is_none(), "{v_dec}");
+    // State text omits polluted raw aliases.
+    let decide_req = app.mock.last("decide").unwrap();
+    assert!(!decide_req.body["state"].as_str().unwrap_or_default().contains("aliases"), "{decide_req:?}");
 
-    // LLM call failure -> similarity fallback (HTTP 200).
-    app_llm.mock.always(
-        "llm.responses",
-        Reply::json(500, json!({"error": "overload"})),
-    );
-    let (status, verdict_fail) = app_llm
+    // 3. Decision fails/unconfigured AND LLM unavailable -> abstain (`skip: true`).
+    app.mock.always("decide", Reply::json(500, json!({"error": "boom"})));
+    app.mock.always("llm.responses", Reply::json(500, json!({"error": "overload"})));
+    let (status, abstain) = app
         .post(
             "/graph/dedup/confirm",
-            Some(&token_llm),
+            Some(&token),
             json!({"entity1": e1, "entity2": e2}),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(verdict_fail["are_duplicates"], true); // score 0.98 >= 0.92
-    assert_eq!(
-        verdict_fail["confidence"],
-        (0.98_f64 * 0.85 * 1000.0).round() / 1000.0
+    assert_eq!(abstain["skip"], true, "{abstain}");
+    assert_eq!(abstain["are_duplicates"], false);
+    assert_eq!(abstain["confidence"], json!(0.0));
+
+    // Low-margin Decision "yes" (0.27 < 0.55) must NOT confirm duplicate.
+    app.mock.always(
+        "decide",
+        decision_reply(json!({"same_entity": {"choice": "yes", "confidence": 0.27}})),
     );
-    assert!(verdict_fail["reasoning"]
-        .as_str()
-        .unwrap()
-        .contains("回退至相似度判断"));
+    let (_, low_margin) = app
+        .post(
+            "/graph/dedup/confirm",
+            Some(&token),
+            json!({"entity1": e1, "entity2": e2}),
+        )
+        .await;
+    assert_eq!(low_margin["are_duplicates"], false, "{low_margin}");
 }
 
 #[tokio::test]
 async fn dedup_confirm_similarity_when_llm_and_decision_unconfigured() {
-    // Build AppState without LLM and without decision.
+    // Neither LLM nor Decision configured -> Python `_inconclusive` abstention (`skip: true`).
     let base = TestApp::start(Options::default()).await;
     let dir_path = base.dir.path().to_path_buf();
     let config = byrag_rag::Config::from_lookup(|key| match key {
@@ -1289,13 +1292,9 @@ async fn dedup_confirm_similarity_when_llm_and_decision_unconfigured() {
         .issue_token(&user.username, &user.tenant_id)
         .unwrap();
 
-    for (e1, e2, expected) in [
-        (
-            json!({"name": "OpenAI Inc."}),
-            json!({"name": "openai inc"}),
-            true,
-        ),
-        (json!({"name": "国民"}), json!({"name": "国民革命"}), false),
+    for (e1, e2) in [
+        (json!({"name": "OpenAI Inc."}), json!({"name": "openai inc"})),
+        (json!({"name": "国民"}), json!({"name": "国民革命"})),
     ] {
         let body = json!({"entity1": e1, "entity2": e2}).to_string();
         let req = axum::http::Request::builder()
@@ -1314,8 +1313,9 @@ async fn dedup_confirm_similarity_when_llm_and_decision_unconfigured() {
             .unwrap()
             .to_bytes();
         let value: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(value["are_duplicates"], expected);
-        assert!(value["reasoning"].as_str().unwrap().contains("未配置"));
+        assert_eq!(value["skip"], json!(true), "{value}");
+        assert_eq!(value["are_duplicates"], json!(false));
+        assert_eq!(value["confidence"], json!(0.0));
     }
 }
 
@@ -1740,19 +1740,20 @@ async fn cross_tenant_user_input_cannot_spoof_tenant_id_and_errors_are_sanitized
     let (tenant_a, token_a) = user_token(&app, "tenant_owner_a").await;
 
     // Query param `tenant_id` is ignored on reads; body `tenant_id` on build is
-    // ignored like Python Pydantic (`extra='ignore'`) and NEVER used in Cypher.
+    // rejected by merged baseline `GraphBuildRequest` (`extra="forbid"`) -> 422 before any LLM/Neo4j call.
     app.mock.always(
         "llm.responses",
         responses_reply("{\"entities\":[{\"name\":\"Alice\",\"type\":\"Person\"}],\"relations\":[]}"),
     );
-    let (status, response) = app
+    let (spoof_status, _) = app
         .post(
             "/graph/build",
             Some(&token_a),
             json!({"text": "hello", "tenant_id": "victim"}),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(spoof_status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(app.mock.count("llm.responses"), 0, "spoofed body rejected before LLM fan-out");
 
     app.mock.always(
         "neo4j.search",

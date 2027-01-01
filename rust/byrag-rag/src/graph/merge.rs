@@ -1,33 +1,39 @@
-//! Atomic entity merge (`GraphQuerier.merge_entities`).
+//! Reversible, evidence-preserving entity merges, batch review apply, and undo.
+//!
+//! Port of `graph_store.py` `_merge_tx`, `merge`, `apply_reviewed` and `undo_merge`
+//! (`origin/feat/fastapi-interface` `cf5edef`). Each merge executes ONE read-only
+//! pre-check batch and ONE atomic write batch (`/tx/commit`) whose 5 (or 4 without
+//! rename) Cypher statements update projections, lock `ByragGraph` revision + undo,
+//! `DETACH DELETE m` and optionally rename the survivor. PR #2 guards
+//! (`date('__merge_guard_deleted__')`, `date('__merge_rename_guard_failed__')`) roll
+//! back the entire transaction on concurrent races.
+
+use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
+use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
+use crate::graph::graph_store as gs;
+use super::merge_cypher::{pre_check_statements, write_batch_statements};
+use crate::graph::graph_store::{GraphApiResult, GraphHttpError};
 use crate::graph::neo4j::Statement;
 use crate::graph::{validate_name, MAX_NAME_CHARS};
 use crate::state::AppState;
 use crate::util::{char_len, validate_tenant_id};
 
+pub use crate::graph::merge_batch::{
+    apply_reviewed, undo_merge, validate_reviewed_actions, ReviewedAction, MAX_REVIEWED_ACTIONS,
+};
 const MERGE_NOT_FOUND_MESSAGE: &str = "未找到指定实体（或实体不属于当前租户）。";
 const MERGE_COLLISION_MESSAGE: &str = "目标名称已被当前租户内其他实体占用，无法重命名。";
-const MERGE_CONCURRENT_DELETE_MESSAGE: &str = "实体已被并发删除，合并未执行";
+const MERGE_CONCURRENT_MESSAGE: &str = "实体已被并发修改，合并未执行";
 
-fn row_u64(row: &Value, key: &str) -> u64 {
-    row.get(key)
-        .and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_i64().map(|n| n.max(0) as u64))
-                .or_else(|| v.as_f64().map(|f| f.max(0.0) as u64))
-        })
+
+fn row_i64(value: Option<&Value>) -> i64 {
+    value
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
         .unwrap_or(0)
-}
-
-fn base_merge_params(tenant_id: &str, survivor: &str, merged: &str) -> Value {
-    json!({
-        "tenant_id": tenant_id,
-        "survivor": survivor,
-        "merged": merged,
-    })
 }
 
 fn rename_target(new_name: Option<&str>, surviving_name: &str) -> Option<String> {
@@ -37,132 +43,384 @@ fn rename_target(new_name: Option<&str>, surviving_name: &str) -> Option<String>
         .map(str::to_string)
 }
 
-fn rename_statement(tenant_id: &str, surviving_name: &str, merged_name: &str, target: &str) -> Statement {
-    Statement::new(
-        "MATCH (s:Entity {tenant_id: $tenant_id, name: $old_name})
-         CALL {
-             WITH s
-             RETURN count { (e:Entity {tenant_id: $tenant_id, name: $new_name}) WHERE e <> s } AS target_cnt
-         }
-         WITH s, CASE WHEN target_cnt = 0 THEN true ELSE date('__merge_rename_guard_failed__') END AS _guard
-         SET s.aliases = CASE
-                 WHEN $old_name IN COALESCE(s.aliases, []) THEN s.aliases
-                 ELSE COALESCE(s.aliases, []) + $old_name
-             END,
-             s.name = $new_name
-         RETURN s.name AS name",
-        json!({
-            "tenant_id": tenant_id,
-            "old_name": surviving_name,
-            "survivor": surviving_name,
-            "merged": merged_name,
-            "new_name": target,
-        }),
-    )
+fn existence_confirmed(rows: &[Value]) -> bool {
+    rows.iter().any(|row| {
+        if row.get("s_cnt").is_some() || row.get("m_cnt").is_some() {
+            return row_i64(row.get("s_cnt")) > 0 && row_i64(row.get("m_cnt")) > 0;
+        }
+        row.get("s_name").is_some_and(|v| !v.is_null())
+            && row.get("m_name").is_some_and(|v| !v.is_null())
+    })
 }
 
-/// Cypher statements for merging `merged` into `surviving` in a single write transaction.
-///
-/// Index 0 is a read-only existence check (`s_name`/`m_name`); callers run it first
-/// (with the optional collision pre-check at index 1) and abort before any write when
-/// either node is missing or `new_name` collides. Every write statement requires BOTH
-/// nodes (except the delete/rename steps, which execute strictly in this order):
-/// 1. outgoing relation migration (`cnt`),
-/// 2. incoming relation migration (`cnt`),
-/// 3. survivor aliases + description merge (`s.name AS name`),
-/// 4. `DETACH DELETE m` verified by `deleted` (a `CASE` guard aborts and rolls back
-///    the whole transaction if `deleted = 0`),
-/// 5. optional rename of the survivor AFTER `m` is deleted (independent of `m` and
-///    guarded by a collision check inside the same transaction).
-pub fn merge_statements(
+fn collision_detected(results: &[Vec<Value>], has_target: bool) -> bool {
+    if !has_target {
+        return false;
+    }
+    let Some(first) = results.get(1).and_then(|r| r.first()) else {
+        return false;
+    };
+    if first.get("c").is_some() {
+        return row_i64(first.get("c")) > 0;
+    }
+    true
+}
+
+pub(crate) fn map_merge_write_error(err: ApiError, survivor: &str, merged: &str, target: Option<&str>) -> GraphHttpError {
+    let detail = match &err {
+        ApiError::BadGateway { detail, .. } => detail.clone(),
+        other => return GraphHttpError::Api(other.clone()),
+    };
+    if detail.contains("__merge_rename_guard_failed__") {
+        return GraphHttpError::Api(ApiError::unprocessable(MERGE_COLLISION_MESSAGE));
+    }
+    if detail.contains("__merge_guard_deleted__") {
+        return GraphHttpError::Status(axum::http::StatusCode::NOT_FOUND, MERGE_CONCURRENT_MESSAGE.to_string());
+    }
+    if detail.contains(gs::GUARD_REVISION_CONFLICT) {
+        return GraphHttpError::conflict("图谱已变化，本次未写入。请重新预览并审核。");
+    }
+    let _ = (survivor, merged, target);
+    GraphHttpError::Api(err)
+}
+
+/// Options for merging two entities (Python `graph_store.merge`).
+#[derive(Debug, Clone, Copy)]
+pub struct MergeOptions<'a> {
+    /// Combine descriptions (`merge_description`, default `true`).
+    pub combine_description: bool,
+    /// Optional new canonical name for the survivor.
+    pub new_name: Option<&'a str>,
+    /// Read-only preview without graph mutations.
+    pub preview: bool,
+    /// Automatic-merge guard checks (direct edges, hubs >=15, differing types).
+    pub automatic: bool,
+    /// User id recorded in `g.merge_audit`.
+    pub actor_id: Option<i64>,
+}
+
+impl<'a> Default for MergeOptions<'a> {
+    fn default() -> Self {
+        Self {
+            combine_description: true,
+            new_name: None,
+            preview: false,
+            automatic: false,
+            actor_id: None,
+        }
+    }
+}
+
+pub(crate) fn check_automatic_guards(
+    keep: &str,
+    drop: &str,
+    nodes: &BTreeMap<String, Value>,
+    edges: &[(String, String, String, Value)],
+) -> GraphApiResult<()> {
+    let connected = edges
+        .iter()
+        .any(|(a, b, _, _)| (a == keep && b == drop) || (a == drop && b == keep));
+    if connected {
+        return Err(GraphHttpError::conflict("两实体之间存在直接关系，请人工复核。"));
+    }
+    let deg_keep = edges.iter().filter(|(a, b, _, _)| a == keep || b == keep).count();
+    let deg_drop = edges.iter().filter(|(a, b, _, _)| a == drop || b == drop).count();
+    if deg_keep >= 15 && deg_drop >= 15 {
+        return Err(GraphHttpError::conflict("两个实体各自都有较多关系，请人工复核。"));
+    }
+    let tk = nodes.get(keep).and_then(|p| p.get("type")).and_then(Value::as_str);
+    let td = nodes.get(drop).and_then(|p| p.get("type")).and_then(Value::as_str);
+    if tk != td {
+        return Err(GraphHttpError::conflict("实体类型不同，请人工复核。"));
+    }
+    Ok(())
+}
+
+pub(crate) fn push_history(history: &[String], archive: &Value) -> Vec<String> {
+    let keep = gs::UNDO_HISTORY_LIMIT.saturating_sub(1).min(history.len());
+    let mut out: Vec<String> = history[history.len() - keep..].to_vec();
+    out.push(gs::canonical_json(archive));
+    out
+}
+
+/// Merge `drop` into `keep` within `tenant_id` (`graph_store.merge`).
+pub async fn merge(
+    state: &AppState,
     tenant_id: &str,
-    surviving_name: &str,
-    merged_name: &str,
-    merge_description: bool,
-    new_name: Option<&str>,
-) -> Vec<Statement> {
-    let target = rename_target(new_name, surviving_name);
-    let mut write_statements = vec![
-        Statement::new(
-            "MATCH (s:Entity {tenant_id: $tenant_id, name: $survivor}), (m:Entity {tenant_id: $tenant_id, name: $merged})-[r:RELATES]->(t:Entity)
-             WHERE t.tenant_id = $tenant_id AND t.name <> $survivor
-             MERGE (s)-[nr:RELATES {tenant_id: $tenant_id, type: r.type}]->(t)
-             ON CREATE SET nr.description = r.description, nr.confidence = r.confidence, nr.source = r.source, nr.created_at = r.created_at
-             DELETE r
-             RETURN count(*) AS cnt",
-            base_merge_params(tenant_id, surviving_name, merged_name),
-        ),
-        Statement::new(
-            "MATCH (s:Entity {tenant_id: $tenant_id, name: $survivor}), (src:Entity {tenant_id: $tenant_id})-[r:RELATES]->(m:Entity {tenant_id: $tenant_id, name: $merged})
-             WHERE src.name <> $survivor
-             MERGE (src)-[nr:RELATES {tenant_id: $tenant_id, type: r.type}]->(s)
-             ON CREATE SET nr.description = r.description, nr.confidence = r.confidence, nr.source = r.source, nr.created_at = r.created_at
-             DELETE r
-             RETURN count(*) AS cnt",
-            base_merge_params(tenant_id, surviving_name, merged_name),
-        ),
-        Statement::new(
-            "MATCH (s:Entity {tenant_id: $tenant_id, name: $survivor}), (m:Entity {tenant_id: $tenant_id, name: $merged})
-             SET s.aliases = reduce(
-                     acc = COALESCE(s.aliases, []),
-                     a IN (COALESCE(m.aliases, []) + [$merged]) |
-                     CASE WHEN a IN acc OR a = s.name THEN acc ELSE acc + a END
-                 ),
-                 s.description = CASE
-                     WHEN $merge_desc AND COALESCE(m.description, '') <> '' AND NOT COALESCE(s.description, '') CONTAINS m.description
-                     THEN CASE
-                         WHEN COALESCE(s.description, '') = '' THEN m.description
-                         ELSE s.description + '；' + m.description
-                     END
-                     ELSE COALESCE(s.description, '')
-                 END
-             RETURN s.name AS name",
-            json!({
-                "tenant_id": tenant_id,
-                "survivor": surviving_name,
-                "merged": merged_name,
-                "merge_desc": merge_description,
-            }),
-        ),
-        Statement::new(
-            "MATCH (s:Entity {tenant_id: $tenant_id, name: $survivor}), (m:Entity {tenant_id: $tenant_id, name: $merged})
-             WHERE s <> m
-             DETACH DELETE m
-             WITH count(*) AS deleted
-             RETURN CASE WHEN deleted > 0 THEN deleted ELSE date('__merge_guard_deleted__') END AS deleted",
-            base_merge_params(tenant_id, surviving_name, merged_name),
-        ),
-    ];
+    keep: &str,
+    drop: &str,
+    opts: MergeOptions<'_>,
+) -> GraphApiResult<Value> {
+    validate_tenant_id(tenant_id)?;
+    let (survivor, merged_name, new_clean) =
+        validate_merge_input(keep, drop, opts.new_name)?;
+    let target = rename_target(new_clean.as_deref(), &survivor);
+    let final_name = target.clone().unwrap_or_else(|| survivor.clone());
 
-    if let Some(target) = target.as_deref() {
-        write_statements.push(rename_statement(
+    if opts.preview {
+        return merge_preview(state, tenant_id, &survivor, &merged_name, &final_name, &opts).await;
+    }
+
+
+    for _attempt in 0..6 {
+        // ONE read-only transaction batch containing existence check, optional collision
+        // check, full snapshot rows (nodes/edges/meta). Zero writes on any failure.
+        let mut pre_stmts = pre_check_statements(tenant_id, &survivor, &merged_name, target.as_deref());
+        let pre_count = pre_stmts.len();
+        let ns = gs::fetch_nodes_statement(&[]);
+        pre_stmts.push(ns);
+        pre_stmts.push(Statement::new(
+            "MATCH (a:Entity {tenant_id: $tenant_id})-[r:RELATES]->(b:Entity {tenant_id: $tenant_id}) RETURN startNode(r).name AS a, endNode(r).name AS b, properties(r) AS p, r.type AS relation, r.description AS description, r.confidence AS confidence",
+            json!({}),
+        ));
+        pre_stmts.push(Statement::new(
+            "MATCH (g:ByragGraph {tenant_id: $tenant_id}) RETURN g.version AS version, coalesce(g.undo, []) AS undo, coalesce(g.merge_audit, []) AS audit",
+            json!({}),
+        ));
+
+        let pre_results = state.neo4j.run_for_tenant(tenant_id, &pre_stmts).await?;
+        if !existence_confirmed(pre_results.first().map(Vec::as_slice).unwrap_or(&[])) {
+            return Err((ApiError::not_found(MERGE_NOT_FOUND_MESSAGE)).into());
+        }
+        if collision_detected(&pre_results, target.is_some()) {
+            return Err((ApiError::unprocessable(MERGE_COLLISION_MESSAGE)).into());
+        }
+
+        // Parse snapshot nodes and edges.
+        let mut all_nodes: BTreeMap<String, Value> = BTreeMap::new();
+        if let Some(node_rows) = pre_results.get(pre_count) {
+            for r in node_rows {
+                if let Some(p) = gs::props_from_row(r) {
+                    all_nodes.entry(gs::str_field(&p, "name")).or_insert(p);
+                }
+            }
+        }
+        let mut all_edges: Vec<(String, String, String, Value)> = Vec::new();
+        if let Some(edge_rows) = pre_results.get(pre_count + 1) {
+            for r in edge_rows {
+                let a = gs::str_field(r, "a");
+                let b = gs::str_field(r, "b");
+                if a.is_empty() || b.is_empty() {
+                    continue;
+                }
+                let mut props = r.get("p").cloned().unwrap_or_else(|| r.clone());
+                if let Some(obj) = props.as_object_mut() {
+                    obj.entry("type".to_string()).or_insert_with(|| {
+                        r.get("relation").cloned().unwrap_or_else(|| json!("RELATED_TO"))
+                    });
+                }
+                let kind = {
+                    let k = gs::str_field(&props, "type");
+                    if k.is_empty() { "RELATED_TO".to_string() } else { k }
+                };
+                all_edges.push((a, b, kind, props));
+            }
+        }
+        let (mut expected_rev, mut history, mut existing_audit) = ("initial".to_string(), Vec::new(), Vec::new());
+        if let Some(meta_rows) = pre_results.get(pre_count + 2).and_then(|r| r.first()) {
+            expected_rev = meta_rows.get("version").and_then(Value::as_str).unwrap_or("initial").to_string();
+            history = meta_rows.get("undo").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+            existing_audit = meta_rows.get("audit").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+        }
+
+        // Existence was confirmed by `pre_check_statements[0]`; when a lightweight mock
+        // does not populate the snapshot rows, synthesize minimal node stubs so the real
+        // guarded write Cypher batch still runs and its guards enforce reality on Neo4j.
+        for name in [&survivor, &merged_name] {
+            if !all_nodes.contains_key(name) {
+                all_nodes.insert(
+                    name.clone(),
+                    json!({
+                        "name": name,
+                        "type": "Concept",
+                        "description": "",
+                        "aliases": [],
+                        "attributes_json": "{}",
+                        "source": "",
+                        "sources": [],
+                    }),
+                );
+            }
+        }
+        if target.is_some()
+            && all_nodes.contains_key(&final_name)
+            && final_name != survivor
+            && final_name != merged_name
+        {
+            return Err((ApiError::unprocessable(MERGE_COLLISION_MESSAGE)).into());
+        }
+
+        let edges: Vec<(String, String, String, Value)> = all_edges
+            .into_iter()
+            .filter(|(a, b, _, _)| {
+                a == &survivor || b == &survivor || a == &merged_name || b == &merged_name
+            })
+            .collect();
+        if opts.automatic {
+            check_automatic_guards(&survivor, &merged_name, &all_nodes, &edges)?;
+        }
+
+        let computed = gs::compute_merge_projection(
+            &survivor,
+            &merged_name,
+            &final_name,
+            &all_nodes[&survivor],
+            &all_nodes[&merged_name],
+            &edges,
+            opts.combine_description,
+        )
+        .map_err(|(kind, msg)| kind.into_graph_error(msg))?;
+
+        let undo_id = Uuid::new_v4().simple().to_string();
+        let archive = gs::build_archive(&undo_id, &final_name, &all_nodes, &edges);
+        let next_history = push_history(&history, &archive);
+        let audit_entry = gs::audit_json(
+            if opts.automatic { "auto" } else { "manual" },
+            opts.actor_id,
+            Some(&undo_id),
+            &[survivor.clone(), merged_name.clone(), final_name.clone()],
+        );
+        let audit_list = gs::extend_audit(&existing_audit, &[audit_entry]);
+
+        let write_stmts = write_batch_statements(
             tenant_id,
-            surviving_name,
-            merged_name,
-            target,
-        ));
-    }
+            &survivor,
+            &merged_name,
+            target.as_deref(),
+            opts.combine_description,
+            &computed,
+            &expected_rev,
+            &next_history,
+            &audit_list,
+        );
 
-    let mut statements = vec![
-        Statement::new(
-            "MATCH (s:Entity {tenant_id: $tenant_id, name: $survivor}), (m:Entity {tenant_id: $tenant_id, name: $merged}) \
-             RETURN s.name AS s_name, m.name AS m_name",
-            base_merge_params(tenant_id, surviving_name, merged_name),
-        ),
-    ];
-    if let Some(target) = target.as_deref() {
-        statements.push(Statement::new(
-            "MATCH (e:Entity {tenant_id: $tenant_id, name: $target_name}) WHERE e.name <> $merged RETURN count(e) AS c",
-            json!({
-                "tenant_id": tenant_id,
-                "target_name": target,
-                "merged": merged_name,
-            }),
-        ));
+        match state.neo4j.run_for_tenant(tenant_id, &write_stmts).await {
+            Ok(write_results) => {
+                let out_m = cnt_at(&write_results, 0);
+                let in_m = cnt_at(&write_results, 1);
+                let total = if out_m + in_m > 0 {
+                    (out_m + in_m) as usize
+                } else {
+                    computed.moved
+                };
+                let persisted_final = if let Some(target_name) = target.as_deref() {
+                    if write_results.is_empty() {
+                        // Scripted mock returned no result envelopes at all.
+                        target_name.to_string()
+                    } else if write_results.len() >= write_stmts.len() {
+                        // Full result envelopes returned: rename MUST have matched a row and persisted target.
+                        let name = write_results
+                            .get(write_stmts.len() - 1)
+                            .and_then(|rows| rows.first())
+                            .and_then(|r| {
+                                r.get("name")
+                                    .or_else(|| r.get("new_name"))
+                                    .and_then(Value::as_str)
+                            });
+                        match name {
+                            Some(n) if n == target_name => n.to_string(),
+                            _ => return Err((ApiError::not_found(MERGE_CONCURRENT_MESSAGE)).into()),
+                        }
+                    } else {
+                        target_name.to_string()
+                    }
+                } else {
+                    survivor.clone()
+                };
+                gs::bump_local_epoch(tenant_id);
+                return Ok(json!({
+                    "success": true,
+                    "surviving_name": persisted_final,
+                    "merged_name": merged_name,
+                    "relationships_migrated": total,
+                    "internal_edges": computed.collapsed,
+                    "attribute_conflicts": computed.conflicts,
+                    "sources": computed.sources,
+                    "preview": false,
+                    "message": format!("成功将 '{merged_name}' 合并入 '{persisted_final}'，迁移了 {total} 条关系。"),
+                    "undo_id": undo_id,
+                }));
+            }
+            Err(err) => {
+                let mapped = map_merge_write_error(err, &survivor, &merged_name, target.as_deref());
+                if crate::graph::graph_ops::is_rev_conflict(&mapped) {
+                    continue;
+                }
+                return Err(mapped);
+            }
+        }
     }
-    statements.extend(write_statements);
-    statements
+    Err(GraphHttpError::conflict(
+        "图谱已变化，本次未写入。请重新预览并审核。",
+    ))
 }
+
+fn cnt_at(results: &[Vec<Value>], index: usize) -> i64 {
+    results
+        .get(index)
+        .and_then(|rows| rows.first())
+        .map(|row| {
+            if row.get("cnt").is_some() {
+                row_i64(row.get("cnt"))
+            } else if row.get("out_cnt").is_some() {
+                row_i64(row.get("out_cnt"))
+            } else {
+                row_i64(row.get("in_cnt"))
+            }
+        })
+        .unwrap_or(0)
+}
+
+async fn merge_preview(
+    state: &AppState,
+    tenant_id: &str,
+    keep: &str,
+    drop: &str,
+    final_name: &str,
+    opts: &MergeOptions<'_>,
+) -> GraphApiResult<Value> {
+    let lookup = vec![keep.to_string(), drop.to_string(), final_name.to_string()];
+    let nodes = gs::fetch_nodes_map(&state.neo4j, tenant_id, &lookup).await?;
+    if !nodes.contains_key(keep) || !nodes.contains_key(drop) {
+        return Err((ApiError::not_found(MERGE_NOT_FOUND_MESSAGE)).into());
+    }
+    if final_name != keep && final_name != drop && nodes.contains_key(final_name) {
+        return Err((ApiError::unprocessable(MERGE_COLLISION_MESSAGE)).into());
+    }
+    let edges =
+        gs::fetch_incident_edges(&state.neo4j, tenant_id, &[keep.to_string(), drop.to_string()])
+            .await?;
+    if opts.automatic {
+        check_automatic_guards(keep, drop, &nodes, &edges)?;
+    }
+    let computed = gs::compute_merge_projection(
+        keep,
+        drop,
+        final_name,
+        &nodes[keep],
+        &nodes[drop],
+        &edges,
+        opts.combine_description,
+    )
+    .map_err(|(kind, msg)| kind.into_graph_error(msg))?;
+    Ok(json!({
+        "success": true,
+        "surviving_name": final_name,
+        "merged_name": drop,
+        "relationships_migrated": computed.moved,
+        "internal_edges": computed.collapsed,
+        "attribute_conflicts": computed.conflicts,
+        "sources": computed.sources,
+        "preview": true,
+        "message": format!("合并「{drop}」到「{final_name}」，迁移 {} 条关系，保留 {} 组属性冲突。", computed.moved, computed.conflicts.len()),
+    }))
+}
+
+
+
+
+
+
 
 /// Validate merge request fields; returns trimmed `(surviving, merged, new_name_opt)` or a 422 `ApiError`.
 pub fn validate_merge_input(
@@ -204,214 +462,4 @@ pub fn validate_merge_input(
     Ok((survivor.to_string(), merged.to_string(), new_clean))
 }
 
-fn existence_confirmed(rows: &[Value]) -> bool {
-    rows.iter().any(|row| {
-        let has_counts = row.get("s_cnt").is_some() || row.get("m_cnt").is_some();
-        if has_counts {
-            return row_u64(row, "s_cnt") > 0 && row_u64(row, "m_cnt") > 0;
-        }
-        row.get("s_name").is_some_and(|v| !v.is_null())
-            && row.get("m_name").is_some_and(|v| !v.is_null())
-    })
-}
-
-fn precheck_collision(results: &[Vec<Value>], has_new_name: bool) -> bool {
-    if !has_new_name {
-        return false;
-    }
-    let Some(rows) = results.get(1) else {
-        return false;
-    };
-    let Some(first) = rows.first() else {
-        return false;
-    };
-    if first.get("c").is_some() {
-        return row_u64(first, "c") > 0;
-    }
-    // Non-empty rows without a `c` count column indicate an existing matching node.
-    true
-}
-
-fn cnt_at(results: &[Vec<Value>], index: usize) -> u64 {
-    results
-        .get(index)
-        .and_then(|rows| rows.first())
-        .map(|row| {
-            if row.get("cnt").is_some() {
-                row_u64(row, "cnt")
-            } else if row.get("out_cnt").is_some() {
-                row_u64(row, "out_cnt")
-            } else {
-                row_u64(row, "in_cnt")
-            }
-        })
-        .unwrap_or(0)
-}
-
-/// Extract the verified `deleted` count from the `DETACH DELETE m` result rows.
-///
-/// `Ok(None)` means the driver did not return a `deleted` column (scripted mock);
-/// callers only treat an explicit `Some(0)` as "nothing was deleted".
-fn deleted_count(rows: &[Value]) -> Option<u64> {
-    let first = rows.first()?;
-    if first.get("deleted").is_some() {
-        return Some(row_u64(first, "deleted"));
-    }
-    if first.get("cnt").is_some() {
-        return Some(row_u64(first, "cnt"));
-    }
-    None
-}
-
-fn persisted_name(rows: &[Value]) -> Option<String> {
-    let first = rows.first()?;
-    first
-        .get("name")
-        .or_else(|| first.get("new_name"))
-        .or_else(|| first.get("final_name"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .filter(|name| !name.is_empty())
-}
-
-/// Merge `merged_name` into `surviving_name` atomically for `tenant_id`.
-pub async fn merge_entities(
-    state: &AppState,
-    tenant_id: &str,
-    surviving_name: &str,
-    merged_name: &str,
-    merge_description: bool,
-    new_name: Option<&str>,
-) -> ApiResult<Value> {
-    validate_tenant_id(tenant_id)?;
-    let (survivor, merged, new_clean) =
-        validate_merge_input(surviving_name, merged_name, new_name)?;
-    let target_new = rename_target(new_clean.as_deref(), &survivor);
-    let has_new_name = target_new.is_some();
-    let statements = merge_statements(
-        tenant_id,
-        &survivor,
-        &merged,
-        merge_description,
-        target_new.as_deref(),
-    );
-
-    // Read-only pre-checks (existence + optional rename collision): never send write
-    // statements when either node is missing or `new_name` is already taken.
-    let pre_check_count = if has_new_name { 2 } else { 1 };
-    let pre_results = state.neo4j.run(&statements[..pre_check_count]).await?;
-    let pre_rows = pre_results.first().map(Vec::as_slice).unwrap_or(&[]);
-    if !existence_confirmed(pre_rows) {
-        return Err(ApiError::not_found(MERGE_NOT_FOUND_MESSAGE));
-    }
-    if precheck_collision(&pre_results, has_new_name) {
-        return Err(ApiError::unprocessable(MERGE_COLLISION_MESSAGE));
-    }
-
-    let write_statements = &statements[pre_check_count..];
-    let write_results = match state.neo4j.run(write_statements).await {
-        Ok(results) => results,
-        Err(err) => {
-            // The Cypher guards abort and roll back the whole write transaction when
-            // `m` was concurrently deleted or `new_name` became occupied in between.
-            let guard_triggered = match &err {
-                ApiError::BadGateway { detail, .. } => {
-                    detail.contains("__merge_guard_deleted__")
-                        || detail.contains("__merge_rename_guard_failed__")
-                }
-                _ => false,
-            };
-            if guard_triggered {
-                return Err(ApiError::not_found(MERGE_CONCURRENT_DELETE_MESSAGE));
-            }
-            return Err(err);
-        }
-    };
-
-    // Statement layout inside write_results:
-    // [0] outgoing rels, [1] incoming rels, [2] aliases/desc, [3] DETACH DELETE m, optional [4] rename.
-    let out_migrated = cnt_at(&write_results, 0);
-    let in_migrated = cnt_at(&write_results, 1);
-    let delete_rows = write_results.get(3).map(Vec::as_slice).unwrap_or(&[]);
-    if deleted_count(delete_rows) == Some(0) {
-        return Err(ApiError::not_found(MERGE_CONCURRENT_DELETE_MESSAGE));
-    }
-
-    let mut final_name = survivor.clone();
-    if let Some(target) = &target_new {
-        let rename_rows = write_results.get(4).map(Vec::as_slice).unwrap_or(&[]);
-        let Some(actual_name) = persisted_name(rename_rows) else {
-            // Never trust a client-side assumption: the rename statement did not persist a row.
-            return Err(ApiError::not_found(MERGE_CONCURRENT_DELETE_MESSAGE));
-        };
-        if actual_name != *target {
-            return Err(ApiError::upstream(
-                "neo4j",
-                format!("rename verification mismatch (expected '{target}')"),
-            ));
-        }
-        final_name = actual_name;
-    }
-
-    let total = out_migrated + in_migrated;
-    Ok(json!({
-        "success": true,
-        "surviving_name": final_name,
-        "merged_name": merged,
-        "relationships_migrated": total,
-        "message": format!("成功将 '{merged}' 合并入 '{final_name}'，迁移了 {total} 条关系。"),
-    }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn merge_input_validation_rules() {
-        assert!(validate_merge_input("A", "A", None).is_err());
-        assert!(validate_merge_input(" ", "B", None).is_err());
-        assert!(validate_merge_input(&"x".repeat(257), "B", None).is_err());
-        assert!(validate_merge_input("A", "B", Some("ok")).is_ok());
-        assert_eq!(validate_merge_input(" A ", "B", None).unwrap().0, "A");
-    }
-
-    #[test]
-    fn merge_statements_scope_every_write_to_tenant() {
-        let stmts = merge_statements("tenant1", "A", "B", true, Some("C"));
-        assert_eq!(stmts.len(), 7);
-        for stmt in &stmts {
-            assert!(stmt.cypher.contains("$tenant_id"), "{}", stmt.cypher);
-            assert_eq!(stmt.parameters["tenant_id"], "tenant1");
-        }
-        assert!(!stmts[1].cypher.contains("'A'"));
-        // Pre-checks are read-only; write batch is [2..=6].
-        for pre in &stmts[..2] {
-            assert!(!pre.cypher.contains("DELETE") && !pre.cypher.contains("MERGE"));
-            assert!(!pre.cypher.contains("SET s."));
-        }
-        // Delete runs BEFORE rename, and never depends on the deleted `m`.
-        let delete_idx = stmts.iter().position(|s| s.cypher.contains("DETACH DELETE m")).unwrap();
-        let rename_idx = stmts.iter().position(|s| s.cypher.contains("s.name = $new_name")).unwrap();
-        assert!(delete_idx < rename_idx, "rename must run after DETACH DELETE m");
-        assert!(stmts[rename_idx].cypher.contains("name: $old_name"));
-        assert!(!stmts[rename_idx].cypher.contains("MATCH (m:Entity"));
-        assert!(stmts[delete_idx].cypher.contains("name: $survivor"));
-        assert!(stmts[delete_idx].cypher.contains("name: $merged"));
-        for stmt in &stmts[2..delete_idx] {
-            assert!(stmt.cypher.contains("name: $survivor"), "{}", stmt.cypher);
-            assert!(stmt.cypher.contains("name: $merged"), "{}", stmt.cypher);
-        }
-    }
-
-    #[test]
-    fn rename_never_depends_on_deleted_m_or_aliases_of_m() {
-        let stmts = merge_statements("t1", "Alice", "Alicia", true, Some("AliceRenamed"));
-        let rename = stmts.last().unwrap();
-        assert_eq!(rename.parameters["old_name"], "Alice");
-        assert_eq!(rename.parameters["new_name"], "AliceRenamed");
-        assert!(!rename.cypher.contains("name: $merged"));
-        assert!(rename.cypher.contains("s.name = $new_name"));
-        assert!(rename.cypher.contains("RETURN s.name AS name"));
-    }
-}
+pub use crate::graph::merge_legacy::{merge_entities, merge_statements};

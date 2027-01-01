@@ -671,7 +671,10 @@ async fn test_openai_responses_api_parsing_and_streaming() {
         rerank: true,
         decision: false,
         query_cache_ttl_secs: 0,
-        extra_env: vec![("LLM_MODEL".into(), "meta-models/Muse-Glimmer-1.5-30B".into())],
+        extra_env: vec![
+            ("LLM_MODEL".into(), "meta-models/Muse-Glimmer-1.5-30B".into()),
+            ("ANSWER_MAX_TOKENS".into(), "1024".into()),
+        ],
         ..AppOptions::default()
     }).await;
     let (_, token_nd) = app_no_dec.register_and_login("bob", "Secret123").await;
@@ -699,7 +702,11 @@ async fn test_openai_responses_api_parsing_and_streaming() {
     }
 
     // Non-reasoning model with json_object=true (ontology extraction):
-    let app_json = TestApp::start_with(AppOptions { neo4j: true, ..AppOptions::default() }).await;
+    let app_json = TestApp::start_with(AppOptions {
+        neo4j: true,
+        extra_env: vec![("ANSWER_MAX_TOKENS".into(), "4000".into())],
+        ..AppOptions::default()
+    }).await;
     let (_, tok_j) = app_json.register_and_login("carol", "Secret123").await;
     assert_eq!(app_json.post_json("/graph/build", Some(&tok_j), json!({"text": "白嘉轩住在白鹿村", "source": "t.txt", "chunk_size": 4000})).await.status, 200);
     {
@@ -707,7 +714,7 @@ async fn test_openai_responses_api_parsing_and_streaming() {
         let req = st.llm_requests.last().expect("extraction llm request");
         let instr = req["instructions"].as_str().unwrap_or("");
         assert!(instr.contains("JSON"), "json_object request puts 'JSON' instruction in `instructions`: {req}");
-        assert!(req["max_output_tokens"].as_u64().unwrap_or(0) >= 256, "non-reasoning min output tokens >= 256: {req}");
+        assert!(req.get("max_output_tokens").is_none(), "graph extraction must NOT send an artificial max_output_tokens cap: {req}");
     }
 
     // Streaming SSE `/v1/responses` (non-reasoning model `mock-model`):

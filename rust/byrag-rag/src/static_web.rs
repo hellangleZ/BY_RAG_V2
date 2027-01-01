@@ -3,10 +3,10 @@
 //! Public routes (`GET /` and `GET /static/{*path}`), with path-traversal and
 //! symlink-escape protection.
 //!
-//! Small static files (`index.html`, `app.js`, `styles.css`) are cached in memory
-//! (`OnceLock` for `index.html` with directory fingerprint, `OnceLock` LRU/Map for
-//! the two other console assets) so requests do not hit disk on every call, while
-//! `BYRAG_STATIC_DIR` overrides and canonicalization containment checks remain intact.
+//! Small static files (`index.html`, `app.js`, `graph_canvas.js`, `styles.css`) are
+//! cached in memory (`OnceLock` map for console assets) so requests do not hit disk
+//! on every call, while `BYRAG_STATIC_DIR` overrides and canonicalization containment
+//! checks remain intact.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -36,10 +36,10 @@ fn resolved_static_dir_cache() -> &'static RwLock<HashMap<Option<String>, Option
 }
 
 fn is_console_small_asset(name: &str) -> bool {
-    matches!(name, "index.html" | "app.js" | "styles.css")
+    matches!(name, "index.html" | "app.js" | "graph_canvas.js" | "styles.css")
 }
 
-/// Locate the directory holding `index.html`, `app.js` and `styles.css`.
+/// Locate the directory holding `index.html`, `app.js`, `graph_canvas.js` and `styles.css`.
 fn static_dir_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(dir) = std::env::var("BYRAG_STATIC_DIR") {

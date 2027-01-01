@@ -3,6 +3,7 @@
 use serde_json::{json, Map, Value};
 
 use crate::error::{ApiError, ApiResult};
+#[allow(unused_imports)]
 use crate::graph::neo4j::Statement;
 use crate::graph::{GraphService, GraphStats, MAX_NAME_CHARS};
 use crate::state::AppState;
@@ -94,12 +95,76 @@ pub fn neighborhood_from_rows(requested_name: &str, rows: &[Value]) -> (Vec<Valu
     let mut relations: Vec<Value> = Vec::new();
     let mut rel_seen: std::collections::HashSet<(String, String, String)> =
         std::collections::HashSet::new();
+    let mut deg_map: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
 
     let mut insert_entity = |name: String, item: Value| {
         if !entity_map.contains_key(&name) {
             entity_order.push(name.clone());
         }
-        entity_map.entry(name).or_insert(item);
+        let entry = entity_map.entry(name.clone()).or_insert(item.clone());
+        // Upgrade bare `{name, type}` stubs with richer details when available.
+        for key in ["description", "aliases", "attributes", "source"] {
+            let existing_missing = entry
+                .get(key)
+                .map(|v| match v {
+                    Value::String(s) => s.is_empty(),
+                    Value::Array(a) => a.is_empty(),
+                    Value::Object(o) => o.is_empty(),
+                    Value::Null => true,
+                    _ => false,
+                })
+                .unwrap_or(true);
+            let incoming_present = item.get(key).map(|v| !v.is_null()).unwrap_or(false);
+            if existing_missing && incoming_present {
+                entry[key] = item[key].clone();
+            }
+        }
+    };
+
+    let node_from_side = |row: &Value, side: &str| -> Option<(String, Value)> {
+        let name = non_empty_str(row, side)?;
+        let type_key = if side == "source" { "source_type" } else { "target_type" };
+        let type_key_alt = format!("{side}_type");
+        let prefix = side;
+        let desc_key = format!("{prefix}_desc");
+        let type_desc_key = format!("{type_key}_desc");
+        let desc = non_empty_str(row, &desc_key).or_else(|| non_empty_str(row, &type_desc_key))
+            .unwrap_or_default();
+        let aliases = row
+            .get(format!("{prefix}_aliases"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let attrs_raw = row
+            .get(format!("{prefix}_attrs"))
+            .or_else(|| row.get(format!("{prefix}_attributes_json")));
+        let attrs = match attrs_raw {
+            Some(Value::String(s)) if !s.trim().is_empty() => serde_json::from_str::<Value>(s)
+                .ok()
+                .filter(|v| v.is_object())
+                .unwrap_or_else(|| json!({})),
+            Some(Value::Object(m)) => Value::Object(m.clone()),
+            _ => json!({}),
+        };
+        let source_val = clean_str(row, &format!("{prefix}_src"));
+        let ty = row
+            .get(type_key)
+            .or_else(|| row.get(&type_key_alt))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Concept")
+            .to_string();
+        Some((
+            name.clone(),
+            json!({
+                "name": name,
+                "type": ty,
+                "description": desc,
+                "aliases": aliases,
+                "attributes": attrs,
+                "source": source_val,
+            }),
+        ))
     };
 
     if has_center_columns {
@@ -137,8 +202,18 @@ pub fn neighborhood_from_rows(requested_name: &str, rows: &[Value]) -> (Vec<Valu
                         "target_type": tgt_type,
                     }));
                 }
-                insert_entity(src.clone(), json!({ "name": src, "type": src_type }));
-                insert_entity(tgt.clone(), json!({ "name": tgt, "type": tgt_type }));
+                if let Some((n, item)) = node_from_side(row, "source") {
+                    insert_entity(n, item);
+                } else {
+                    insert_entity(src.clone(), json!({ "name": src, "type": src_type }));
+                }
+                if let Some((n, item)) = node_from_side(row, "target") {
+                    insert_entity(n, item);
+                } else {
+                    insert_entity(tgt.clone(), json!({ "name": tgt, "type": tgt_type }));
+                }
+                *deg_map.entry(src.clone()).or_insert(0) += 1;
+                *deg_map.entry(tgt.clone()).or_insert(0) += 1;
             }
         }
     } else {
@@ -156,13 +231,11 @@ pub fn neighborhood_from_rows(requested_name: &str, rows: &[Value]) -> (Vec<Valu
             }
         }
         for row in rows {
-            if let Some(source) = non_empty_str(row, "source") {
-                let src_type = entity_type_or_concept(row, "source_type");
-                insert_entity(source.clone(), json!({ "name": source, "type": src_type }));
+            if let Some((n, item)) = node_from_side(row, "source") {
+                insert_entity(n, item);
             }
-            if let Some(target) = non_empty_str(row, "target") {
-                let tgt_type = entity_type_or_concept(row, "target_type");
-                insert_entity(target.clone(), json!({ "name": target, "type": tgt_type }));
+            if let Some((n, item)) = node_from_side(row, "target") {
+                insert_entity(n, item);
             }
         }
         let center_item = entity_map
@@ -188,6 +261,8 @@ pub fn neighborhood_from_rows(requested_name: &str, rows: &[Value]) -> (Vec<Valu
                         "description": clean_str(row, "description"),
                         "confidence": confidence_or_default(row, 0.85),
                     }));
+                    *deg_map.entry(src).or_insert(0) += 1;
+                    *deg_map.entry(tgt).or_insert(0) += 1;
                 }
             }
         }
@@ -195,7 +270,19 @@ pub fn neighborhood_from_rows(requested_name: &str, rows: &[Value]) -> (Vec<Valu
 
     let entities: Vec<Value> = entity_order
         .into_iter()
-        .filter_map(|name| entity_map.remove(&name))
+        .filter_map(|name| {
+            let mut item = entity_map.remove(&name)?;
+            let deg = deg_map.get(&name).copied().unwrap_or(0);
+            item["degree"] = json!(deg);
+            item["description"] = json!(item.get("description").and_then(Value::as_str).unwrap_or(""));
+            if item.get("aliases").is_none() || item["aliases"].is_null() {
+                item["aliases"] = json!([]);
+            }
+            if item.get("attributes").is_none() || item["attributes"].is_null() {
+                item["attributes"] = json!({});
+            }
+            Some(item)
+        })
         .collect();
     (entities, relations)
 }
@@ -206,15 +293,15 @@ pub async fn neighbors(
     tenant_id: &str,
     name: &str,
     depth: u32,
-) -> ApiResult<Value> {
+) -> crate::graph::graph_store::GraphApiResult<Value> {
     require_neo4j_configured(state)?;
     if name.trim().is_empty() || name.chars().count() > MAX_NAME_CHARS {
-        return Err(ApiError::unprocessable("Invalid entity name"));
+        return Err((ApiError::unprocessable("Invalid entity name")).into());
     }
     if !(1..=4).contains(&depth) {
-        return Err(ApiError::unprocessable(format!(
+        return Err((ApiError::unprocessable(format!(
             "depth must be between 1 and 4 (got {depth})"
-        )));
+        ))).into());
     }
     let statement = crate::graph::neighbors_statement(name, depth)?;
     let rows = state
@@ -232,7 +319,7 @@ pub async fn get_graph_data(
     limit: usize,
     source: Option<&str>,
     entity_type: Option<&str>,
-) -> ApiResult<Value> {
+) -> crate::graph::graph_store::GraphApiResult<Value> {
     validate_tenant_id(tenant_id)?;
     let ont = crate::ontology::load_tenant_ontology(state, tenant_id);
     let color_map = ont.get_entity_color_map();
@@ -249,6 +336,7 @@ pub async fn get_graph_data(
     }
 
     let safe_limit = limit.clamp(1, MAX_GRAPH_DATA_LIMIT);
+    let has_source_filter = source.is_some_and(|s| !s.is_empty());
     let mut filters = vec!["(e.tenant_id = $tenant_id)".to_string()];
     let mut params = json!({ "tenant_id": tenant_id, "limit": safe_limit });
     if let Some(src) = source.filter(|s| !s.is_empty()) {
@@ -259,12 +347,17 @@ pub async fn get_graph_data(
         filters.push("e.type = $entity_type".to_string());
         params["entity_type"] = json!(et);
     }
+    let edge_guard = if has_source_filter {
+        "AND (r.source = $source OR $source IN coalesce(r.sources, []))"
+    } else {
+        ""
+    };
     let where_clause = filters.join(" AND ");
     let node_cypher = format!(
         "MATCH (e:Entity)
          WHERE {where_clause}
          OPTIONAL MATCH (e)-[r:RELATES]-(other:Entity)
-         WHERE other.tenant_id = $tenant_id
+         WHERE other.tenant_id = $tenant_id {edge_guard}
          WITH e, count(r) AS degree
          ORDER BY degree DESC, e.name ASC
          LIMIT $limit
@@ -273,12 +366,12 @@ pub async fn get_graph_data(
                 COALESCE(e.description, '') AS description,
                 COALESCE(e.aliases, []) AS aliases,
                 COALESCE(e.attributes_json, '') AS attributes_json,
-                COALESCE(e.source, '') AS source,
-                degree"
+                COALESCE(e.source, '') AS source, coalesce(e.sources, [e.source]) AS sources,
+                e.evidence_json AS evidence_json, degree"
     );
     let node_rows = state
         .neo4j
-        .query_for_tenant(tenant_id, &node_cypher, params)
+        .query_for_tenant(tenant_id, &node_cypher, params.clone())
         .await?;
     let mut nodes: Vec<Value> = Vec::new();
     let mut node_names: Vec<Value> = Vec::new();
@@ -293,46 +386,64 @@ pub async fn get_graph_data(
             "description": clean_str(row, "description"),
             "aliases": aliases_or_empty(row, "aliases"),
             "source": clean_str(row, "source"),
+            "sources": row.get("sources").cloned().unwrap_or_else(|| json!([clean_str(row, "source")])),
             "degree": row.get("degree").cloned().unwrap_or(json!(0)),
             "attributes": Value::Object(parse_attributes_json(row)),
         });
+        if let Some(ev) = row.get("evidence_json").cloned() {
+            item["evidence_json"] = ev;
+        }
         if item.get("degree") == Some(&Value::Null) {
             item["degree"] = json!(0);
         }
-        nodes.push(item);
+        let scoped = crate::graph::evidence::public_evidence(item, source.filter(|s| !s.is_empty()), false)
+            .map_err(|(kind, msg)| kind.into_graph_error(msg))?;
+        nodes.push(scoped);
     }
 
     let mut edges: Vec<Value> = Vec::new();
     if !node_names.is_empty() {
-        let edge_cypher = "MATCH (a:Entity)-[r:RELATES]->(b:Entity)
+        let edge_cypher = format!(
+            "MATCH (a:Entity)-[r:RELATES]->(b:Entity)
              WHERE (a.tenant_id = $tenant_id) AND (b.tenant_id = $tenant_id)
-               AND a.name IN $names AND b.name IN $names
+               AND a.name IN $names AND b.name IN $names {edge_guard}
              RETURN a.name AS source,
                     b.name AS target,
                     r.type AS relation,
                     COALESCE(r.description, '') AS description,
-                    COALESCE(r.confidence, 0.85) AS confidence
-             LIMIT $edge_limit";
-        let edge_params = json!({
-            "tenant_id": tenant_id,
-            "names": node_names,
-            "edge_limit": safe_limit * 8,
-        });
+                    COALESCE(r.confidence, 0.85) AS confidence,
+                    coalesce(r.sources, [r.source]) AS sources, r.evidence_json AS evidence_json
+             LIMIT $edge_limit"
+        );
+        let mut edge_params = params.clone();
+        edge_params["names"] = Value::Array(node_names);
+        edge_params["edge_limit"] = json!(safe_limit * 8);
         let edge_rows = state
             .neo4j
-            .query_for_tenant(tenant_id, edge_cypher, edge_params)
+            .query_for_tenant(tenant_id, &edge_cypher, edge_params)
             .await?;
         for row in &edge_rows {
             if let (Some(src), Some(tgt)) =
                 (non_empty_str(row, "source"), non_empty_str(row, "target"))
             {
-                edges.push(json!({
+                let mut edge = json!({
                     "source": src,
                     "target": tgt,
                     "relation": row.get("relation").cloned().unwrap_or(Value::Null),
                     "description": clean_str(row, "description"),
                     "confidence": confidence_or_default(row, 0.85),
-                }));
+                    "sources": row.get("sources").cloned().unwrap_or_else(|| json!([])),
+                });
+                if let Some(ev) = row.get("evidence_json").cloned() {
+                    edge["evidence_json"] = ev;
+                }
+                let scoped = crate::graph::evidence::public_evidence(
+                    edge,
+                    source.filter(|s| !s.is_empty()),
+                    true,
+                )
+                .map_err(|(kind, msg)| kind.into_graph_error(msg))?;
+                edges.push(scoped);
             }
         }
     }
@@ -348,14 +459,15 @@ pub async fn get_graph_data(
 }
 
 /// List distinct document sources for a tenant (`/graph/documents`).
-pub async fn list_sources(state: &AppState, tenant_id: &str) -> ApiResult<Value> {
+pub async fn list_sources(state: &AppState, tenant_id: &str) -> crate::graph::graph_store::GraphApiResult<Value> {
     validate_tenant_id(tenant_id)?;
     if !neo4j_available(state).await {
         return Ok(json!({ "neo4j_available": false, "sources": [] }));
     }
     let cypher = "MATCH (e:Entity)
          WHERE e.tenant_id = $tenant_id
-         WITH COALESCE(e.source, 'unknown') AS source, count(e) AS entity_count
+         UNWIND CASE WHEN size(coalesce(e.sources, [])) > 0 THEN e.sources ELSE [coalesce(e.source, 'unknown')] END AS source
+         WITH source, count(DISTINCT e) AS entity_count
          ORDER BY entity_count DESC, source ASC
          RETURN source, entity_count";
     let rows = state
@@ -374,64 +486,23 @@ pub async fn list_sources(state: &AppState, tenant_id: &str) -> ApiResult<Value>
     Ok(json!({ "neo4j_available": true, "sources": sources }))
 }
 
-/// Delete relations and orphan entities belonging to `source` for `tenant_id` (`DELETE /graph/documents/{source}`).
-pub async fn delete_source(state: &AppState, tenant_id: &str, source: &str) -> ApiResult<Value> {
+/// Withdraw one source and recompute facts from remaining evidence (`graph_store.remove_source`).
+pub async fn delete_source(state: &AppState, tenant_id: &str, source: &str) -> crate::graph::graph_store::GraphApiResult<Value> {
     validate_tenant_id(tenant_id)?;
     require_neo4j_configured(state)?;
-    let statements = vec![
-        Statement::new(
-            "MATCH (a:Entity)-[r:RELATES]->(:Entity)
-             WHERE a.tenant_id = $tenant_id AND r.source = $source
-             DELETE r
-             RETURN count(r) AS deleted_relations",
-            json!({ "source": source }),
-        ),
-        Statement::new(
-            "MATCH (e:Entity)
-             WHERE e.tenant_id = $tenant_id AND e.source = $source
-               AND NOT EXISTS { MATCH (e)-[:RELATES]-() }
-             DETACH DELETE e
-             RETURN count(e) AS deleted_entities",
-            json!({ "source": source }),
-        ),
-    ];
-    let results = state.neo4j.run_for_tenant(tenant_id, &statements).await?;
-    let deleted_relations =
-        row_count_i64(results.first().and_then(|r| r.first()), "deleted_relations");
-    let deleted_entities =
-        row_count_i64(results.get(1).and_then(|r| r.first()), "deleted_entities");
-    Ok(json!({
-        "source": source,
-        "deleted_entities": deleted_entities,
-        "deleted_relations": deleted_relations,
-    }))
+    crate::graph::ontology_prompt::ensure_graph_schema(&state.neo4j).await;
+    crate::graph::graph_store::remove_source(state, tenant_id, source).await
 }
 
-/// Clear every entity and relation belonging to `tenant_id` (`DELETE /graph`).
-pub async fn clear_tenant_graph(state: &AppState, tenant_id: &str) -> ApiResult<Value> {
+/// Clear every entity, relation and undo/audit state belonging to `tenant_id` (`graph_store.clear_graph`).
+pub async fn clear_tenant_graph(state: &AppState, tenant_id: &str) -> crate::graph::graph_store::GraphApiResult<Value> {
     validate_tenant_id(tenant_id)?;
     require_neo4j_configured(state)?;
-    let statement = Statement::new(
-        "MATCH (e:Entity {tenant_id: $tenant_id})
-         WITH count(e) AS cnt
-         MATCH (n:Entity {tenant_id: $tenant_id})
-         DETACH DELETE n
-         RETURN cnt AS deleted_entities",
-        json!({}),
-    );
-    let rows = state
-        .neo4j
-        .query_for_tenant(tenant_id, &statement.cypher, statement.parameters)
-        .await?;
-    let deleted = row_count_i64(rows.first(), "deleted_entities");
-    Ok(json!({
-        "tenant_id": tenant_id,
-        "deleted_entities": deleted,
-    }))
+    crate::graph::graph_store::clear_graph(state, tenant_id).await
 }
 
 /// Tenant graph statistics (`GET /graph/stats`), with offline fallback and 502 on query errors.
-pub async fn get_stats(state: &AppState, tenant_id: &str) -> ApiResult<Value> {
+pub async fn get_stats(state: &AppState, tenant_id: &str) -> crate::graph::graph_store::GraphApiResult<Value> {
     validate_tenant_id(tenant_id)?;
     if !neo4j_available(state).await {
         return Ok(json!({

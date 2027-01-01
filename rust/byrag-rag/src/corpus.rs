@@ -81,6 +81,18 @@ pub struct CorpusStats {
     pub bm25_available: bool,
     /// A few generated questions, for the UI.
     pub sample_questions: Vec<String>,
+    /// Human-readable index issue when not ready (`None` when ready), per feat `CorpusStatsResponse`.
+    pub index_issue: Option<String>,
+    /// Size on disk of local corpus metadata (bytes).
+    pub snapshot_bytes: u64,
+    /// Last build duration in milliseconds, when known.
+    pub build_ms: Option<f64>,
+    /// Number of active Qdrant batches (`1` for the Rust single-batch Qdrant store).
+    pub active_batches: usize,
+    /// Number of active metadata segments (`1` when corpus exists).
+    pub active_segments: usize,
+    /// Unreferenced Qdrant points (`documents`/`questions` keys) or `null`.
+    pub unreferenced_points: Option<serde_json::Value>,
 }
 
 const SCHEMA_SQL: &str = r#"
@@ -540,6 +552,12 @@ impl TenantCorpus {
                 total_questions: total_questions.max(0) as usize,
                 bm25_available: total_chunks > 0 && bm25_flag,
                 sample_questions,
+                index_issue: None,
+                snapshot_bytes: std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0),
+                build_ms: None,
+                active_batches: usize::from(total_chunks > 0),
+                active_segments: usize::from(total_chunks > 0),
+                unreferenced_points: None,
             })
         })
     }

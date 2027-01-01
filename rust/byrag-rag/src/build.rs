@@ -16,7 +16,7 @@ use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::chunking::{chunk_text, parse_chunk_sizes};
+use crate::chunking::{chunk_text_for_source, parse_chunk_sizes};
 use crate::clients::llm::{CompletionOptions, LlmClient, Message};
 use crate::clients::qdrant::{DocumentPoint, QuestionPoint};
 use crate::corpus::Chunk;
@@ -203,10 +203,10 @@ pub fn validate(
     // Chunk counts are known before anything is written.
     let total: usize = documents
         .iter()
-        .map(|(_, text)| {
+        .map(|(id, text)| {
             sizes
                 .iter()
-                .map(|size| chunk_text(text, *size).len())
+                .map(|size| chunk_text_for_source(text, *size, id).len())
                 .sum::<usize>()
         })
         .sum();
@@ -219,11 +219,16 @@ pub fn validate(
     Ok((documents, sizes))
 }
 
-/// Chunk one document across all sizes.
+/// Chunk one document across all sizes with contextual section headers.
 pub fn chunk_document(doc_id: &str, text: &str, sizes: &[usize]) -> Vec<Chunk> {
     let mut chunks = Vec::new();
+    let mut seen_sizes: Vec<usize> = Vec::new();
     for size in sizes {
-        for (index, chunk) in chunk_text(text, *size).into_iter().enumerate() {
+        if seen_sizes.contains(size) {
+            continue;
+        }
+        seen_sizes.push(*size);
+        for (index, chunk) in chunk_text_for_source(text, *size, doc_id).into_iter().enumerate() {
             chunks.push(Chunk {
                 id: format!("{doc_id}_size_{size}_chunk_{index}"),
                 source: doc_id.to_string(),
@@ -335,11 +340,27 @@ pub(crate) async fn generate_questions_strict(
     per_chunk: usize,
     concurrency: usize,
 ) -> ApiResult<Vec<(String, String)>> {
+    generate_questions_with_progress(llm, chunks, per_chunk, concurrency, None).await
+}
+
+/// Progress callback `(done_chunks, total_chunks)` invoked as each chunk's Q2Q completes.
+pub(crate) type Q2QProgress = std::sync::Arc<
+    dyn Fn(usize, usize) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+pub(crate) async fn generate_questions_with_progress(
+    llm: &LlmClient,
+    chunks: &[Chunk],
+    per_chunk: usize,
+    concurrency: usize,
+    on_progress: Option<Q2QProgress>,
+) -> ApiResult<Vec<(String, String)>> {
     if per_chunk == 0 || chunks.is_empty() || !llm.is_configured() {
         return Ok(Vec::new());
     }
     let options = CompletionOptions {
-        max_tokens: 300,
+        // Never cap output tokens on reasoning models: thinking consumes tokens too.
+        max_tokens: 0,
         temperature: 0.5,
         json_object: false,
     };
@@ -347,18 +368,28 @@ pub(crate) async fn generate_questions_strict(
         .iter()
         .map(|chunk| (chunk.id.clone(), chunk.text.clone()))
         .collect();
-    let results = stream::iter(items.into_iter().map(|(chunk_id, text)| {
-        let options = options.clone();
-        async move {
-            let answer = llm
-                .complete(&question_messages(&text, per_chunk), &options)
-                .await;
-            (chunk_id, answer)
+    let total = items.len();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut stream = std::pin::pin!(
+        stream::iter(items.into_iter().map(|(chunk_id, text)| {
+            let options = options.clone();
+            async move {
+                let answer = llm
+                    .complete(&question_messages(&text, per_chunk), &options)
+                    .await;
+                (chunk_id, answer)
+            }
+        }))
+        .buffer_unordered(concurrency.max(1))
+    );
+    let mut results = Vec::with_capacity(total);
+    while let Some(item) = futures_util::StreamExt::next(&mut stream).await {
+        results.push(item);
+        if let Some(cb) = &on_progress {
+            let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            cb(n, total).await;
         }
-    }))
-    .buffer_unordered(concurrency.max(1))
-    .collect::<Vec<_>>()
-    .await;
+    }
 
     let mut generated = Vec::new();
     for (chunk_id, answer) in results {
@@ -374,7 +405,10 @@ pub(crate) async fn generate_questions_strict(
                 // content"): Python `_parse_questions("")` returns `[]`, which triggers the
                 // `No new questions` status. Only genuine transport/HTTP-API errors abort.
                 let msg = error.to_string();
-                if msg.contains("no final message text") || msg.contains("no message content") {
+                if crate::clients::llm::is_empty_output_error(&error)
+                    || msg.contains("no final message text")
+                    || msg.contains("no message content")
+                {
                     tracing::warn!(chunk = %chunk_id, "question generation returned empty text; treating as 0 questions");
                     continue;
                 }
