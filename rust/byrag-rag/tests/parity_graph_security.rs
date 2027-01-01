@@ -169,9 +169,7 @@ async fn dedup_merge_rename_collision_keeps_surviving_name() {
                     let cypher = stmt["statement"].as_str().unwrap_or_default();
                     if cypher.contains("AS s_name") {
                         json!({"columns": ["s_name", "m_name"], "data": [{"row": ["Alice", "Alicia"]}]})
-                    } else if cypher.contains("count(*) AS cnt") {
-                        json!({"columns": ["cnt"], "data": [{"row": [2]}]})
-                    } else if cypher.contains("target_name") {
+                    } else if cypher.contains("RETURN count(e) AS c") {
                         // Collision found: another entity already has `new_name`.
                         json!({"columns": ["c"], "data": [{"row": [1]}]})
                     } else {
@@ -183,6 +181,8 @@ async fn dedup_merge_rename_collision_keeps_surviving_name() {
         }),
     );
 
+    // Rename collision is rejected cleanly (422) with ZERO write statements sent,
+    // so survivor `Alice` and merged `Alicia` both remain untouched.
     let (status, merged) = app
         .post(
             "/graph/dedup/merge",
@@ -194,16 +194,16 @@ async fn dedup_merge_rename_collision_keeps_surviving_name() {
             }),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{merged}");
-    assert_eq!(
-        merged["surviving_name"], "Alice",
-        "collision prevents rename"
-    );
-    assert_eq!(merged["relationships_migrated"], 4);
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{merged}");
+    assert!(merged["detail"].is_string(), "{merged}");
 
     let stmts = all_statements(&app);
-    for (_, params) in &stmts {
+    assert!(!stmts.is_empty());
+    for (cypher, params) in &stmts {
         assert_eq!(params["tenant_id"], tenant);
+        assert!(!cypher.contains("DETACH DELETE"), "no write on collision: {cypher}");
+        assert!(!cypher.contains("SET s."), "no write on collision: {cypher}");
+        assert!(!cypher.contains("MERGE ("), "no write on collision: {cypher}");
     }
 }
 
@@ -282,6 +282,21 @@ async fn build_file_sanitizes_traversal_filename_and_never_interpolates_in_cyphe
 
 #[tokio::test]
 async fn migrate_legacy_unconfigured_database_returns_503() {
+    static MIG_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _lock = MIG_ENV_LOCK.lock().await;
+    let prev_admin = std::env::var("BYRAG_ADMIN_USERS").ok();
+    std::env::set_var("BYRAG_ADMIN_USERS", "mig_offline");
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => std::env::set_var("BYRAG_ADMIN_USERS", v),
+                None => std::env::remove_var("BYRAG_ADMIN_USERS"),
+            }
+        }
+    }
+    let _restore = Restore(prev_admin);
+
     let app = TestApp::start(Options::default()).await;
     let (_, token) = user_token(&app, "mig_offline").await;
     let (status, body) = app

@@ -91,16 +91,31 @@ async fn neo4j_handler(
             }
         } else if cypher.contains("RETURN count(e) AS c") {
             let target = params["target_name"].as_str().unwrap_or("");
-            let c = u8::from(guard.nodes.contains(&(tenant.clone(), target.to_string())));
+            let merged_name = params["merged"].as_str().unwrap_or("");
+            let exists = guard.nodes.contains(&(tenant.clone(), target.to_string()))
+                && target != merged_name;
+            let c = u8::from(exists);
             json!({"columns": ["c"], "data": [{"row": [c]}]})
+        } else if cypher.contains("s.name = $new_name") {
+            let old_name = params["old_name"].as_str().unwrap_or("").to_string();
+            let new_name = params["new_name"].as_str().unwrap_or("").to_string();
+            let target_taken = guard.nodes.contains(&(tenant.clone(), new_name.clone()));
+            if !target_taken && guard.nodes.remove(&(tenant.clone(), old_name.clone())) {
+                guard.nodes.insert((tenant.clone(), new_name.clone()));
+                json!({"columns": ["name"], "data": [{"row": [new_name]}]})
+            } else {
+                json!({"columns": ["name"], "data": []})
+            }
         } else if cypher.contains("DETACH DELETE m") {
-            if cypher.contains("name: $survivor")
+            let can_delete = cypher.contains("name: $survivor")
                 && guard.nodes.contains(&(tenant.clone(), survivor.clone()))
                 && guard.nodes.contains(&(tenant.clone(), merged.clone()))
-            {
+                && survivor != merged;
+            if can_delete {
                 guard.nodes.remove(&(tenant.clone(), merged.clone()));
             }
-            json!({"columns": ["deleted"], "data": [{"row": [1]}]})
+            let deleted = u8::from(can_delete);
+            json!({"columns": ["deleted"], "data": [{"row": [deleted]}]})
         } else if cypher.contains("SET s.aliases") && cypher.contains("s.description") {
             // Alias/description merge only touches s when both exist.
             if guard.nodes.contains(&(tenant.clone(), survivor.clone()))

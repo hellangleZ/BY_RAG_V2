@@ -51,6 +51,10 @@ pub const DEFAULT_ENTITY_TYPE: &str = "Concept";
 pub const DEFAULT_CONFIDENCE: f64 = 0.85;
 /// Longest entity name accepted.
 pub const MAX_NAME_CHARS: usize = 256;
+/// Maximum neighbourhood rows returned by `neighbors_statement`.
+pub const NEIGHBORS_MAX_ROWS: usize = 1000;
+/// Maximum neighbourhood neighbours collected before scope expansion.
+pub const NEIGHBORS_MAX_SCOPE: usize = 500;
 
 const ENTITY_RETURN: &str = "e.name AS name, COALESCE(e.type, 'Concept') AS type, \
      COALESCE(e.description, '') AS description, COALESCE(e.aliases, []) AS aliases, \
@@ -194,26 +198,31 @@ pub fn search_statement(keyword: &str, limit: usize) -> ApiResult<Statement> {
     ))
 }
 
-/// Cypher: incoming and outgoing relations of one entity.
+/// Cypher: incoming and outgoing relations of one entity (at most 500 of each).
 pub fn relations_statement(name: &str) -> ApiResult<Statement> {
     validate_name(name)?;
     Ok(Statement::new(
-        "MATCH (e:Entity {tenant_id: $tenant_id, name: $name})-[r:RELATES]->(other:Entity)
-         WHERE other.tenant_id = $tenant_id AND r.tenant_id = $tenant_id
-         RETURN e.name AS source, r.type AS relation, other.name AS target,
-                COALESCE(r.description, '') AS description,
-                COALESCE(r.confidence, 0.85) AS confidence,
-                COALESCE(other.type, 'Concept') AS target_type,
-                'target_type' AS endpoint_kind
-         UNION ALL
-         MATCH (other:Entity)-[r:RELATES]->(e:Entity {tenant_id: $tenant_id, name: $name})
-         WHERE other.tenant_id = $tenant_id AND r.tenant_id = $tenant_id
-         RETURN other.name AS source, r.type AS relation, e.name AS target,
-                COALESCE(r.description, '') AS description,
-                COALESCE(r.confidence, 0.85) AS confidence,
-                COALESCE(other.type, 'Concept') AS target_type,
-                'source_type' AS endpoint_kind
-         LIMIT 500",
+        "CALL {
+             MATCH (e:Entity {tenant_id: $tenant_id, name: $name})-[r:RELATES]->(other:Entity)
+             WHERE other.tenant_id = $tenant_id AND r.tenant_id = $tenant_id
+             RETURN e.name AS source, r.type AS relation, other.name AS target,
+                    COALESCE(r.description, '') AS description,
+                    COALESCE(r.confidence, 0.85) AS confidence,
+                    COALESCE(other.type, 'Concept') AS target_type,
+                    'target_type' AS endpoint_kind
+             LIMIT 500
+             UNION ALL
+             MATCH (other:Entity)-[r:RELATES]->(e:Entity {tenant_id: $tenant_id, name: $name})
+             WHERE other.tenant_id = $tenant_id AND r.tenant_id = $tenant_id
+             RETURN other.name AS source, r.type AS relation, e.name AS target,
+                    COALESCE(r.description, '') AS description,
+                    COALESCE(r.confidence, 0.85) AS confidence,
+                    COALESCE(other.type, 'Concept') AS target_type,
+                    'source_type' AS endpoint_kind
+             LIMIT 500
+         }
+         RETURN source, relation, target, description, confidence, target_type, endpoint_kind
+         LIMIT 1000",
         json!({ "name": name }),
     ))
 }
@@ -240,26 +249,39 @@ pub fn path_statement(from: &str, to: &str, max_depth: u32) -> ApiResult<Stateme
 }
 
 /// Cypher: the neighbourhood of one entity within `depth` hops.
+///
+/// Every node and relationship on every traversal path must belong to `$tenant_id`
+/// (`ALL(... nodes(p))` and `ALL(... relationships(p))`), so neither a foreign
+/// intermediate node nor a cross-tenant edge can bridge into foreign data.
+/// Neighbour count is bounded before the scope expansion and output rows are capped.
 pub fn neighbors_statement(name: &str, depth: u32) -> ApiResult<Statement> {
     validate_name(name)?;
     let depth = depth.clamp(1, 4);
     Ok(Statement::new(
         format!(
             "MATCH (center:Entity {{tenant_id: $tenant_id, name: $name}})
-             OPTIONAL MATCH (center)-[:RELATES*1..{depth}]-(neighbor:Entity)
-             WHERE neighbor.tenant_id = $tenant_id
+             CALL {{
+                 WITH center
+                 OPTIONAL MATCH p = (center)-[:RELATES*1..{depth}]-(neighbor:Entity)
+                 WHERE ALL(n IN nodes(p) WHERE n.tenant_id = $tenant_id)
+                   AND ALL(rel IN relationships(p) WHERE rel.tenant_id = $tenant_id)
+                 RETURN neighbor AS neighbor
+                 LIMIT {NEIGHBORS_MAX_SCOPE}
+             }}
              WITH center, collect(DISTINCT neighbor) AS neighbors
-             WITH [center] + [n IN neighbors WHERE n IS NOT NULL] AS scope
+             WITH center, [center] + neighbors AS scope
              UNWIND scope AS node
-             WITH collect(DISTINCT node) AS scope
+             WITH center, collect(DISTINCT node) AS scope
              UNWIND scope AS n
              OPTIONAL MATCH (n)-[r:RELATES]->(m:Entity)
-             WHERE m IN scope AND r.tenant_id = $tenant_id
+             WHERE m IN scope AND n.tenant_id = $tenant_id AND m.tenant_id = $tenant_id AND r.tenant_id = $tenant_id
              RETURN n.name AS source, COALESCE(n.type, 'Concept') AS source_type,
                     r.type AS relation, COALESCE(r.description, '') AS description,
                     COALESCE(r.confidence, 0.85) AS confidence,
-                    m.name AS target, COALESCE(m.type, 'Concept') AS target_type
-             LIMIT 1000"
+                    m.name AS target, COALESCE(m.type, 'Concept') AS target_type,
+                    center.name AS center_name, COALESCE(center.type, 'Concept') AS center_type,
+                    COALESCE(center.description, '') AS center_desc, COALESCE(center.aliases, []) AS center_aliases
+             LIMIT {NEIGHBORS_MAX_ROWS}"
         ),
         json!({ "name": name }),
     ))
