@@ -27,7 +27,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::build::{DocumentInput, DocumentResult};
-use crate::chunking::{chunk_text, parse_chunk_sizes};
+use crate::chunking::{chunk_text, parse_chunk_sizes, MAX_CHUNK_SIZES};
 use crate::clients::qdrant::{DocumentPoint, QuestionPoint};
 use crate::corpus::{Chunk, TenantCorpus};
 use crate::error::{ApiError, ApiResult};
@@ -52,7 +52,6 @@ pub struct IngestFile {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct JsonBuildBody {
     documents: Vec<DocumentInput>,
     #[serde(default = "default_json_chunk_sizes")]
@@ -111,16 +110,58 @@ fn is_multipart_error_limit(err: &axum::extract::multipart::MultipartError) -> b
     false
 }
 
+/// Effective per-file byte limit: honors `MAX_UPLOAD_BYTES` (`build.max_upload_bytes`),
+/// which defaults to `MAX_FILE_SIZE_MB * 1024 * 1024` (L-5).
+pub(crate) fn effective_max_file_bytes(state: &AppState) -> usize {
+    state.config.build.max_upload_bytes.max(1)
+}
+
+fn map_multipart_error(err: &axum::extract::multipart::MultipartError, context: &str) -> ApiError {
+    if is_multipart_error_limit(err) {
+        ApiError::payload_too_large(format!("Multipart body exceeds size limit ({context})"))
+    } else {
+        ApiError::bad_request(format!("Failed to read multipart form: {err}"))
+    }
+}
+
+async fn read_bounded_field_bytes(
+    mut field: axum::extract::multipart::Field<'_>,
+    limit: usize,
+    too_large: ApiError,
+    context: &str,
+) -> ApiResult<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let chunk = field
+            .chunk()
+            .await
+            .map_err(|e| map_multipart_error(&e, context))?;
+        let Some(bytes) = chunk else {
+            break;
+        };
+        if out.len().saturating_add(bytes.len()) > limit {
+            return Err(too_large);
+        }
+        out.extend_from_slice(&bytes);
+    }
+    Ok(out)
+}
+
 /// Parse a multipart body (shared by `/api/build` and `/api/jobs/build`).
+///
+/// Each file field is streamed via `field.chunk()` with its own `max_file_bytes`
+/// budget so an oversized file is rejected as soon as it crosses the limit instead of
+/// being buffered in full. Total multipart body is bounded by
+/// `min(max(max_file_bytes * 16, 64 MiB), 512 MiB)` (never multi-GB).
 pub(crate) async fn parse_multipart_upload(
     state: &Arc<AppState>,
     mut req: axum::extract::Request,
 ) -> ApiResult<MultipartForm> {
-    let max_mb = state.config.compat.max_file_size_mb.max(1);
-    let max_file_bytes = max_mb.saturating_mul(1024 * 1024);
+    let max_file_bytes = effective_max_file_bytes(state);
+    let max_mb = max_file_bytes.div_ceil(1024 * 1024).max(1);
     let body_cap = max_file_bytes
-        .saturating_mul(256)
-        .saturating_add(32 * 1024 * 1024);
+        .saturating_mul(16)
+        .clamp(64 * 1024 * 1024, 512 * 1024 * 1024);
     DefaultBodyLimit::max(body_cap).apply(&mut req);
     let mut multipart = Multipart::from_request(req, state.as_ref())
         .await
@@ -138,15 +179,13 @@ pub(crate) async fn parse_multipart_upload(
     let mut use_bm25 = None;
     let mut generate_questions = None;
     let mut also_build_graph = None;
+    const MAX_FORM_FIELD_BYTES: usize = 64 * 1024;
 
     loop {
-        let next = multipart.next_field().await.map_err(|err| {
-            if is_multipart_error_limit(&err) {
-                ApiError::payload_too_large(format!("File exceeds {max_mb}MB limit"))
-            } else {
-                ApiError::bad_request(format!("Failed to read multipart form: {err}"))
-            }
-        })?;
+        let next = multipart
+            .next_field()
+            .await
+            .map_err(|err| map_multipart_error(&err, "form"))?;
         let Some(field) = next else {
             break;
         };
@@ -166,24 +205,32 @@ pub(crate) async fn parse_multipart_upload(
                     "Duplicate filename in upload: {safe_name}"
                 )));
             }
-            let bytes = field.bytes().await.map_err(|err| {
-                if is_multipart_error_limit(&err) {
-                    ApiError::payload_too_large(format!(
-                        "File {safe_name} exceeds {max_mb}MB limit"
-                    ))
-                } else {
-                    ApiError::bad_request(format!("Failed to read uploaded file: {err}"))
-                }
-            })?;
+            let too_large =
+                ApiError::payload_too_large(format!("File {safe_name} exceeds {max_mb}MB limit"));
+            let bytes =
+                read_bounded_field_bytes(field, max_file_bytes, too_large.clone(), &safe_name)
+                    .await
+                    .map_err(|err| match err {
+                        ApiError::PayloadTooLarge(_) => too_large,
+                        other => other,
+                    })?;
             check_file_size(&safe_name, bytes.len(), max_file_bytes, max_mb)
                 .map_err(ApiError::payload_too_large)?;
             check_extension_and_encoding(&safe_name, &bytes)?;
             files.push(IngestFile {
                 name: safe_name,
-                bytes: bytes.to_vec(),
+                bytes,
             });
         } else {
-            let text = field.text().await.unwrap_or_default();
+            let field_limit = MAX_FORM_FIELD_BYTES.min(max_file_bytes.max(4096));
+            let raw = read_bounded_field_bytes(
+                field,
+                field_limit,
+                ApiError::payload_too_large(format!("Form field {field_name} exceeds size limit")),
+                "form field",
+            )
+            .await?;
+            let text = String::from_utf8_lossy(&raw).into_owned();
             match field_name.as_str() {
                 "chunk_sizes" => chunk_sizes_raw = Some(text),
                 "use_bm25" => use_bm25 = parse_bool_text(&text),
@@ -204,7 +251,7 @@ pub(crate) async fn parse_multipart_upload(
 }
 
 pub(crate) fn check_build_rate_limit(state: &AppState, tenant_id: &str) -> ApiResult<()> {
-    if state.config.compat.disable_rate_limit {
+    if state.config.compat.disable_rate_limit || state.rate_limiter.is_disabled() {
         return Ok(());
     }
     state.rate_limiter.check(LimitClass::Build, tenant_id)
@@ -295,6 +342,7 @@ async fn index_new_chunks(
     corpus: &Arc<TenantCorpus>,
     all_chunks: &[Chunk],
     generate_questions: bool,
+    ver_before: u64,
 ) -> ApiResult<NewChunksIndexResult> {
     let mut result = NewChunksIndexResult {
         chunk_points: 0,
@@ -325,6 +373,13 @@ async fn index_new_chunks(
                 all_chunks.len(),
                 vectors.len()
             ),
+        ));
+    }
+    if state.corpus_versions.get_async(tenant_id).await != ver_before {
+        // Cross-process clear (or unserialized clear) bumped corpus_versions while we
+        // awaited embedding — abort before any SQLite or Qdrant upsert.
+        return Err(ApiError::unavailable(
+            "Corpus was cleared concurrently during build; nothing was indexed. Retry the upload.",
         ));
     }
 
@@ -395,6 +450,21 @@ async fn index_new_chunks(
     let q_texts: Vec<&str> = order.iter().map(String::as_str).collect();
     let q_vectors = state.embedding.embed_documents(&q_texts).await?;
     state.metrics.embedding_calls_total.add(1);
+    if state.corpus_versions.get_async(tenant_id).await != ver_before {
+        let question_chunk_ids: Vec<String> = all_chunks.iter().map(|c| c.id.clone()).collect();
+        if let Err(err) = state
+            .qdrant
+            .delete_questions_for_chunks(tenant_id, &question_chunk_ids)
+            .await
+        {
+            tracing::warn!(error = %err, "best-effort cleanup of question vectors after concurrent clear failed");
+        }
+        let c_handle = corpus.clone();
+        let _ = blocking(move || c_handle.delete_chunks(&question_chunk_ids)).await;
+        return Err(ApiError::unavailable(
+            "Corpus was cleared concurrently during question indexing; question upsert aborted.",
+        ));
+    }
     if q_vectors.len() != order.len() {
         result.errors.push(format!(
             "question embeddings: expected {}, received {}",
@@ -430,6 +500,25 @@ async fn index_new_chunks(
     Ok(result)
 }
 
+/// Remove stored files and SQLite chunks written by a failed append batch so a concurrent
+/// clear (or embedding failure) never leaves partial unrecorded state behind.
+async fn cleanup_failed_append(
+    state: &AppState,
+    tenant_id: &str,
+    corpus: &Arc<TenantCorpus>,
+    all_chunks: &[Chunk],
+    to_process: &[(String, String, Vec<u8>)],
+) {
+    let ids: Vec<String> = all_chunks.iter().map(|c| c.id.clone()).collect();
+    let corpus_handle = corpus.clone();
+    let _ = blocking(move || corpus_handle.delete_chunks(&ids)).await;
+    if let Ok(docs_dir) = state.tenant_data.documents_dir(tenant_id) {
+        for (stored_name, _, _) in to_process {
+            let _ = std::fs::remove_file(docs_dir.join(stored_name));
+        }
+    }
+}
+
 /// Shared incremental ingestion entry used by HTTP handlers, URL ingest and async jobs.
 ///
 /// Implements Python's `build_or_update_database` append-hash semantics.
@@ -447,6 +536,12 @@ pub async fn ingest_files(
     if chunk_sizes.is_empty() {
         return Err(ApiError::unprocessable("No valid chunk_sizes provided."));
     }
+    if chunk_sizes.len() > MAX_CHUNK_SIZES {
+        return Err(ApiError::unprocessable(format!(
+            "At most {MAX_CHUNK_SIZES} chunk sizes are allowed (got {}).",
+            chunk_sizes.len()
+        )));
+    }
     for size in &chunk_sizes {
         if *size == 0 || *size > 1_000_000 {
             return Err(ApiError::unprocessable(format!(
@@ -458,6 +553,10 @@ pub async fn ingest_files(
 
     let lock = state.tenant_data.tenant_lock(tenant_id)?;
     let _guard = lock.lock().await;
+
+    // Version captured under the lock: if another process clears the corpus while we
+    // await embeddings, `get_async` before Qdrant upsert will differ and abort.
+    let ver_before = state.corpus_versions.get_async(tenant_id).await;
 
     let docs_dir = state.tenant_data.ensure_documents_dir(tenant_id)?;
     let processed_hashes = state.tenant_data.processed_hashes(tenant_id)?;
@@ -552,8 +651,22 @@ pub async fn ingest_files(
         .corpus
         .get(tenant_id, true)?
         .ok_or_else(|| ApiError::internal("open corpus", "registry returned no corpus"))?;
-    let result =
-        index_new_chunks(state, tenant_id, &corpus, &all_chunks, generate_questions).await?;
+    let result = match index_new_chunks(
+        state,
+        tenant_id,
+        &corpus,
+        &all_chunks,
+        generate_questions,
+        ver_before,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            cleanup_failed_append(state, tenant_id, &corpus, &all_chunks, &to_process).await;
+            return Err(err);
+        }
+    };
 
     // Only record hashes once embedding/upsert succeeded (failed builds stay retryable).
     state

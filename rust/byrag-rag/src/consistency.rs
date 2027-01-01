@@ -124,12 +124,24 @@ fn fts_row_count(corpus_path: &std::path::Path) -> rusqlite::Result<usize> {
 /// Remove all indexed artifacts and stored files for one tenant only
 /// (port of `core_logic.clear_tenant_corpus`).
 ///
+/// Holds the shared per-tenant async lock (the same `tenant_lock` taken by
+/// `ingest_files` and `build`) for the ENTIRE clear so an in-flight build cannot
+/// write chunks/files/Qdrant points after `cleared: true` has been reported.
+/// `corpus_versions` is bumped both before and after external deletion to fence
+/// cross-process writers (e.g. `byrag-worker` in Redis mode).
+///
 /// `cleared` is `true` iff the tenant data directory existed before clearing,
 /// matching Python `existed = os.path.exists(paths.tenant_dir)`.
 pub async fn clear_tenant_corpus(state: &AppState, tenant_id: &str) -> ApiResult<Value> {
     validate_tenant_id(tenant_id)?;
+    let lock = state.tenant_data.tenant_lock(tenant_id)?;
+    let _guard = lock.lock().await;
+
     let tenant_dir = state.config.tenant_data_root.join(tenant_id);
     let existed = tenant_dir.exists();
+
+    // Advance the version FIRST so cross-process workers fence before Qdrant delete runs.
+    let _ = state.corpus_versions.bump_async(tenant_id).await;
 
     // Drop pooled SQLite handles before unlinking files so the next reader opens a fresh store.
     state.corpus.remove(tenant_id);
@@ -164,7 +176,7 @@ pub async fn clear_tenant_corpus(state: &AppState, tenant_id: &str) -> ApiResult
         }
     }
 
-    // Invalidate L1/L2 answer & embedding caches and advance the corpus version
+    // Invalidate L1/L2 answer & embedding caches and advance the corpus version again
     // so subsequent queries can never serve pre-clear answers.
     state.cache.invalidate_tenant(tenant_id);
     let _ = state.corpus_versions.bump_async(tenant_id).await;

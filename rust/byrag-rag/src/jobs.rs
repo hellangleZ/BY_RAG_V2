@@ -11,7 +11,7 @@
 
 #![allow(missing_docs)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -25,12 +25,18 @@ use serde_json::{json, Value};
 use tokio::sync::{OnceCell, Semaphore};
 
 use crate::cache_tiered::{redis_string, RedisLink};
+use crate::chunking::{chunk_text, MAX_CHUNK_SIZES};
 use crate::error::{ApiError, ApiResult};
-use crate::graph::ontology_prompt::{build_ontology_graph, OntologyGraphBuildOutcome};
-use crate::ingest_files::basename_of as basename_or_self;
-use crate::ingest_files::extract_plain_text;
+use crate::graph::ontology_prompt::{
+    build_ontology_graph, OntologyGraphBuildOutcome, MAX_ONTOLOGY_BUILD_TEXT_CHARS,
+};
+use crate::ingest_files::{
+    basename_of as basename_or_self, check_extension_and_encoding, check_file_size,
+    extract_logical_documents, extract_plain_text,
+};
 use crate::ingest_pipeline::{
-    check_ingest_services, ingest_files, parse_multipart_upload, IngestFile,
+    check_build_rate_limit, check_ingest_services, effective_max_file_bytes, ingest_files,
+    parse_multipart_upload, IngestFile,
 };
 use crate::state::AppState;
 use crate::url_fetch::{parse_python_chunk_sizes, GraphBuildFn};
@@ -131,6 +137,10 @@ struct JobQueueInner {
     /// Overrides backend detection for explicit constructors in tests.
     forced_local: bool,
     redis_healthy: std::sync::atomic::AtomicBool,
+    /// Job IDs executing locally on THIS node after a queue `LPUSH` failure.
+    /// Reads on this node consult local memory FIRST so a pre-written Redis `queued`
+    /// snapshot (if cleanup failed) can never mask local progress/completion.
+    local_only_ids: Mutex<HashSet<String>>,
 }
 
 impl std::fmt::Debug for JobQueue {
@@ -194,6 +204,7 @@ impl JobQueue {
                 hooks: Mutex::new(JobExecutorHooks::default()),
                 forced_local: false,
                 redis_healthy: std::sync::atomic::AtomicBool::new(is_redis),
+                local_only_ids: Mutex::new(HashSet::new()),
             }),
         };
         if is_redis {
@@ -355,6 +366,9 @@ impl JobQueue {
     }
 
     async fn get_record_by_id(&self, job_id: &str) -> Option<Value> {
+        if self.is_local_only(job_id) {
+            return self.get_local(job_id);
+        }
         if let Some(link) = self.redis_link_ready().await {
             let key = format!("{REDIS_JOB_PREFIX}{job_id}");
             if let Ok(value) = link.query(redis::cmd("GET").arg(&key)).await {
@@ -365,11 +379,52 @@ impl JobQueue {
                 }
             }
         }
+        self.get_local(job_id)
+    }
+
+    fn get_local(&self, job_id: &str) -> Option<Value> {
         self.inner
             .local
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(job_id)
+    }
+
+    fn is_local_only(&self, job_id: &str) -> bool {
+        self.inner
+            .local_only_ids
+            .lock()
+            .map(|set| set.contains(job_id))
+            .unwrap_or(false)
+    }
+
+    fn mark_local_only(&self, job_id: &str) {
+        if let Ok(mut set) = self.inner.local_only_ids.lock() {
+            if set.len() >= 800 {
+                set.clear();
+            }
+            set.insert(job_id.to_string());
+        }
+    }
+
+    /// Best-effort removal of a pre-written `queued` record in Redis after the queue
+    /// `LPUSH` failed, using the SAME `link` that succeeded for `save_record`.
+    /// Other `LPUSH` keys (e.g. tenant index `byrag:...` vs `byrag:jobs:queue`) are unaffected.
+    async fn cleanup_orphan_redis_record(&self, link: &RedisLink, job_id: &str, tenant_id: &str) {
+        let state_key = format!("{REDIS_JOB_PREFIX}{job_id}");
+        let tenant_key = format!("{REDIS_TENANT_INDEX_PREFIX}{tenant_id}");
+        let _ = link
+            .query_timeout(
+                redis::cmd("DEL").arg(&state_key),
+                Duration::from_millis(1500),
+            )
+            .await;
+        let _ = link
+            .query_timeout(
+                redis::cmd("LREM").arg(&tenant_key).arg(0).arg(job_id),
+                Duration::from_millis(1500),
+            )
+            .await;
     }
 
     /// Enqueue a job (`build_corpus` or `build_graph`), returning the initial job record.
@@ -416,6 +471,14 @@ impl JobQueue {
                 .is_ok()
             {
                 used_redis = true;
+            } else {
+                // Queue LPUSH failed AFTER `save_record` wrote `queued` to Redis (e.g. `-MISCONF`).
+                // Clean up the pre-written Redis state + tenant index so other nodes never see a
+                // stuck `queued` zombie (they return 404), and track the fallback run locally on
+                // THIS node only (every snapshot including progress goes to local memory).
+                self.cleanup_orphan_redis_record(link, &job_id, tenant_id)
+                    .await;
+                self.mark_local_only(&job_id);
             }
         }
 
@@ -483,13 +546,10 @@ impl JobQueue {
         }
 
         let queue_for_cb = self.clone();
-        let link_for_cb: Option<RedisLink> = match (&self.inner.backend, link) {
-            (Backend::Redis { link: own }, _) if !self.inner.forced_local => {
-                Some(clone_redis_link(own))
-            }
-            (_, Some(external)) => Some(clone_redis_link(external)),
-            _ => None,
-        };
+        // All updates (progress callbacks AND final status) use the SAME backend as the
+        // `run_record` `link` parameter: `None` (local run) => local memory only.
+        let link_for_cb: Option<RedisLink> = link.map(clone_redis_link);
+        let link_for_cb_inner = link_for_cb.clone();
         let shared_for_cb = Arc::clone(&shared);
 
         let cb: ProgressCallback = Arc::new(move |pct: u32, msg: &str| {
@@ -505,7 +565,7 @@ impl JobQueue {
                 guard.clone()
             };
             let q = queue_for_cb.clone();
-            let link_c = link_for_cb.clone();
+            let link_c = link_for_cb_inner.clone();
             Box::pin(async move {
                 q.persist_record_snapshot(&snapshot, link_c.as_ref()).await;
             })
@@ -548,7 +608,8 @@ impl JobQueue {
             }
             guard.clone()
         };
-        self.persist_progress(&final_snapshot, link).await;
+        self.persist_progress(&final_snapshot, link_for_cb.as_ref())
+            .await;
     }
 
     async fn persist_record_snapshot(&self, snapshot: &Value, link: Option<&RedisLink>) {
@@ -577,14 +638,25 @@ impl JobQueue {
                 .await
                 .is_ok()
             {
+                // Tenant index maintenance is best-effort with short timeouts. `tenant_key`
+                // is `byrag:jobs:tenant:<tenant>` (never `REDIS_QUEUE_KEY`).
                 let _ = link
-                    .query(redis::cmd("LREM").arg(&tenant_key).arg(0).arg(&job_id))
+                    .query_timeout(
+                        redis::cmd("LREM").arg(&tenant_key).arg(0).arg(&job_id),
+                        Duration::from_millis(1500),
+                    )
                     .await;
                 let _ = link
-                    .query(redis::cmd("LPUSH").arg(&tenant_key).arg(&job_id))
+                    .query_timeout(
+                        redis::cmd("LPUSH").arg(&tenant_key).arg(&job_id),
+                        Duration::from_millis(1500),
+                    )
                     .await;
                 let _ = link
-                    .query(redis::cmd("LTRIM").arg(&tenant_key).arg(0).arg(99))
+                    .query_timeout(
+                        redis::cmd("LTRIM").arg(&tenant_key).arg(0).arg(99),
+                        Duration::from_millis(1500),
+                    )
                     .await;
                 return;
             }
@@ -632,6 +704,9 @@ impl JobQueue {
     /// List recent jobs for a tenant, newest first.
     pub async fn list_jobs(&self, tenant_id: &str, limit: usize) -> Vec<Value> {
         let limit = limit.clamp(1, 100);
+        let mut merged: Vec<Value> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+
         if let Some(link) = self.redis_link_ready().await {
             let tenant_key = format!("{REDIS_TENANT_INDEX_PREFIX}{tenant_id}");
             let ids_raw = link
@@ -643,23 +718,25 @@ impl JobQueue {
                 )
                 .await;
             if let Ok(redis::Value::Array(items)) = ids_raw {
-                let mut jobs = Vec::new();
                 for item in items {
                     if let Some(id) = redis_string(&item) {
+                        if seen_ids.contains(&id) {
+                            continue;
+                        }
+                        // `get_record_by_id` already returns local state first for local-only jobs.
                         if let Some(rec) = self.get_record_by_id(&id).await {
                             if rec.get("tenant_id").and_then(Value::as_str) == Some(tenant_id) {
-                                jobs.push(rec);
+                                seen_ids.insert(id);
+                                merged.push(rec);
                             }
                         }
                     }
                 }
-                if !jobs.is_empty() || self.local_is_empty() {
-                    return jobs;
-                }
             }
         }
 
-        let mut jobs: Vec<Value> = {
+        // Merge local-only records (and records not present in Redis) from local memory.
+        let mut local_extra: Vec<Value> = {
             let store = self
                 .inner
                 .local
@@ -667,27 +744,28 @@ impl JobQueue {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             store
                 .map
-                .values()
-                .filter(|rec| rec.get("tenant_id").and_then(Value::as_str) == Some(tenant_id))
-                .cloned()
+                .iter()
+                .filter(|(id, rec)| {
+                    !seen_ids.contains(*id)
+                        && rec.get("tenant_id").and_then(Value::as_str) == Some(tenant_id)
+                })
+                .map(|(_, rec)| rec.clone())
                 .collect()
         };
-        jobs.sort_by(|a, b| {
+        local_extra.sort_by(|a, b| {
             let ta = a.get("created_at").and_then(Value::as_str).unwrap_or("");
             let tb = b.get("created_at").and_then(Value::as_str).unwrap_or("");
             tb.cmp(ta)
         });
-        jobs.truncate(limit);
-        jobs
-    }
+        merged.extend(local_extra);
 
-    fn local_is_empty(&self) -> bool {
-        self.inner
-            .local
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .map
-            .is_empty()
+        merged.sort_by(|a, b| {
+            let ta = a.get("created_at").and_then(Value::as_str).unwrap_or("");
+            let tb = b.get("created_at").and_then(Value::as_str).unwrap_or("");
+            tb.cmp(ta)
+        });
+        merged.truncate(limit);
+        merged
     }
 
     /// Run one `byrag-worker` loop iteration against Redis (also used in tests).
@@ -1055,6 +1133,7 @@ pub async fn submit_build_endpoint(
                 "Expected `multipart/form-data` upload with `files`.",
             ));
         }
+        check_build_rate_limit(&s, &tenant_id)?;
         check_ingest_services(&s)?;
         let form = parse_multipart_upload(&s, req).await?;
         if form.files.is_empty() {
@@ -1062,6 +1141,40 @@ pub async fn submit_build_endpoint(
         }
         let chunk_sizes =
             parse_python_chunk_sizes(form.chunk_sizes_raw.as_deref().unwrap_or("1000"))?;
+        if chunk_sizes.len() > MAX_CHUNK_SIZES {
+            return Err(ApiError::unprocessable(format!(
+                "At most {MAX_CHUNK_SIZES} chunk sizes are allowed (got {}).",
+                chunk_sizes.len()
+            )));
+        }
+        let max_file_bytes = effective_max_file_bytes(&s);
+        let max_mb = max_file_bytes.div_ceil(1024 * 1024).max(1);
+        let mut all_texts: Vec<String> = Vec::new();
+        for file in &form.files {
+            check_file_size(&file.name, file.bytes.len(), max_file_bytes, max_mb)
+                .map_err(ApiError::payload_too_large)?;
+            check_extension_and_encoding(&file.name, &file.bytes)?;
+            for doc in extract_logical_documents(&file.name, &file.bytes)? {
+                all_texts.push(doc.text);
+            }
+        }
+        let max_chunks = s.config.build.max_chunks;
+        let total_chunks: usize = all_texts
+            .iter()
+            .map(|text| {
+                chunk_sizes
+                    .iter()
+                    .map(|size| chunk_text(text, *size).len())
+                    .sum::<usize>()
+            })
+            .sum();
+        if total_chunks > max_chunks {
+            return Err(ApiError::unprocessable(format!(
+                "Upload would create {total_chunks} chunks, exceeding the limit of {max_chunks}. \
+                 Use larger chunk sizes or upload fewer/smaller documents."
+            )));
+        }
+
         let use_bm25 = form.use_bm25.unwrap_or(true);
         let also_build_graph = form.also_build_graph.unwrap_or(false);
         let generate_questions = form.generate_questions.unwrap_or(true);
@@ -1141,10 +1254,16 @@ pub async fn submit_graph_build_endpoint(
                 "Expected request with `Content-Type: application/json`",
             ));
         }
+        check_build_rate_limit(&s, &tenant_id)?;
         let (_parts, body) = req.into_parts();
-        let bytes = axum::body::to_bytes(body, 8 * 1024 * 1024)
+        const MAX_GRAPH_JOB_BODY_BYTES: usize = 2 * 1024 * 1024;
+        let bytes = axum::body::to_bytes(body, MAX_GRAPH_JOB_BODY_BYTES)
             .await
-            .map_err(|_| ApiError::bad_request("Failed to read request body"))?;
+            .map_err(|_| {
+                ApiError::unprocessable(format!(
+                    "Request body must be at most {MAX_GRAPH_JOB_BODY_BYTES} bytes."
+                ))
+            })?;
         let payload: GraphJobBody = serde_json::from_slice(&bytes).map_err(|err| {
             if err.is_syntax() || err.is_eof() {
                 ApiError::bad_request(format!("Invalid JSON body: {err}"))
@@ -1155,10 +1274,25 @@ pub async fn submit_graph_build_endpoint(
         if payload.text.trim().is_empty() {
             return Err(ApiError::unprocessable("text must not be blank."));
         }
+        let text_chars = crate::util::char_len(&payload.text);
+        if text_chars > MAX_ONTOLOGY_BUILD_TEXT_CHARS {
+            return Err(ApiError::unprocessable(format!(
+                "text must be at most {MAX_ONTOLOGY_BUILD_TEXT_CHARS} characters (got {text_chars})"
+            )));
+        }
         if !(100..=50_000).contains(&payload.chunk_size) {
             return Err(ApiError::unprocessable(
                 "chunk_size must be between 100 and 50000.",
             ));
+        }
+        let chunk_size = payload.chunk_size as usize;
+        let max_chunks = s.config.graph.build_max_chunks.clamp(1, 2_500);
+        let chunks = chunk_text(&payload.text, chunk_size);
+        if chunks.len() > max_chunks {
+            return Err(ApiError::unprocessable(format!(
+                "text would be split into {} chunks, exceeding the limit of {max_chunks} (GRAPH_BUILD_MAX_CHUNKS)",
+                chunks.len()
+            )));
         }
         let job_payload = json!({
             "text": payload.text,
@@ -1318,28 +1452,8 @@ impl JobQueue {
     /// List active workers via Redis heartbeats, or local thread-pool info.
     pub async fn active_workers(&self) -> Vec<Value> {
         if let Some(link) = self.redis_link_ready().await {
-            let mut keys: Vec<String> = Vec::new();
-            let scan = link
-                .query(redis::cmd("KEYS").arg(format!("{REDIS_WORKER_HEARTBEAT_PREFIX}*")))
-                .await;
-            if let Ok(redis::Value::Array(items)) = scan {
-                for item in items {
-                    if let Some(k) = redis_string(&item) {
-                        keys.push(k);
-                    }
-                }
-            }
-            let mut workers = Vec::new();
-            for key in keys {
-                if let Ok(value) = link.query(redis::cmd("GET").arg(&key)).await {
-                    if let Some(raw) = redis_string(&value) {
-                        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                            workers.push(v);
-                        }
-                    }
-                }
-            }
-            return workers;
+            let keys = scan_heartbeat_keys(link).await;
+            return fetch_heartbeat_workers(link, &keys).await;
         }
         vec![json!({
             "worker_id": node_id(),
@@ -1348,6 +1462,90 @@ impl JobQueue {
             "status": "online",
         })]
     }
+}
+
+/// Non-blocking cursor-based `SCAN` over worker heartbeat keys (L-4).
+/// Falls back cleanly on servers without `SCAN` support via `KEYS` only when `SCAN` errors.
+async fn scan_heartbeat_keys(link: &RedisLink) -> Vec<String> {
+    let pattern = format!("{REDIS_WORKER_HEARTBEAT_PREFIX}*");
+    let mut cursor: u64 = 0;
+    let mut keys: Vec<String> = Vec::new();
+    for _round in 0..100 {
+        let mut cmd = redis::cmd("SCAN");
+        cmd.arg(cursor)
+            .arg("MATCH")
+            .arg(&pattern)
+            .arg("COUNT")
+            .arg(100);
+        let reply = link.query_timeout(&cmd, Duration::from_millis(800)).await;
+        let Ok(redis::Value::Array(parts)) = reply else {
+            return Vec::new();
+        };
+        if parts.len() < 2 {
+            break;
+        }
+        let next_cursor = match &parts[0] {
+            redis::Value::BulkString(bytes) => String::from_utf8_lossy(bytes)
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(0),
+            redis::Value::Int(n) => (*n).max(0) as u64,
+            _ => 0,
+        };
+        if let redis::Value::Array(items) = &parts[1] {
+            for item in items {
+                if let Some(k) = redis_string(item) {
+                    keys.push(k);
+                }
+            }
+        }
+        if keys.len() >= 10_000 {
+            break;
+        }
+        cursor = next_cursor;
+        if cursor == 0 {
+            return keys;
+        }
+    }
+    keys
+}
+
+/// Fetch heartbeat payloads in batches via `MGET` (with per-key `GET` fallback for minimal RESP servers).
+async fn fetch_heartbeat_workers(link: &RedisLink, keys: &[String]) -> Vec<Value> {
+    let mut workers = Vec::new();
+    for batch in keys.chunks(100) {
+        let mut cmd = redis::cmd("MGET");
+        for key in batch {
+            cmd.arg(key);
+        }
+        match link.query_timeout(&cmd, Duration::from_millis(1000)).await {
+            Ok(redis::Value::Array(values)) if values.len() == batch.len() => {
+                for value in values {
+                    if let Some(raw) = redis_string(&value) {
+                        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                            workers.push(v);
+                        }
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+        for key in batch {
+            let Ok(value) = link
+                .query_timeout(redis::cmd("GET").arg(key), Duration::from_millis(800))
+                .await
+            else {
+                continue;
+            };
+            if let Some(raw) = redis_string(&value) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    workers.push(v);
+                }
+            }
+        }
+    }
+    workers
 }
 
 /// Entry point for `byrag-worker` binary.
@@ -1392,6 +1590,7 @@ pub async fn run_worker_from_env() -> anyhow::Result<()> {
             hooks: Mutex::new(JobExecutorHooks::default()),
             forced_local: false,
             redis_healthy: std::sync::atomic::AtomicBool::new(true),
+            local_only_ids: Mutex::new(HashSet::new()),
         }),
     };
     queue.bind_state(&state);

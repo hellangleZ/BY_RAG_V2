@@ -179,20 +179,36 @@ fn form_value(pairs: &[(String, String)], key: &str) -> Option<String> {
         .map(|(_, value)| value.clone())
 }
 
+/// Whether `BYRAG_TRUST_PROXY` explicitly enables honouring `X-Forwarded-For` on loopback peers.
+fn trust_proxy_enabled() -> bool {
+    std::env::var("BYRAG_TRUST_PROXY")
+        .ok()
+        .is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
 /// Client key used for public endpoint rate limiting.
 ///
-/// Always keys on the real peer socket IP when known (`ConnectInfo` or `SocketAddr`
-/// extension). `X-Forwarded-For` is honoured ONLY when the direct peer is loopback
-/// (a local reverse proxy) so remote callers cannot spoof per-IP rate-limit buckets.
-/// When no peer info is available (e.g. in-process tests without a socket), callers
-/// share a single conservative bucket rather than being able to forge distinct buckets.
-fn client_rate_key(headers: &HeaderMap, extensions: &axum::http::Extensions) -> String {
+/// Like Python `slowapi.util.get_remote_address`, keys on the real peer socket IP
+/// (`ConnectInfo` or `SocketAddr` extension). `X-Forwarded-For` is ignored by default
+/// even on loopback (SSH port-forward / direct local clients cannot spoof buckets);
+/// it is honoured only when `BYRAG_TRUST_PROXY=1` is set AND the direct peer is loopback
+/// (a trusted local reverse proxy). Without peer info, callers share one bucket.
+fn client_rate_key(
+    headers: &HeaderMap,
+    extensions: &axum::http::Extensions,
+    trust_proxy: bool,
+) -> String {
     let peer_ip = extensions
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
         .map(|c| c.0.ip())
         .or_else(|| extensions.get::<SocketAddr>().map(|a| a.ip()));
     if let Some(ip) = peer_ip {
-        if ip.is_loopback() {
+        if trust_proxy && ip.is_loopback() {
             if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
                 // Use the right-most non-empty IP appended by the trusted local proxy
                 // (left-most entries are client-controlled even behind a proxy).
@@ -218,7 +234,7 @@ fn check_public_rate_limit(
     if state.config.compat.disable_rate_limit || state.rate_limiter.is_disabled() {
         return Ok(());
     }
-    let key = client_rate_key(headers, ext);
+    let key = client_rate_key(headers, ext, trust_proxy_enabled());
     state.rate_limiter.check_key(scope, &key, limit)
 }
 
@@ -593,26 +609,40 @@ mod rate_key_tests {
     use axum::http::HeaderValue;
 
     #[test]
-    fn xff_cannot_be_spoofed_by_non_loopback_clients() {
+    fn xff_is_ignored_by_default_and_cannot_be_spoofed_by_non_loopback_clients() {
         let mut headers = HeaderMap::new();
         headers.insert("x-forwarded-for", HeaderValue::from_static("1.1.1.1"));
         let mut ext = axum::http::Extensions::new();
         ext.insert(axum::extract::ConnectInfo(
             "203.0.113.7:5555".parse::<SocketAddr>().unwrap(),
         ));
-        assert_eq!(client_rate_key(&headers, &ext), "203.0.113.7");
+        assert_eq!(client_rate_key(&headers, &ext, false), "203.0.113.7");
+        assert_eq!(client_rate_key(&headers, &ext, true), "203.0.113.7");
 
-        // Loopback reverse proxy: right-most (proxy-appended) IP wins.
+        // Default (trust_proxy=false): even a loopback peer's XFF is ignored (slowapi parity).
         ext.insert(axum::extract::ConnectInfo(
             "127.0.0.1:5555".parse::<SocketAddr>().unwrap(),
         ));
-        headers.insert("x-forwarded-for", HeaderValue::from_static("1.1.1.1, 203.0.113.9"));
-        assert_eq!(client_rate_key(&headers, &ext), "203.0.113.9");
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.1.1.1, 203.0.113.9"),
+        );
+        assert_eq!(client_rate_key(&headers, &ext, false), "127.0.0.1");
+
+        // trust_proxy=true + loopback reverse proxy: right-most (proxy-appended) IP wins.
+        assert_eq!(client_rate_key(&headers, &ext, true), "203.0.113.9");
 
         headers.insert("x-forwarded-for", HeaderValue::from_static("garbage"));
-        assert_eq!(client_rate_key(&headers, &ext), "127.0.0.1");
+        assert_eq!(client_rate_key(&headers, &ext, true), "127.0.0.1");
 
         let empty_ext = axum::http::Extensions::new();
-        assert_eq!(client_rate_key(&headers, &empty_ext), "no-peer-bucket");
+        assert_eq!(
+            client_rate_key(&headers, &empty_ext, true),
+            "no-peer-bucket"
+        );
+        assert_eq!(
+            client_rate_key(&headers, &empty_ext, false),
+            "no-peer-bucket"
+        );
     }
 }
