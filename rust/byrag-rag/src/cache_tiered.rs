@@ -41,8 +41,8 @@ pub(crate) fn redis_retry_cooldown_for_failures(failures: u32, base_secs: f64, m
 }
 const L2_READ_TTL_SECS: u64 = 120;
 const EMBED_L2_READ_TTL_SECS: u64 = 1800;
-const REDIS_CONNECT_TIMEOUT: Duration = Duration::from_millis(1200);
-const REDIS_RESPONSE_TIMEOUT: Duration = Duration::from_millis(1200);
+const REDIS_CONNECT_TIMEOUT: Duration = Duration::from_millis(3600);
+const REDIS_RESPONSE_TIMEOUT: Duration = Duration::from_millis(3600);
 const EMBED_L1_DEFAULT_CAPACITY: usize = 2048;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -290,7 +290,7 @@ impl RedisLink {
         let cmd = redis::cmd("PING");
         let op = self.query(&cmd);
         matches!(
-            tokio::time::timeout(self.inner.response_timeout + Duration::from_millis(300), op)
+            tokio::time::timeout(self.inner.response_timeout + Duration::from_millis(900), op)
                 .await,
             Ok(Ok(_))
         )
@@ -486,7 +486,7 @@ impl TieredCache {
         }
         let redis = self.redis.as_ref()?;
         let raw = tokio::time::timeout(
-            Duration::from_millis(1500),
+            Duration::from_millis(4500),
             redis.query(redis::cmd("GET").arg(key)),
         )
         .await
@@ -522,7 +522,7 @@ impl TieredCache {
         };
         let ttl_secs = self.ttl.as_secs().max(1);
         let result = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(6),
             redis.query(redis::cmd("SETEX").arg(&key).arg(ttl_secs).arg(payload)),
         )
         .await;
@@ -566,7 +566,7 @@ impl TieredCache {
             return None;
         }
         let raw = tokio::time::timeout(
-            Duration::from_millis(1500),
+            Duration::from_millis(4500),
             redis.query(redis::cmd("GET").arg(key)),
         )
         .await

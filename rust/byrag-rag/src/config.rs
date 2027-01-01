@@ -441,7 +441,7 @@ impl Config {
                 api_key,
                 model: env.text("LLM_MODEL").or_else(|| env.text("DEPLOYMENT_NAME")),
                     azure_api_version: env.text("AZURE_OPENAI_API_VERSION").unwrap_or_else(|| "2024-10-21".to_string()),
-                timeout: env.seconds("LLM_TIMEOUT", 120.0),
+                timeout: env.seconds("LLM_TIMEOUT", 1200.0),
                 reasoning_effort: env.text("LLM_REASONING_EFFORT").or(Some("low".to_string())),
                 max_retries: env.number("LLM_MAX_RETRIES", 2.0).clamp(0.0, 5.0) as u32,
                 answer_max_tokens: env.number("ANSWER_MAX_TOKENS", 1024.0).clamp(64.0, 32768.0) as u32,
@@ -452,7 +452,7 @@ impl Config {
                 api_key: secret("EMBEDDING_API_KEY"),
                 model: env.text("EMBEDDING_MODEL")
                     .unwrap_or_else(|| "jinaai/jina-embeddings-v5-omni-small".to_string()),
-                timeout: env.seconds("EMBEDDING_TIMEOUT", 60.0),
+                timeout: env.seconds("EMBEDDING_TIMEOUT", 180.0),
                 batch_size: env.number("EMBEDDING_BATCH_SIZE", 64.0).clamp(1.0, 512.0) as usize,
                 // Not trimmed: a trailing space is part of the prefix ("Query: ").
                 query_prefix: lookup("EMBEDDING_QUERY_PREFIX").unwrap_or_default(),
@@ -463,18 +463,18 @@ impl Config {
                 api_key: secret("RERANK_API_KEY"),
                 model: env.text("RERANK_MODEL")
                     .unwrap_or_else(|| "jinaai/jina-reranker-v3.5".to_string()),
-                timeout: env.seconds("RERANK_TIMEOUT", 15.0),
+                timeout: env.seconds("RERANK_TIMEOUT", 45.0),
             },
             decision: DecisionConfig {
                 url: env.text("DECISION_API_URL"),
                 api_key: secret("DECISION_API_KEY"),
-                timeout: env.seconds("DECISION_TIMEOUT", 4.5),
+                timeout: env.seconds("DECISION_TIMEOUT", 13.5),
                 max_retries: env.number("DECISION_MAX_RETRIES", 2.0).clamp(0.0, 5.0) as u32,
             },
             qdrant: QdrantConfig {
                 url: env.text("QDRANT_URL"),
                 api_key: secret("QDRANT_API_KEY"),
-                timeout: env.seconds("QDRANT_TIMEOUT", 3.0),
+                timeout: env.seconds("QDRANT_TIMEOUT", 9.0),
                 auth_mode: env.text("QDRANT_AUTH_MODE").and_then(|raw| match raw.to_ascii_lowercase().as_str() {
                     "bearer" => Some(QdrantAuthMode::Bearer),
                     "api-key" | "api_key" => Some(QdrantAuthMode::ApiKey),
@@ -492,7 +492,7 @@ impl Config {
                 http_url: env.text("NEO4J_HTTP_URL"),
                 http_auth: secret("NEO4J_HTTP_AUTH"),
                 bolt_uri: env.text("NEO4J_URI"),
-                timeout: env.seconds("NEO4J_TIMEOUT", 5.0),
+                timeout: env.seconds("NEO4J_TIMEOUT", 15.0),
             },
             graph: GraphConfig {
                 max_relations: env.number("GRAPH_CONTEXT_MAX_RELATIONS", 50.0).clamp(1.0, 500.0) as usize,
@@ -606,15 +606,15 @@ mod tests {
     fn defaults_match_the_documented_values() {
         let config = config(&[]);
         assert_eq!(config.llm.provider, LlmProvider::OpenAiResponses);
-        assert_eq!(config.llm.timeout, Duration::from_secs(120));
+        assert_eq!(config.llm.timeout, Duration::from_secs(1200));
         assert_eq!(config.llm.reasoning_effort.as_deref(), Some("low"));
         assert_eq!(config.embedding.model, "jinaai/jina-embeddings-v5-omni-small");
         assert_eq!(config.embedding.batch_size, 64);
         assert_eq!(config.embedding.query_prefix, "");
         assert_eq!(config.rerank.model, "jinaai/jina-reranker-v3.5");
-        assert_eq!(config.rerank.timeout, Duration::from_secs(15));
-        assert_eq!(config.decision.timeout, Duration::from_millis(4500));
-        assert_eq!(config.qdrant.timeout, Duration::from_secs(3));
+        assert_eq!(config.rerank.timeout, Duration::from_secs(45));
+        assert_eq!(config.decision.timeout, Duration::from_millis(13500));
+        assert_eq!(config.qdrant.timeout, Duration::from_secs(9));
         assert_eq!(config.qdrant.documents_collection, "byrag_documents");
         assert_eq!(config.qdrant.questions_collection, "byrag_questions");
         assert_eq!(config.qdrant.vector_size, 1024);
@@ -664,7 +664,7 @@ mod tests {
     #[test]
     fn malformed_numbers_fall_back_to_defaults() {
         let config = config(&[("LLM_TIMEOUT", "soon"), ("EMBEDDING_BATCH_SIZE", "-3")]);
-        assert_eq!(config.llm.timeout, Duration::from_secs(120));
+        assert_eq!(config.llm.timeout, Duration::from_secs(1200));
         assert_eq!(config.embedding.batch_size, 1);
     }
 

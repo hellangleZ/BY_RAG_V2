@@ -334,8 +334,8 @@ fn build_fetch_client(allow_private_for_test: bool) -> Result<reqwest::Client, S
     }
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(45))
+        .timeout(Duration::from_secs(45))
         .user_agent(USER_AGENT)
         // Never honor ambient HTTP_PROXY / HTTPS_PROXY / ALL_PROXY, which could
         // forward requests (including redirects) to internal targets unchecked.

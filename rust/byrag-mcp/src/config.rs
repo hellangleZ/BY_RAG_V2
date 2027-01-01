@@ -46,9 +46,9 @@ pub const DEFAULT_ACTOR_ROLE: &str = "user";
 /// Default bind address of the HTTP transport.
 pub const DEFAULT_BIND: &str = "127.0.0.1:8099";
 /// Default deadline of a memory call.
-pub const DEFAULT_MEMORY_TIMEOUT_MS: u64 = 15_000;
+pub const DEFAULT_MEMORY_TIMEOUT_MS: u64 = 45_000;
 /// Default deadline of a RAG or graph call.
-pub const DEFAULT_RAG_TIMEOUT_MS: u64 = 120_000;
+pub const DEFAULT_RAG_TIMEOUT_MS: u64 = 1_200_000;
 
 /// Everything the adapter needs, read from the environment.
 #[derive(Clone)]
@@ -198,8 +198,8 @@ mod tests {
         assert_eq!(config.rag_jwt, None);
         assert_eq!(config.actor_user_id, None);
         assert_eq!(config.context_url, None);
-        assert_eq!(config.memory_timeout, Duration::from_millis(15_000));
-        assert_eq!(config.rag_timeout, Duration::from_millis(120_000));
+        assert_eq!(config.memory_timeout, Duration::from_millis(45_000));
+        assert_eq!(config.rag_timeout, Duration::from_millis(1_200_000));
     }
 
     #[test]

@@ -71,8 +71,8 @@ use crate::service::MemoryService;
 /// budget (default 60%, min 500 ms, configurable via
 /// `EMBEDDING_PRIMING_TIMEOUT_MS`) lets priming finish once so all lanes finish
 /// well inside the deadline.
-const PRIMING_TIMEOUT_MIN: Duration = Duration::from_millis(500);
-const PRIMING_TIMEOUT_MAX: Duration = Duration::from_millis(1_200);
+const PRIMING_TIMEOUT_MIN: Duration = Duration::from_millis(1_500);
+const PRIMING_TIMEOUT_MAX: Duration = Duration::from_millis(3_600);
 
 /// How long priming may take: `EMBEDDING_PRIMING_TIMEOUT_MS` when set, otherwise
 /// 60% of the batch deadline clamped to [500 ms, 1200 ms] (and never exceeding
@@ -626,15 +626,15 @@ mod tests {
 
     #[test]
     fn the_priming_timeout_gives_enough_budget_for_remote_batch_embedding() {
-        // 60% of 1500 ms = 900 ms (previously 375 ms which timed out on remote embedding).
+        // 60% of 4500 ms (default retrieve timeout) = 2700 ms.
         assert_eq!(
-            priming_timeout(Duration::from_millis(1500)),
-            Duration::from_millis(900)
+            priming_timeout(Duration::from_millis(4500)),
+            Duration::from_millis(2700)
         );
-        // 60% of 900 ms (AMF context default) = 540 ms (> PRIMING_TIMEOUT_MIN).
+        // 60% of 450 ms is below PRIMING_TIMEOUT_MIN (1500 ms), clamped to 1500 ms and then capped by deadline.
         assert_eq!(
-            priming_timeout(Duration::from_millis(900)),
-            Duration::from_millis(540)
+            priming_timeout(Duration::from_millis(2000)),
+            Duration::from_millis(1500)
         );
         // Never exceed the total batch deadline, and never below 50 ms even for tiny deadlines.
         assert_eq!(
@@ -642,7 +642,7 @@ mod tests {
             Duration::from_millis(100)
         );
         assert_eq!(
-            priming_timeout(Duration::from_millis(5000)),
+            priming_timeout(Duration::from_millis(10_000)),
             PRIMING_TIMEOUT_MAX
         );
     }

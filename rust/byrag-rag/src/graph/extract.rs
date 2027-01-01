@@ -20,7 +20,7 @@ use crate::util::truncate_chars;
 /// Longest text accepted by `/graph/build`, in characters.
 pub const MAX_BUILD_TEXT_CHARS: usize = 200_000;
 /// Per-chunk extraction timeout.
-pub const EXTRACTION_TIMEOUT_SECS: u64 = 120;
+pub const EXTRACTION_TIMEOUT_SECS: u64 = 1200;
 
 const SYSTEM_PROMPT: &str = "你是一个知识图谱抽取助手。请从给定文本中抽取实体和关系，只输出一个 JSON 对象，不要输出 Markdown 代码块或任何解释。\
 JSON 结构严格为：{\"entities\":[{\"name\":\"实体名\",\"type\":\"实体类型\",\"description\":\"一句话描述\"}],\
