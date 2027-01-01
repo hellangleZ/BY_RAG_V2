@@ -7,7 +7,6 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
-use crate::tier::Scope;
 
 /// Metadata object (`{string: any}`).
 pub type Metadata = Map<String, Value>;
@@ -425,8 +424,8 @@ pub struct DeleteByPathRequest {
     pub actor_role: Option<String>,
 }
 
-/// The three accepted write scopes.
-pub const WRITE_SCOPES: [Scope; 3] = [Scope::User, Scope::Project, Scope::Workspace];
+/// Canonical built-in scope labels. Open string scope labels (e.g. `conversation`) are also accepted.
+pub const WRITE_SCOPES: [&str; 3] = ["user", "project", "workspace"];
 
 /// Accept an integer, a numeric string, or `null` for optional integer fields.
 fn lenient_i64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {

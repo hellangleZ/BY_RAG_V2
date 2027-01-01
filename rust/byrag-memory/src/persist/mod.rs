@@ -290,7 +290,7 @@ fn row_for(
         path: path.to_string(),
         line,
         tier: plan.tier,
-        scope: plan.scope,
+        scope: plan.scope.clone(),
         memory_kind: plan.memory_kind(),
         owner_user_id: plan.owner.clone(),
         created_at: prepared.created_at.clone(),
