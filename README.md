@@ -83,7 +83,7 @@ export AZURE_OPENAI_ENDPOINT="https://<your-resource>.openai.azure.com"
 export AZURE_OPENAI_API_KEY="<your-azure-api-key>"   # azure_openai 读取此变量（非 LLM_API_KEY）
 export DEPLOYMENT_NAME="gpt-4o"                      # 部署名；也可用 LLM_MODEL（LLM_MODEL 优先于 DEPLOYMENT_NAME）
 export AZURE_OPENAI_API_VERSION="2024-10-21"         # 默认值即 2024-10-21，可省略
-# 注意：azure_openai 的超时/重试沿用 LLM_TIMEOUT（默认 120s）与 LLM_MAX_RETRIES（默认 2）；
+# 注意：azure_openai 的超时/重试沿用 LLM_TIMEOUT（Rust 默认 1200s（20 分钟），Python 原版默认 120s）与 LLM_MAX_RETRIES（默认 2）；
 # Azure Embedding 请使用通用 EMBEDDING_BASE_URL / EMBEDDING_API_KEY / EMBEDDING_MODEL 配置。
 ```
 

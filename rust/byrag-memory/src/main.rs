@@ -13,10 +13,10 @@
 //! | `EMBEDDING_BASE_URL`, `EMBEDDING_API_KEY`, `EMBEDDING_MODEL` | embeddings (optional) |
 //! | `RERANK_BASE_URL`, `RERANK_API_KEY`, `RERANK_MODEL` | reranker (optional) |
 //! | `VECTOR_DIM` | embedding dimension (default 1024) |
-//! | `QDRANT_TIMEOUT` | Qdrant search request timeout in seconds (default 0.8) |
-//! | `QDRANT_WRITE_TIMEOUT` | Qdrant collection/upsert/delete timeout in seconds (default 10) |
-//! | `EMBEDDING_QUERY_TIMEOUT` | timeout of embedding a search query in seconds (default 0.8) |
-//! | `EMBEDDING_WRITE_TIMEOUT` | timeout of embedding entries on write in seconds (default 15) |
+//! | `QDRANT_TIMEOUT` | Qdrant search request timeout in seconds (default 2.4) |
+//! | `QDRANT_WRITE_TIMEOUT` | Qdrant collection/upsert/delete timeout in seconds (default 30) |
+//! | `EMBEDDING_QUERY_TIMEOUT` | timeout of embedding a search query in seconds (default 2.4) |
+//! | `EMBEDDING_WRITE_TIMEOUT` | timeout of embedding entries on write in seconds (default 45) |
 //! | `EMBEDDING_TIMEOUT` | legacy: sets both embedding timeouts when the specific ones are unset |
 //! | `EMBEDDING_MAX_WORKERS` | max concurrent upstream `/embeddings` requests (also accepts `EMBEDDING_MAX_CONCURRENCY`, default 4) |
 //! | `EMBEDDING_COALESCE_WINDOW_MS` | window (ms) merging concurrent query misses into one batched request (default 8; 0 disables, faster for high concurrency) |

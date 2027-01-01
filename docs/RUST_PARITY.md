@@ -283,7 +283,7 @@ For **AzureOpenAi**, `base_url` is `AZURE_OPENAI_ENDPOINT` (falling back to `LLM
 | `AZURE_OPENAI_API_VERSION` | `2024-10-21` | Query parameter `api-version` appended to Azure Chat Completions URLs. |
 | `AZURE_OPENAI_TIMEOUT` / `AZURE_OPENAI_MAX_RETRIES` | — | Python-only; Rust uses `LLM_TIMEOUT` and `LLM_MAX_RETRIES` for all LLM providers. |
 | `LLM_REASONING_EFFORT` | `low` | Sent as `reasoning: {effort}` for Responses API (`minimal`/`low`/`medium`/`high`). Reasoning model names (`gpt-5*`, `o1*`, `o3*`, `o4*`, names containing `muse`) receive `max_completion_tokens` (chat) / `max_output_tokens` floor of 1024 and omit `temperature`. |
-| `LLM_TIMEOUT` | `120` | Per-request LLM HTTP timeout in seconds (also used by streaming). |
+| `LLM_TIMEOUT` | `1200` (20 min; Python original `120`) | Per-request LLM HTTP timeout in seconds (also used by streaming; allows complex multi-step reasoning/tool schedules to complete). |
 | `LLM_MAX_RETRIES` | `2` (clamped 0..5) | Additional retry attempts on 429 / 5xx / transport errors with backoff+jitter. |
 | `ANSWER_MAX_TOKENS` | `1024` (64..32768) | Maximum output tokens for final answers. |
 | `AZURE_OPENAI_EMBEDDING_MODEL` | Python embedding fallback | Not read by Rust; use remote `EMBEDDING_*` (see 6.3). |
@@ -296,19 +296,19 @@ For **AzureOpenAi**, `base_url` is `AZURE_OPENAI_ENDPOINT` (falling back to `LLM
 | `EMBEDDING_MODEL` | `jinaai/jina-embeddings-v5-omni-small` | Embedding model name. Vector dimension must match `QDRANT_VECTOR_SIZE` (default 1024 for Jina v5 small). |
 | `EMBEDDING_QUERY_PREFIX` | `""` | Prepended to **queries** (not documents), e.g. `"Query: "` for Jina v5. Trailing spaces are preserved; server-side only (client `vectorizer_params` is rejected with HTTP 422 per PR #2). |
 | `EMBEDDING_BATCH_SIZE` | `64` (1..512) | Number of texts per embedding HTTP batch. |
-| `EMBEDDING_TIMEOUT` | `60` | Embedding HTTP timeout in seconds. |
+| `EMBEDDING_TIMEOUT` | `180` | Embedding HTTP timeout in seconds. |
 | `EMBEDDING_MAX_WORKERS` | `4` (1..64) | Shared gate on concurrent upstream `/embeddings` HTTP requests across ALL callers (queries, builds, `byrag-mem` vector recall; also accepts `EMBEDDING_MAX_CONCURRENCY` for `byrag-mem` / `byrag-vector`). Overridable in code via `EmbeddingClient::with_max_concurrency` / `MemoryVectorIndex::with_max_concurrency`. |
 | `EMBEDDING_COALESCE_WINDOW_MS` | `8` (0..1000; `byrag-mem` / `byrag-vector`) | Coalescing window that merges concurrent single-query embedding cache misses into ONE batched `/embeddings` request (avoids upstream lock pileup under concurrency). Set `0` to disable coalescing. |
 | `EMBEDDING_COALESCE_MAX_BATCH` | `16` (1..2048; `byrag-mem` / `byrag-vector`) | Maximum number of query texts merged into one coalesced `/embeddings` request. |
-| `EMBEDDING_PRIMING_TIMEOUT_MS` | 60% of request `timeout_ms`, clamped to 500..1200 ms (`byrag-mem` batch retrieve) | Budget allowed for one batched embedding priming step per `/v1/memory/retrieve`, so all lanes share the primed vectors instead of re-embedding individually on timeout. |
+| `EMBEDDING_PRIMING_TIMEOUT_MS` | 60% of request `timeout_ms`, clamped to 1500..3600 ms (`byrag-mem` batch retrieve) | Budget allowed for one batched embedding priming step per `/v1/memory/retrieve`, so all lanes share the primed vectors instead of re-embedding individually on timeout. |
 | `RERANK_BASE_URL` | unset | Cross-encoder base URL; Rust posts to `{RERANK_BASE_URL}/rerank` (set `RERANK_BASE_URL=http://host:port/v1` like Python — **not** including `/rerank`). |
 | `RERANK_API_KEY` | `""` | `Authorization: Bearer` for reranker. |
 | `RERANK_MODEL` | `jinaai/jina-reranker-v3.5` | Reranker model name. |
-| `RERANK_TIMEOUT` | `15` | Rerank HTTP timeout in seconds. Fail-open (RRF order used on error). |
+| `RERANK_TIMEOUT` | `45` | Rerank HTTP timeout in seconds. Fail-open (RRF order used on error). |
 | `DECISION_API_URL` | unset | NVIDIA Nemotron Decision endpoint URL (e.g. `http://host:8031/decide`), used for zero-token routing (only when `auto_route=true`) and groundedness checks (`check_groundedness=true`). Unset = decision features disabled. |
 | `DECISION_MODEL` | `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16` | Label reported in `/api/cluster/status` `models.decision.model` (read dynamically from env; blank/unset falls back to the default). Does not change the decision client request body (which posts `{state, questions}` without a model field). |
 | `DECISION_API_KEY` | `""` | Token/key for decision service. |
-| `DECISION_TIMEOUT` | `4.5` | Total decision call budget in seconds. |
+| `DECISION_TIMEOUT` | `13.5` | Total decision call budget in seconds. |
 | `DECISION_MAX_RETRIES` | `2` (0..5) | Extra attempts on transient failure. |
 | `DEFAULT_LOCAL_MODEL_NAME` | `all-MiniLM-L6-v2` | Stored in `CompatConfig.default_local_model_name` for metadata parity; Rust runs **remote** `EMBEDDING_BASE_URL` embeddings (no local `sentence-transformers`/PyTorch). |
 | `DEFAULT_LOCAL_DEVICE` | `cpu` | Stored in `CompatConfig.default_local_device` for metadata parity; no local PyTorch device used. |
@@ -323,7 +323,7 @@ For **AzureOpenAi**, `base_url` is `AZURE_OPENAI_ENDPOINT` (falling back to `LLM
 | `QDRANT_DOCUMENTS_COLLECTION` | `byrag_documents` | Collection for chunk vectors. |
 | `QDRANT_QUESTIONS_COLLECTION` | `byrag_questions` | Collection for generated question vectors. |
 | `QDRANT_VECTOR_SIZE` | `1024` (1..65536) | Vector dimension used when creating collections and validating query vectors. **Must match your embedding model's dimension.** |
-| `QDRANT_TIMEOUT` | `3` | Qdrant HTTP request timeout in seconds. |
+| `QDRANT_TIMEOUT` | `9` | Qdrant HTTP request timeout in seconds. |
 | `QDRANT_ENSURE_COLLECTIONS` | `1` (anything except `0` is true) | Checked by `byrag-rag-server` at startup (`main.rs`): best-effort create both collections with Cosine distance. Failures log a warning and do not block startup. |
 
 ### 6.5 Neo4j
@@ -333,7 +333,7 @@ For **AzureOpenAi**, `base_url` is `AZURE_OPENAI_ENDPOINT` (falling back to `LLM
 | `NEO4J_HTTP_AUTH` | unset | **Sent verbatim as the `Authorization` header value** by `Neo4jClient` (`self.config.http_auth.expose()`) whenever non-empty. Must include the scheme: `Basic <base64(NEO4J_USER:NEO4J_PASSWORD)>` for bundled Neo4j, or `Bearer <token>` for an auth gateway. Generate manually with `printf 'Basic %s' "$(printf '%s:%s' "$NEO4J_USER" "$NEO4J_PASSWORD" \| base64)"`. **Both bundled compose files compute this automatically** when `NEO4J_HTTP_AUTH` is unset/empty (see §6.9 and §7). `config.rs` itself does not synthesize it from `NEO4J_USER`/`NEO4J_PASSWORD` — when running a binary natively, set `NEO4J_HTTP_AUTH` explicitly. |
 | `NEO4J_URI` | unset in `config.rs` (`bolt://neo4j:7687` in cluster compose; `bolt://localhost:7687` typical Python) | Bolt URI. Rust does not run Bolt queries; `parse_bolt_uri` extracts host/port for a fast TCP reachability probe (`is_reachable`, 800ms timeout, cached ~10s; also skipped once a Cypher query succeeds in-process). If `NEO4J_URI` is unset, `is_reachable()` returns `true` whenever `NEO4J_HTTP_URL` is configured. |
 | `NEO4J_USER` / `NEO4J_PASSWORD` | `neo4j` / **none (required)** — compose enforces `${NEO4J_PASSWORD:?Set NEO4J_PASSWORD ...}` (no `password123` fallback) | Used by the **bundled Neo4j container** (`NEO4J_AUTH=${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD}`) and passed to API/worker containers by compose so the entrypoint wrapper derives `NEO4J_HTTP_AUTH`. Use a strong password without `/` (e.g. `openssl rand -hex 24`) so the `user/password` delimiter stays unambiguous and `Basic base64(user:password)` matches. Rust `Neo4jClient` itself only reads `NEO4J_HTTP_AUTH`. |
-| `NEO4J_TIMEOUT` | `5` s | HTTP transaction request timeout in seconds. |
+| `NEO4J_TIMEOUT` | `15` s | HTTP transaction request timeout in seconds. |
 | `NEO4J_CONNECTION_TIMEOUT` (default `5.0`), `NEO4J_MAX_CONNECTION_POOL_SIZE` (default `50`) | Python Bolt driver settings | Replaced in Rust by pooled HTTP `reqwest::Client` with `NEO4J_TIMEOUT`. |
 
 ### 6.6 Storage, Ingestion & Graph Bounds

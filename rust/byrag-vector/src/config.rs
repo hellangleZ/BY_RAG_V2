@@ -14,11 +14,11 @@
 //!
 //! | Variable | Default | Applies to |
 //! |---|---|---|
-//! | `EMBEDDING_QUERY_TIMEOUT` | 0.8 s | embedding a search query |
-//! | `EMBEDDING_WRITE_TIMEOUT` | 15 s | embedding entries on write / rebuild |
+//! | `EMBEDDING_QUERY_TIMEOUT` | 2.4 s | embedding a search query |
+//! | `EMBEDDING_WRITE_TIMEOUT` | 45 s | embedding entries on write / rebuild |
 //! | `EMBEDDING_TIMEOUT` | — | legacy: both of the above |
-//! | `QDRANT_TIMEOUT` | 0.8 s | the Qdrant search request |
-//! | `QDRANT_WRITE_TIMEOUT` | 10 s | collection check, upsert, delete |
+//! | `QDRANT_TIMEOUT` | 2.4 s | the Qdrant search request |
+//! | `QDRANT_WRITE_TIMEOUT` | 30 s | collection check, upsert, delete |
 //!
 //! ## Query-vector cache
 //!
@@ -41,15 +41,15 @@ pub const DEFAULT_COLLECTION: &str = "byrag_amf_memory";
 /// Default embedding dimension.
 pub const DEFAULT_VECTOR_DIM: usize = 1024;
 /// Default embedding request timeout for entry writes, in seconds.
-pub const DEFAULT_EMBEDDING_WRITE_TIMEOUT_SECS: f64 = 15.0;
+pub const DEFAULT_EMBEDDING_WRITE_TIMEOUT_SECS: f64 = 45.0;
 /// Default embedding request timeout for search queries, in seconds.
-pub const DEFAULT_EMBEDDING_QUERY_TIMEOUT_SECS: f64 = 0.8;
+pub const DEFAULT_EMBEDDING_QUERY_TIMEOUT_SECS: f64 = 2.4;
 /// Default rerank request timeout, in seconds.
-pub const DEFAULT_RERANK_TIMEOUT_SECS: f64 = 5.0;
+pub const DEFAULT_RERANK_TIMEOUT_SECS: f64 = 15.0;
 /// Default Qdrant search request timeout, in seconds.
-pub const DEFAULT_QDRANT_TIMEOUT_SECS: f64 = 0.8;
+pub const DEFAULT_QDRANT_TIMEOUT_SECS: f64 = 2.4;
 /// Default Qdrant write request timeout (collection, upsert, delete), in seconds.
-pub const DEFAULT_QDRANT_WRITE_TIMEOUT_SECS: f64 = 10.0;
+pub const DEFAULT_QDRANT_WRITE_TIMEOUT_SECS: f64 = 30.0;
 /// Default number of cached query vectors.
 pub const DEFAULT_QUERY_VECTOR_CACHE_CAPACITY: usize = 256;
 /// Default lifetime of a cached query vector, in seconds (`0` disables the cache).
@@ -576,12 +576,12 @@ mod tests {
     }
 
     #[test]
-    fn recall_timeouts_default_to_the_sub_second_budget() {
+    fn recall_timeouts_have_network_tolerant_defaults() {
         let config = VectorConfig::from_lookup(lookup(&[]));
-        assert_eq!(config.embedding.query_timeout, Duration::from_millis(800));
-        assert_eq!(config.embedding.write_timeout, Duration::from_secs(15));
-        assert_eq!(config.qdrant.timeout, Duration::from_millis(800));
-        assert_eq!(config.qdrant.write_timeout, Duration::from_secs(10));
+        assert_eq!(config.embedding.query_timeout, Duration::from_millis(2400));
+        assert_eq!(config.embedding.write_timeout, Duration::from_secs(45));
+        assert_eq!(config.qdrant.timeout, Duration::from_millis(2400));
+        assert_eq!(config.qdrant.write_timeout, Duration::from_secs(30));
     }
 
     #[test]
@@ -605,7 +605,7 @@ mod tests {
         assert_eq!(legacy.embedding.query_timeout, Duration::from_millis(2500));
         assert_eq!(legacy.embedding.write_timeout, Duration::from_millis(2500));
         assert_eq!(legacy.qdrant.timeout, Duration::from_millis(500));
-        assert_eq!(legacy.qdrant.write_timeout, Duration::from_secs(10));
+        assert_eq!(legacy.qdrant.write_timeout, Duration::from_secs(30));
     }
 
     #[test]

@@ -176,9 +176,9 @@ pub struct StatusRequest {
 /// Maximum number of queries in one `POST /v1/memory/retrieve` request.
 pub const MAX_RETRIEVE_QUERIES: usize = 16;
 /// Default overall deadline of a retrieve request, in milliseconds.
-pub const DEFAULT_RETRIEVE_TIMEOUT_MS: i64 = 1_500;
+pub const DEFAULT_RETRIEVE_TIMEOUT_MS: i64 = 4_500;
 /// Upper bound of the overall retrieve deadline, in milliseconds.
-pub const MAX_RETRIEVE_TIMEOUT_MS: i64 = 5_000;
+pub const MAX_RETRIEVE_TIMEOUT_MS: i64 = 15_000;
 /// Maximum length of a query `name`.
 pub const MAX_RETRIEVE_NAME_LEN: usize = 64;
 
@@ -201,7 +201,7 @@ pub struct RetrieveRequest {
     pub actor_role: Option<String>,
     /// The queries to run; at most [`MAX_RETRIEVE_QUERIES`], names unique.
     pub queries: Vec<RetrieveQuery>,
-    /// Overall deadline in milliseconds (default 1500, capped at 5000).
+    /// Overall deadline in milliseconds (default 4500, capped at 15000).
     #[serde(default, deserialize_with = "lenient_i64")]
     pub timeout_ms: Option<i64>,
 }
