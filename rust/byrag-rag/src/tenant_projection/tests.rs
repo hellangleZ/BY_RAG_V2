@@ -208,3 +208,105 @@ fn tenant_deactivation_and_explicit_internal_id_guards_hold() {
         .upsert_tenant("evil", None, None, None, None, Some("anonymous"))
         .is_err());
 }
+
+#[test]
+fn concurrent_invite_redeem_is_atomic_single_winner() {
+    let (_dir, store) = store();
+    let store = std::sync::Arc::new(store);
+    let native = store
+        .auth
+        .register("raceboss", "Passw0rd", Some("Race Tenant"))
+        .unwrap();
+    let invite = store
+        .create_invite(&native.tenant_id, "raceboss", Some(600), None)
+        .unwrap();
+
+    let handles: Vec<_> = (0..8)
+        .map(|index| {
+            let store = std::sync::Arc::clone(&store);
+            let token = invite.invite_token.clone();
+            std::thread::spawn(move || {
+                let ext = format!("racer-{index}");
+                (ext.clone(), store.redeem_invite(&token, &ext))
+            })
+        })
+        .collect();
+
+    let mut winners = Vec::new();
+    for handle in handles {
+        let (ext, result) = handle.join().expect("thread join");
+        match result {
+            Ok(row) => {
+                assert_eq!(row.internal_tenant_id, native.tenant_id);
+                assert_eq!(row.binding_kind.as_deref(), Some("invite"));
+                assert_eq!(row.workspace_isolation, "shared");
+                winners.push(ext);
+            }
+            Err(ApiError::BadRequest(msg)) => {
+                assert_eq!(msg, super::binding::INVITE_UNUSABLE_MESSAGE);
+            }
+            Err(other) => panic!("unexpected error for {ext}: {other:?}"),
+        }
+    }
+    assert_eq!(winners.len(), 1, "exactly one concurrent redeem must win");
+
+    let bindings = store.list_bindings().unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].external_tenant_id, winners[0]);
+    assert_eq!(bindings[0].tenant_name.as_deref(), Some("Race Tenant"));
+}
+
+#[test]
+fn master_binding_rebind_and_unbind_keep_native_tenants_intact() {
+    let (_dir, store) = store();
+    let n1 = store
+        .auth
+        .register("owner_a", "Passw0rd", Some("Corpus A"))
+        .unwrap()
+        .tenant_id;
+    let n2 = store
+        .auth
+        .register("owner_b", "Passw0rd", Some("Corpus B"))
+        .unwrap()
+        .tenant_id;
+
+    // Pre-existing auto-projection rows for ext-tenant in separate mode.
+    let pre_ws = store.resolve_tenant("ext-tenant", Some("eng")).unwrap();
+    assert_ne!(pre_ws.internal_tenant_id, n1);
+
+    let (row1, created1) = store.create_master_binding("ext-tenant", &n1).unwrap();
+    assert!(created1);
+    assert_eq!(row1.internal_tenant_id, n1);
+    assert_eq!(row1.binding_kind.as_deref(), Some("master"));
+
+    // Re-binding same external tenant to a different native corpus moves the binding.
+    let (row2, _) = store.create_master_binding("ext-tenant", &n2).unwrap();
+    assert_eq!(row2.internal_tenant_id, n2);
+    assert_eq!(
+        row2.created_at, row1.created_at,
+        "preserves original row created_at"
+    );
+
+    // Both N1 and N2 are still present in `tenants`.
+    assert_eq!(store.auth.tenant_count().unwrap(), 3);
+
+    // Only master key path can unbind a master binding; native owner cannot.
+    let err = store.unbind("ext-tenant", Some(&n2)).unwrap_err();
+    assert!(matches!(err, ApiError::Forbidden(_)));
+    let unbound = store.unbind("ext-tenant", None).unwrap();
+    assert_eq!(unbound, n2);
+    assert!(store.list_bindings().unwrap().is_empty());
+    assert_eq!(
+        store.auth.tenant_count().unwrap(),
+        3,
+        "unbind never deletes tenants"
+    );
+
+    // After unbind, all workspaces resolve via ordinary auto-projection (never to N1/N2).
+    for ws in [None, Some("eng"), Some("ops")] {
+        let resolved = store.resolve_tenant("ext-tenant", ws).unwrap();
+        assert_ne!(resolved.internal_tenant_id, n1);
+        assert_ne!(resolved.internal_tenant_id, n2);
+        assert!(resolved.binding_kind.is_none());
+    }
+}
