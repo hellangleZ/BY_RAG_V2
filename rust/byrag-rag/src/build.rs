@@ -335,6 +335,21 @@ pub(crate) async fn generate_questions_strict(
     per_chunk: usize,
     concurrency: usize,
 ) -> ApiResult<Vec<(String, String)>> {
+    generate_questions_with_progress(llm, chunks, per_chunk, concurrency, None).await
+}
+
+/// Progress callback `(done_chunks, total_chunks)` invoked as each chunk's Q2Q completes.
+pub(crate) type Q2QProgress = std::sync::Arc<
+    dyn Fn(usize, usize) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+pub(crate) async fn generate_questions_with_progress(
+    llm: &LlmClient,
+    chunks: &[Chunk],
+    per_chunk: usize,
+    concurrency: usize,
+    on_progress: Option<Q2QProgress>,
+) -> ApiResult<Vec<(String, String)>> {
     if per_chunk == 0 || chunks.is_empty() || !llm.is_configured() {
         return Ok(Vec::new());
     }
@@ -347,18 +362,28 @@ pub(crate) async fn generate_questions_strict(
         .iter()
         .map(|chunk| (chunk.id.clone(), chunk.text.clone()))
         .collect();
-    let results = stream::iter(items.into_iter().map(|(chunk_id, text)| {
-        let options = options.clone();
-        async move {
-            let answer = llm
-                .complete(&question_messages(&text, per_chunk), &options)
-                .await;
-            (chunk_id, answer)
+    let total = items.len();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut stream = std::pin::pin!(
+        stream::iter(items.into_iter().map(|(chunk_id, text)| {
+            let options = options.clone();
+            async move {
+                let answer = llm
+                    .complete(&question_messages(&text, per_chunk), &options)
+                    .await;
+                (chunk_id, answer)
+            }
+        }))
+        .buffer_unordered(concurrency.max(1))
+    );
+    let mut results = Vec::with_capacity(total);
+    while let Some(item) = futures_util::StreamExt::next(&mut stream).await {
+        results.push(item);
+        if let Some(cb) = &on_progress {
+            let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            cb(n, total).await;
         }
-    }))
-    .buffer_unordered(concurrency.max(1))
-    .collect::<Vec<_>>()
-    .await;
+    }
 
     let mut generated = Vec::new();
     for (chunk_id, answer) in results {

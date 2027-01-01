@@ -685,6 +685,29 @@ pub async fn ingest_files(
     use_bm25: bool,
     generate_questions: bool,
 ) -> ApiResult<Value> {
+    ingest_files_with_progress(
+        state, tenant_id, files, chunk_sizes, use_bm25, generate_questions, None,
+    )
+    .await
+}
+
+/// Optional stage callback `(done_units, total_units, label)` used by async jobs.
+pub type IngestProgressFn = std::sync::Arc<
+    dyn Fn(u32, u32, &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[allow(clippy::too_many_arguments)]
+pub async fn ingest_files_with_progress(
+    state: &Arc<AppState>,
+    tenant_id: &str,
+    files: Vec<IngestFile>,
+    chunk_sizes: Vec<usize>,
+    use_bm25: bool,
+    generate_questions: bool,
+    on_stage: Option<IngestProgressFn>,
+) -> ApiResult<Value> {
     if files.is_empty() {
         return Err(ApiError::unprocessable("At least one file is required."));
     }
@@ -782,6 +805,9 @@ pub async fn ingest_files(
         .map(|(name, hash, _)| (name.clone(), hash.clone()))
         .collect();
     let all_chunks = extract_and_chunk_blocking(&to_process, &chunk_sizes).await?;
+    if let Some(cb) = &on_stage {
+        cb(0, all_chunks.len().max(1) as u32, &format!("已切分为 {} 个分块，准备生成问题", all_chunks.len())).await;
+    }
     // Exact budget enforced after chunking and before question generation / embedding.
     check_exact_chunk_budget(all_chunks.len(), state.config.build.max_chunks)?;
 
@@ -811,13 +837,25 @@ pub async fn ingest_files(
     // Phase 3: PR #2 Finding 11 — run Q2Q question generation BEFORE writing any file,
     // SQLite row, Qdrant point, or hash entry.
     let generated: Vec<(String, String)> = if generate_questions {
-        let generated = crate::build::generate_questions_strict(
+        let on_q2q: Option<crate::build::Q2QProgress> = on_stage.clone().map(|cb| {
+            std::sync::Arc::new(move |done: usize, total: usize| {
+                let cb = cb.clone();
+                Box::pin(async move {
+                    cb(done.min(total) as u32, total.max(1) as u32, "Q2Q 问题生成").await;
+                }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            }) as crate::build::Q2QProgress
+        });
+        let generated = crate::build::generate_questions_with_progress(
             &state.llm,
             &all_chunks,
             state.config.build.questions_per_chunk,
             state.config.build.question_concurrency,
+            on_q2q,
         )
         .await?;
+        if let Some(cb) = &on_stage {
+            cb(0, 1, "Q2Q 完成，正在向量化与写入索引").await;
+        }
         if generated.is_empty() {
             // Python: `if not new_questions: return {"status": "No new questions generated..."}`.
             // HTTP 200 via `/api/build` and worker-completed corpus result; commit NOTHING.

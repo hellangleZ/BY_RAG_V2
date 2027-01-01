@@ -38,7 +38,7 @@ use crate::ingest_files::{
 };
 use crate::ingest_pipeline::{
     check_build_rate_limit, effective_max_file_bytes, enforce_chunk_estimate,
-    enforce_parsed_chunk_sizes, ingest_files, is_plain_text_filename, parse_multipart_upload,
+    enforce_parsed_chunk_sizes, is_plain_text_filename, parse_multipart_upload,
     IngestFile,
 };
 use crate::state::AppState;
@@ -74,14 +74,25 @@ pub struct JobExecutorHooks {
     pub graph_builder: GraphBuildFn,
 }
 
+fn default_graph_builder_arc() -> GraphBuildFn {
+    static DEFAULT_HOOK: std::sync::OnceLock<GraphBuildFn> = std::sync::OnceLock::new();
+    Arc::clone(DEFAULT_HOOK.get_or_init(|| {
+        Arc::new(|state, tenant_id, text, source, chunk_size| {
+            Box::pin(async move {
+                build_ontology_graph(&state, &tenant_id, &text, &source, chunk_size).await
+            })
+        })
+    }))
+}
+
+fn is_default_graph_hook(hooks: &JobExecutorHooks) -> bool {
+    Arc::ptr_eq(&hooks.graph_builder, &default_graph_builder_arc())
+}
+
 impl Default for JobExecutorHooks {
     fn default() -> Self {
         Self {
-            graph_builder: Arc::new(|state, tenant_id, text, source, chunk_size| {
-                Box::pin(async move {
-                    build_ontology_graph(&state, &tenant_id, &text, &source, chunk_size).await
-                })
-            }),
+            graph_builder: default_graph_builder_arc(),
         }
     }
 }
@@ -1426,13 +1437,29 @@ async fn run_build_corpus(
         files.push(IngestFile { name, bytes });
     }
     progress(35, "正在提取文本并分块...").await;
-    let vec_result = ingest_files(
+    let ingest_cb: crate::ingest_pipeline::IngestProgressFn = {
+        let progress = progress.clone();
+        Arc::new(move |done: u32, total: u32, label: &str| {
+            let progress = progress.clone();
+            let msg = if label.starts_with("Q2Q") {
+                format!("正在生成 Q2Q 问题与向量 ({done}/{total})...")
+            } else {
+                format!("{label} ({done}/{total})...")
+            };
+            Box::pin(async move {
+                let pct = 35 + ((done.min(total) as f64 / total.max(1) as f64) * 30.0).round() as u32;
+                progress(pct.min(65), &msg).await;
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        })
+    };
+    let vec_result = crate::ingest_pipeline::ingest_files_with_progress(
         state,
         tenant_id,
         files,
         chunk_sizes,
         use_bm25,
         generate_questions,
+        Some(ingest_cb),
     )
     .await?;
     progress(65, "向量索引与问题索引已更新").await;
@@ -1440,6 +1467,8 @@ async fn run_build_corpus(
     let mut graph_summaries: Vec<Value> = Vec::new();
     if also_build_graph {
         progress(70, "向量库构建完成，正在按本体同步抽取知识图谱...").await;
+        // Pre-collect texts so total graph chunks are known upfront for accurate 70..99 progress.
+        let mut graph_texts: Vec<(String, String)> = Vec::new();
         for path in saved_paths {
             let path_buf = path.clone();
             let src_name = path
@@ -1453,12 +1482,48 @@ async fn run_build_corpus(
                     Ok(extract_plain_text(&src_for_extract, &bytes).ok())
                 })
                 .await;
-                let Some(text) = text_res? else {
-                    continue;
-                };
-                if text.trim().is_empty() {
-                    continue;
+                if let Some(text) = text_res? {
+                    if !text.trim().is_empty() {
+                        graph_texts.push((src_name, text));
+                    }
                 }
+            }
+        }
+        let file_count = graph_texts.len().max(1);
+        for (file_idx, (src_name, text)) in graph_texts.into_iter().enumerate() {
+            let completed_files = file_idx;
+            let progress_for_graph = progress.clone();
+            // Use default hook when hooks were not overridden (e.g. production),
+            // with real-time per-chunk callback so progress never stalls at 70%.
+            if is_default_graph_hook(hooks) {
+                let label_name = src_name.clone();
+                let cb: crate::graph::ontology_prompt::GraphChunkProgress = {
+                    let progress = progress_for_graph.clone();
+                    Arc::new(move |done: usize, total: usize| {
+                        let progress = progress.clone();
+                        let label_name = label_name.clone();
+                        Box::pin(async move {
+                            let pct = 70 + (((completed_files as f64 + done as f64 / total.max(1) as f64) / file_count as f64) * 29.0).round() as u32;
+                            progress(pct.min(99), &format!("正在抽取知识图谱 · {label_name} ({done}/{total} 块)...")).await;
+                        }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+                    })
+                };
+                let gres = crate::graph::ontology_prompt::build_ontology_graph_with_progress(
+                    state,
+                    tenant_id,
+                    &text,
+                    &format!("{tenant_id}:{src_name}"),
+                    4000,
+                    Some(cb),
+                )
+                .await?;
+                graph_summaries.push(json!({
+                    "source": src_name,
+                    "unique_entities": gres.unique_entities,
+                    "unique_relations": gres.unique_relations,
+                    "ontology": format!("{}@{}", gres.ontology_name, gres.ontology_version),
+                }));
+            } else {
                 let gres = (hooks.graph_builder)(
                     Arc::clone(state),
                     tenant_id.to_string(),
