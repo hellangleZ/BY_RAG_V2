@@ -312,6 +312,28 @@ pub struct Config {
     pub cache: CacheConfig,
     /// Rate limits.
     pub rate_limit: RateLimitConfig,
+    /// Original Python env compatibility extras (AUTH_SECRET_KEY, CORS, rate-limit switch, local model defaults).
+    pub compat: CompatConfig,
+}
+
+/// Extra environment settings matching original `api.py`/`runtime_cache.py`/`core_logic.py` env names.
+#[derive(Debug, Clone)]
+pub struct CompatConfig {
+    /// `AUTH_SECRET_KEY` (alias of `BYRAG_AUTH_SECRET_KEY`).
+    pub auth_secret_key_set: bool,
+    /// `ALLOWED_ORIGINS` comma-separated list (empty = CORS off).
+    pub allowed_origins: Vec<String>,
+    /// `DISABLE_RATE_LIMIT=1` disables rate limits.
+    pub disable_rate_limit: bool,
+    /// `DISABLE_QUERY_CACHE` (`1` disables query caching).
+    pub disable_query_cache: bool,
+    /// `MAX_FILE_SIZE_MB` (default 30).
+    pub max_file_size_mb: usize,
+    /// `DEFAULT_LOCAL_MODEL_NAME` / `DEFAULT_LOCAL_DEVICE`.
+    /// `DEFAULT_LOCAL_MODEL_NAME`.
+    pub default_local_model_name: String,
+    /// `DEFAULT_LOCAL_DEVICE`.
+    pub default_local_device: String,
 }
 
 impl Config {
@@ -332,7 +354,7 @@ impl Config {
         let secret = |key: &str| Secret::new(env.text(key).unwrap_or_default());
         let bool_flag = |key: &str| env.text(key).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
-        let auth_secret = match env.text("BYRAG_AUTH_SECRET_KEY") {
+        let auth_secret = match env.text("BYRAG_AUTH_SECRET_KEY").or_else(|| env.text("AUTH_SECRET_KEY")) {
             Some(value) => Secret::new(value),
             None => {
                 tracing::warn!(
@@ -443,6 +465,18 @@ impl Config {
             cache: CacheConfig {
                 ttl: Duration::from_secs(env.number("QUERY_CACHE_TTL_SECS", 300.0).max(0.0) as u64),
                 capacity: env.number("QUERY_CACHE_CAPACITY", 2000.0).clamp(1.0, 1e6) as usize,
+            },
+            compat: CompatConfig {
+                auth_secret_key_set: env.text("AUTH_SECRET_KEY").is_some(),
+                allowed_origins: env
+                    .text("ALLOWED_ORIGINS")
+                    .map(|raw| raw.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect())
+                    .unwrap_or_default(),
+                disable_rate_limit: bool_flag("DISABLE_RATE_LIMIT"),
+                disable_query_cache: bool_flag("DISABLE_QUERY_CACHE"),
+                max_file_size_mb: env.number("MAX_FILE_SIZE_MB", 30.0).clamp(1.0, 4096.0) as usize,
+                default_local_model_name: env.text("DEFAULT_LOCAL_MODEL_NAME").unwrap_or_else(|| "all-MiniLM-L6-v2".to_string()),
+                default_local_device: env.text("DEFAULT_LOCAL_DEVICE").unwrap_or_else(|| "cpu".to_string()),
             },
             rate_limit: RateLimitConfig {
                 query_per_minute: env.number("RATE_LIMIT_QUERY_PER_MINUTE", 60.0).clamp(1.0, 100000.0) as u32,

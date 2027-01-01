@@ -568,6 +568,13 @@ impl CorpusRegistry {
         ))
     }
 
+    /// Remove an open corpus handle from the in-memory registry.
+    ///
+    /// Used when clearing a tenant's corpus so subsequent reads do not reuse the deleted database.
+    pub fn remove(&self, tenant_id: &str) {
+        self.tenants.remove(tenant_id);
+    }
+
     /// Number of open tenants.
     pub fn open_tenants(&self) -> usize {
         self.tenants.len()

@@ -73,7 +73,13 @@ impl EmbeddingClient {
 
     /// Embed one query, applying `EMBEDDING_QUERY_PREFIX`.
     pub async fn embed_query(&self, query: &str) -> ApiResult<Vec<f32>> {
-        let prefixed = format!("{}{}", self.config.query_prefix, query);
+        self.embed_query_with_prefix(query, None).await
+    }
+
+    /// Embed one query, optionally overriding `query_prefix` (from `vectorizer_params.query_prefix`).
+    pub async fn embed_query_with_prefix(&self, query: &str, prefix: Option<&str>) -> ApiResult<Vec<f32>> {
+        let p = prefix.unwrap_or(&self.config.query_prefix);
+        let prefixed = if p.is_empty() || query.starts_with(p) { query.to_string() } else { format!("{p}{query}") };
         let mut vectors = self.embed_documents(&[prefixed.as_str()]).await?;
         vectors
             .pop()

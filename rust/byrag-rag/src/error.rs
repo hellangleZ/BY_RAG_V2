@@ -81,6 +81,11 @@ impl ApiError {
         Self::NotFound(message.into())
     }
 
+    /// 501.
+    pub fn not_implemented(message: impl Into<String>) -> Self {
+        Self::NotImplemented(message.into())
+    }
+
     /// 422.
     pub fn unprocessable(message: impl Into<String>) -> Self {
         Self::Unprocessable(message.into())

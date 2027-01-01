@@ -29,6 +29,9 @@ pub const NO_RESULTS_ANSWER: &str = "No relevant documents found for your query.
 pub struct QueryRequest {
     /// The question, 1–4000 characters, not blank.
     pub question: String,
+    /// Optional vectorizer overrides (Python `vectorizer_params`; `query_prefix` is used for query embedding).
+    #[serde(default)]
+    pub vectorizer_params: Option<serde_json::Value>,
     /// Enable the lexical (BM25) channel.
     #[serde(default)]
     pub use_bm25: bool,
@@ -223,8 +226,9 @@ pub async fn prepare(state: &AppState, tenant_id: &str, question: &str, request:
     }
 
     let pool = candidate_k(top_k, route.use_rerank);
+    let query_prefix = query_prefix_of(request);
     let (retrieval, graph_context) = tokio::join!(
-        retrieval::retrieve(state, tenant_id, question, pool, route.use_bm25),
+        retrieval::retrieve_with_prefix(state, tenant_id, question, pool, route.use_bm25, query_prefix.as_deref()),
         async {
             if route.use_graph {
                 let service = crate::graph::GraphService::new(&state.neo4j, &state.config.graph);
@@ -311,15 +315,28 @@ pub async fn check_groundedness(state: &AppState, question: &str, prepared: &Pre
 
 /// Flags that take part in the cache key.
 pub fn cache_flags(request: &QueryRequest, top_k: u32) -> String {
+    let vp = request.vectorizer_params.as_ref().map(|v| v.to_string()).unwrap_or_default();
     format!(
-        "bm25={};graph={};rerank={:?};route={};ground={};k={}",
+        "bm25={};graph={};rerank={:?};route={};ground={};k={};vp={}",
         request.use_bm25,
         request.use_graph,
         request.use_rerank,
         request.auto_route,
         request.check_groundedness,
-        top_k
+        top_k,
+        vp
     )
+}
+
+/// Extract optional `query_prefix` from `vectorizer_params` if present and a string.
+pub fn query_prefix_of(request: &QueryRequest) -> Option<String> {
+    request
+        .vectorizer_params
+        .as_ref()
+        .and_then(|v| v.get("query_prefix"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
 }
 
 /// Assemble the response body (without `cache_hit` / `latency_ms`).
@@ -419,6 +436,7 @@ mod tests {
     fn request(question: &str) -> QueryRequest {
         QueryRequest {
             question: question.to_string(),
+            vectorizer_params: None,
             use_bm25: false,
             use_graph: false,
             use_rerank: None,
@@ -453,9 +471,12 @@ mod tests {
 
     #[test]
     fn unknown_fields_are_rejected() {
-        let body = r#"{"question":"q","vectorizer_params":{"api_base":"http://evil"}}"#;
+        let with_vp = r#"{"question":"q","vectorizer_params":{"query_prefix":"Query: "}}"#;
+        let parsed_vp: QueryRequest = serde_json::from_str(with_vp).unwrap();
+        assert!(parsed_vp.vectorizer_params.is_some(), "Python accepts vectorizer_params");
+        let body = r#"{"question":"q","unexpected_param":1}"#;
         let error = serde_json::from_str::<QueryRequest>(body).unwrap_err();
-        assert!(error.to_string().contains("vectorizer_params"), "{error}");
+        assert!(error.to_string().contains("unexpected_param"), "{error}");
 
         let ok = r#"{"question":"q","use_bm25":true,"top_k":3}"#;
         let parsed: QueryRequest = serde_json::from_str(ok).unwrap();

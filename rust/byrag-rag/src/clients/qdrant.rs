@@ -545,6 +545,35 @@ impl QdrantClient {
             .await
     }
 
+    /// Delete points matching a custom `filter` inside a tenant (`tenant_id` is always AND-ed).
+    ///
+    /// Used by `DELETE /api/corpus` to delete all of a tenant's document or question points
+    /// (pass an empty JSON object as `extra_filter` to delete every point for the tenant).
+    pub async fn delete_by_filter(
+        &self,
+        collection: &str,
+        tenant_id: &str,
+        extra_filter: &Value,
+    ) -> ApiResult<()> {
+        validate_tenant_id(tenant_id)?;
+        let mut must = vec![json!({ "key": "tenant_id", "match": { "value": tenant_id } })];
+        if let Some(extra_must) = extra_filter.get("must").and_then(Value::as_array) {
+            must.extend(extra_must.iter().cloned());
+        }
+        let filter = json!({ "must": must });
+        let url = join_url(&self.collection_url(collection)?, "points/delete");
+        let payload = json!({ "filter": filter, "wait": true });
+        let (status, body) = self.send(reqwest::Method::POST, &url, Some(&payload)).await?;
+        if !status.is_success() {
+            let _unused = &body;
+            return Err(ApiError::upstream(
+                "qdrant",
+                format!("delete by filter returned HTTP {status}"),
+            ));
+        }
+        Ok(())
+    }
+
     async fn delete_points(&self, collection: &str, payload: Value, label: &str) -> ApiResult<()> {
         let ids = payload["filter"]["must"][1]["match"]["any"]
             .as_array()

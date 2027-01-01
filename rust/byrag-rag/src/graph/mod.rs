@@ -18,8 +18,13 @@ use serde_json::{json, Value};
 
 use crate::config::GraphConfig;
 use crate::error::{ApiError, ApiResult};
+pub mod audit;
+pub mod dedup;
 pub mod extract;
+pub mod govern;
+pub mod migrate;
 pub mod neo4j;
+pub mod ontology_prompt;
 
 use crate::graph::neo4j::{Neo4jClient, Statement};
 use crate::util::validate_tenant_id;

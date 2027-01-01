@@ -15,6 +15,9 @@ use crate::error::ApiResult;
 use crate::graph::neo4j::Neo4jClient;
 use crate::metrics::Metrics;
 use crate::rate_limit::RateLimiter;
+use crate::cache_tiered::{CorpusVersions, TieredCache};
+use crate::jobs::JobQueue;
+use crate::tenant_corpus::TenantDataRegistry;
 
 /// Everything a request handler needs.
 pub struct AppState {
@@ -42,6 +45,14 @@ pub struct AppState {
     pub qdrant: QdrantClient,
     /// Graph client.
     pub neo4j: Neo4jClient,
+    /// Tiered answer/embedding cache with corpus versions (L1 + optional Redis L2).
+    pub tiered_cache: TieredCache,
+    /// Shared per-tenant monotonic corpus versions (L1 + optional Redis).
+    pub corpus_versions: CorpusVersions,
+    /// Async job queue (local thread pool or Redis list/state hashes).
+    pub jobs: JobQueue,
+    /// Per-tenant data registry (per-tenant locks, file hash registry, persisted BM25 flag, files manifest).
+    pub tenant_data: TenantDataRegistry,
 }
 
 impl AppState {
@@ -52,7 +63,12 @@ impl AppState {
         let auth = Arc::new(AuthStore::open(config.auth.clone())?);
         std::fs::create_dir_all(&config.tenant_data_root)
             .map_err(|err| crate::error::ApiError::internal("create tenant data root", err))?;
+        let tenant_data = TenantDataRegistry::new(config.tenant_data_root.clone());
+        let cache_root = config.tenant_data_root.clone();
         Ok(Arc::new(Self {
+            tiered_cache: TieredCache::new(config.tenant_data_root.join("cache")),
+            corpus_versions: CorpusVersions::new(cache_root),
+            jobs: JobQueue::from_env(),
             cache: AnswerCache::new(config.cache.capacity, config.cache.ttl),
             rate_limiter: RateLimiter::new(
                 config.rate_limit.query_per_minute,
@@ -68,6 +84,7 @@ impl AppState {
             config,
             metrics,
             auth,
+            tenant_data,
         }))
     }
 }

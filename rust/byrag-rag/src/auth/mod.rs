@@ -201,7 +201,7 @@ impl AuthStore {
         self.config.allow_anonymous
     }
 
-    fn with_connection<T, F>(&self, f: F) -> ApiResult<T>
+    pub(crate) fn with_connection<T, F>(&self, f: F) -> ApiResult<T>
     where
         F: FnOnce(&Connection) -> ApiResult<T>,
     {

@@ -117,9 +117,9 @@ async fn unknown_fields_are_rejected() {
     let (_, token) = app.register("alice").await;
 
     for body in [
-        json!({ "question": "q", "vectorizer_params": { "api_base": "http://attacker.invalid" } }),
-        json!({ "question": "q", "vectorizer_params": null }),
         json!({ "question": "q", "use_bm25": true, "api_key": "x" }),
+        json!({ "question": "q", "tenant_id": "other-tenant" }),
+        json!({ "question": "q", "bogus_field": 1 }),
     ] {
         let (status, response) = app.post("/api/query", Some(&token), body.clone()).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body} -> {response}");

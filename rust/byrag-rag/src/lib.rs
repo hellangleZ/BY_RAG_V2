@@ -35,22 +35,36 @@
 #![warn(missing_docs)]
 
 pub mod auth;
+pub mod auth_users;
 pub mod build;
 pub mod cache;
+pub mod cache_tiered;
 pub mod chunking;
 pub mod clients;
 pub mod config;
+pub mod consistency;
+pub mod corpus_extra;
 pub mod corpus;
 pub mod error;
 pub mod fusion;
 pub mod graph;
 pub mod http;
+pub mod http_compat;
+pub mod http_graph_extra;
+pub mod ingest_files;
+pub mod ingest_pipeline;
+pub mod jobs;
+pub mod loader;
 pub mod metrics;
 pub mod pipeline;
+pub mod ontology;
 pub mod rate_limit;
 pub mod retrieval;
+pub mod static_web;
 pub mod state;
 pub mod stream;
+pub mod tenant_corpus;
+pub mod url_fetch;
 pub mod tokenizer;
 pub mod util;
 

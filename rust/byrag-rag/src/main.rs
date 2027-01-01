@@ -66,6 +66,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bind = config.bind.clone();
     let state = AppState::new(config)?;
     bootstrap_collections(&state).await;
+    byrag_rag::http_compat::bootstrap_background(&state);
 
     let listener = TcpListener::bind(&bind).await?;
     tracing::info!(bind = %bind, "byrag-rag listening");
