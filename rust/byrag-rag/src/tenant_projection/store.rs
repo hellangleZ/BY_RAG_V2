@@ -34,8 +34,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_tenant_projections_internal_id
   ON tenant_projections(internal_tenant_id);
 CREATE INDEX IF NOT EXISTS idx_tenant_projections_internal_tenant
   ON tenant_projections(internal_tenant_id);
-CREATE INDEX IF NOT EXISTS idx_tenant_projections_binding_kind
-  ON tenant_projections(binding_kind);
 
 CREATE TABLE IF NOT EXISTS external_user_mappings (
   id                   INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -179,6 +177,16 @@ impl TenantProjectionStore {
             ensure_column(connection, "tenant_projections", "binding_kind", "TEXT")?;
             ensure_column(connection, "tenant_projections", "bound_by", "TEXT")?;
             ensure_column(connection, "external_user_mappings", "role", "TEXT")?;
+            // Indexes on columns added via `ensure_column` must run AFTER the ALTER TABLE
+            // statements: on pre-PR#16 databases `CREATE TABLE IF NOT EXISTS` is a no-op,
+            // so `binding_kind` does not exist until `ensure_column` adds it.
+            connection
+                .execute(
+                    "CREATE INDEX IF NOT EXISTS idx_tenant_projections_binding_kind \
+                     ON tenant_projections(binding_kind)",
+                    [],
+                )
+                .map_err(|err| ApiError::internal("ensure binding_kind index", err))?;
             Ok(())
         })?;
         Ok(Self {
