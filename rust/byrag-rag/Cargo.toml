@@ -35,6 +35,22 @@ rand = "0.9"
 futures-util = "0.3"
 bytes = "1"
 http-body-util = "0.1"
+sha2.workspace = true
+regex.workspace = true
+encoding_rs.workspace = true
+csv.workspace = true
+quick-xml.workspace = true
+zip.workspace = true
+lopdf.workspace = true
+html-escape.workspace = true
+similar.workspace = true
+tower-http.workspace = true
+redis.workspace = true
+anyhow.workspace = true
+
+[[bin]]
+name = "byrag-worker"
+path = "src/bin/byrag-worker.rs"
 
 [dev-dependencies]
 tempfile = "3"

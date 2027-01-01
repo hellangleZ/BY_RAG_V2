@@ -23,6 +23,18 @@ use crate::util::{now_rfc3339, validate_tenant_id};
 pub const CORPUS_FILE_NAME: &str = "corpus.sqlite";
 /// Number of pooled reader connections per tenant.
 const READER_POOL_SIZE: usize = 4;
+/// Default maximum number of open tenant corpora held in memory
+/// (matches Python `TENANT_CACHE_MAX_SIZE` default = 16).
+const DEFAULT_MAX_OPEN_TENANTS: usize = 16;
+
+/// Configured cap on cached open tenant handles (`TENANT_CACHE_MAX_SIZE`, default 16).
+fn configured_max_open_tenants() -> usize {
+    std::env::var("TENANT_CACHE_MAX_SIZE")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_OPEN_TENANTS)
+}
 
 /// A stored chunk.
 #[derive(Debug, Clone, PartialEq)]
@@ -115,7 +127,10 @@ CREATE INDEX IF NOT EXISTS idx_questions_doc_id ON questions(doc_id);
 "#;
 
 fn open_connection(path: &Path, create: bool) -> rusqlite::Result<Connection> {
-    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    // `FULL_MUTEX` (SQLite serialized mode) allows a pooled connection to be checked
+    // out on whichever tokio blocking-pool thread is free, even if another thread
+    // opened it; Rust `Mutex` guards still provide exclusive per-operation access.
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_FULL_MUTEX;
     if create {
         flags |= OpenFlags::SQLITE_OPEN_CREATE;
     }
@@ -132,6 +147,8 @@ pub struct TenantCorpus {
     path: PathBuf,
     writer: Mutex<Connection>,
     readers: Mutex<Vec<Connection>>,
+    /// Hard cap on the number of idle reader connections retained in `readers`.
+    max_readers: usize,
     /// `true` when no file existed before this handle was opened.
     created: bool,
 }
@@ -160,6 +177,7 @@ impl TenantCorpus {
             path: path.to_path_buf(),
             writer: Mutex::new(writer),
             readers: Mutex::new(readers),
+            max_readers: READER_POOL_SIZE,
             created,
         })
     }
@@ -173,6 +191,10 @@ impl TenantCorpus {
     where
         F: FnOnce(&Connection) -> ApiResult<T>,
     {
+        // Checked out atomically before deciding whether the slot is pooled.
+        // Connections popped from `pool` are returned only if a slot is free;
+        // connections opened on overflow (pool was empty) are dropped immediately
+        // when this call returns, so file descriptors never accumulate past load.
         let pooled = {
             let mut pool = self
                 .readers
@@ -180,16 +202,26 @@ impl TenantCorpus {
                 .map_err(|_| ApiError::internal("corpus reader pool", "poisoned"))?;
             pool.pop()
         };
-        let connection = match pooled {
-            Some(connection) => connection,
-            None => open_connection(&self.path, false)
-                .map_err(|err| ApiError::internal("open corpus reader", err))?,
-        };
-        let result = f(&connection);
-        if let Ok(mut pool) = self.readers.lock() {
-            pool.push(connection);
+        match pooled {
+            Some(connection) => {
+                let result = f(&connection);
+                if let Ok(mut pool) = self.readers.lock() {
+                    if pool.len() < self.max_readers {
+                        pool.push(connection);
+                    }
+                    // If another thread refilled the pool to `max_readers` in the
+                    // meantime, `connection` is dropped here and its FD closed.
+                }
+                result
+            }
+            None => {
+                // Overflow connection: never inserted into `self.readers`, so it is
+                // always closed on scope exit even under arbitrarily high concurrency.
+                let connection = open_connection(&self.path, false)
+                    .map_err(|err| ApiError::internal("open corpus reader", err))?;
+                f(&connection)
+            }
         }
-        result
     }
 
     fn with_writer<T, F>(&self, f: F) -> ApiResult<T>
@@ -486,6 +518,19 @@ impl TenantCorpus {
                 }
             }
             let total_chunks = total_chunks.max(0) as usize;
+            // Honor the persisted `use_bm25` flag when ingestion recorded one
+            // (`.bm25_enabled` in the tenant directory); otherwise default to available.
+            let bm25_flag = self
+                .path
+                .parent()
+                .map(|dir| dir.join(".bm25_enabled"))
+                .and_then(|flag_path| std::fs::read_to_string(flag_path).ok())
+                .and_then(|raw| match raw.trim() {
+                    "1" | "true" => Some(true),
+                    "0" | "false" => Some(false),
+                    _ => None,
+                })
+                .unwrap_or(true);
             Ok(CorpusStats {
                 tenant_id: tenant_id.to_string(),
                 ready: total_chunks > 0,
@@ -493,7 +538,7 @@ impl TenantCorpus {
                 files,
                 total_chunks,
                 total_questions: total_questions.max(0) as usize,
-                bm25_available: total_chunks > 0,
+                bm25_available: total_chunks > 0 && bm25_flag,
                 sample_questions,
             })
         })
@@ -519,11 +564,48 @@ fn split_chunk_id(id: &str) -> (String, usize) {
     (id.to_string(), 0)
 }
 
-/// Lazily opens and caches the corpus of each tenant.
-#[derive(Debug, Default)]
+/// Lazily opens and caches the corpus of each tenant, evicting idle LRU handles
+/// once `max_open` is reached (never evicting handles referenced by in-flight work).
+/// Clones share the same underlying tenant handle cache.
+#[derive(Debug, Clone)]
 pub struct CorpusRegistry {
-    tenants: DashMap<String, Arc<TenantCorpus>>,
+    tenants: Arc<DashMap<String, Arc<TenantCorpus>>>,
+    last_used: Arc<DashMap<String, std::time::Instant>>,
+    max_open: usize,
     root: PathBuf,
+}
+
+impl Default for CorpusRegistry {
+    fn default() -> Self {
+        Self::new(PathBuf::new())
+    }
+}
+
+
+impl TenantCorpus {
+    /// Delete every chunk, question and FTS row for this tenant's local index (keeps the DB file/schema).
+    pub fn clear_all(&self) -> ApiResult<()> {
+        self.with_writer(|connection| {
+            connection.execute("DELETE FROM questions", [])?;
+            connection.execute("DELETE FROM documents", [])?;
+            connection.execute("INSERT INTO documents_fts(documents_fts) VALUES ('rebuild')", [])?;
+            Ok(())
+        })
+    }
+
+    /// List distinct document sources with their chunk counts (`source`, `count`).
+    pub fn list_sources(&self) -> ApiResult<Vec<(String, usize)>> {
+        self.with_reader(|connection| {
+            let mut stmt = connection.prepare("SELECT source, COUNT(*) FROM documents GROUP BY source ORDER BY source")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            let mut out = Vec::new();
+            for r in rows {
+                let (s, c) = r?;
+                out.push((s, c.max(0) as usize));
+            }
+            Ok(out)
+        })
+    }
 }
 
 impl std::fmt::Debug for TenantCorpus {
@@ -535,8 +617,14 @@ impl std::fmt::Debug for TenantCorpus {
 impl CorpusRegistry {
     /// A registry rooted at `root` (`TENANT_DATA_ROOT`).
     pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self::with_max_open(root, configured_max_open_tenants())
+    }
+
+    pub(crate) fn with_max_open(root: impl Into<PathBuf>, max_open: usize) -> Self {
         Self {
-            tenants: DashMap::new(),
+            tenants: Arc::new(DashMap::new()),
+            last_used: Arc::new(DashMap::new()),
+            max_open: max_open.max(1),
             root: root.into(),
         }
     }
@@ -547,25 +635,92 @@ impl CorpusRegistry {
         Ok(self.root.join(tenant_id).join(CORPUS_FILE_NAME))
     }
 
+    fn touch_last_used(&self, tenant_id: &str) {
+        self.last_used
+            .insert(tenant_id.to_string(), std::time::Instant::now());
+    }
+
+    /// Evict least-recently-used tenant handles that are no longer referenced by any
+    /// caller (`Arc::strong_count == 1`, i.e. only the map itself holds a reference),
+    /// until `tenants.len() <= max_open` or only busy handles remain.
+    fn evict_idle_tenants(&self) {
+        while self.tenants.len() > self.max_open {
+            // Snapshot LRU order. `Instant::now()` resolution is monotonic per insert;
+            // ties break deterministically by tenant id.
+            let mut candidates: Vec<(std::time::Instant, String)> = self
+                .last_used
+                .iter()
+                .map(|entry| (*entry.value(), entry.key().clone()))
+                .collect();
+            candidates.sort();
+            // Include any tenants map entries missing from `last_used` (defensive).
+            if candidates.len() < self.tenants.len() {
+                for entry in self.tenants.iter() {
+                    if !self.last_used.contains_key(entry.key()) {
+                        candidates.push((std::time::Instant::now(), entry.key().clone()));
+                    }
+                }
+                candidates.sort();
+            }
+            let mut evicted_any = false;
+            for (_, candidate) in candidates {
+                if self.tenants.len() <= self.max_open {
+                    break;
+                }
+                // `remove_if` holds the shard write lock while checking `strong_count`,
+                // and `get()` clones under the shard read lock — so an evicted `Arc`
+                // can never have an in-flight clone concurrently created.
+                if let Some((key, _)) =
+                    self.tenants
+                        .remove_if(&candidate, |_, arc| Arc::strong_count(arc) == 1)
+                {
+                    self.last_used.remove(&key);
+                    evicted_any = true;
+                }
+            }
+            if !evicted_any {
+                // Every open tenant handle is currently borrowed by in-flight work;
+                // never block or spin waiting for them.
+                break;
+            }
+        }
+    }
+
     /// The tenant's corpus, opened on first use.
     ///
     /// When `create` is `false` and no database exists yet, `Ok(None)` is
     /// returned and nothing is written to disk (read paths must not create files).
     pub fn get(&self, tenant_id: &str, create: bool) -> ApiResult<Option<Arc<TenantCorpus>>> {
         if let Some(existing) = self.tenants.get(tenant_id) {
-            return Ok(Some(existing.clone()));
+            let cloned = existing.clone();
+            drop(existing);
+            self.touch_last_used(tenant_id);
+            return Ok(Some(cloned));
         }
         let path = self.corpus_path(tenant_id)?;
         if !create && !path.exists() {
             return Ok(None);
         }
+        self.evict_idle_tenants();
         let corpus = Arc::new(TenantCorpus::open(&path)?);
-        Ok(Some(
-            self.tenants
-                .entry(tenant_id.to_string())
-                .or_insert(corpus)
-                .clone(),
-        ))
+        let cached = self
+            .tenants
+            .entry(tenant_id.to_string())
+            .or_insert(corpus)
+            .clone();
+        self.touch_last_used(tenant_id);
+        if self.tenants.len() > self.max_open {
+            self.evict_idle_tenants();
+        }
+        Ok(Some(cached))
+    }
+
+    /// Remove an open corpus handle from the in-memory registry.
+    ///
+    /// Used when clearing a tenant's corpus so subsequent reads do not reuse the deleted database.
+    pub fn remove(&self, tenant_id: &str) {
+        self.tenants.remove(tenant_id);
+        self.last_used.remove(tenant_id);
     }
 
     /// Number of open tenants.
@@ -763,5 +918,60 @@ mod tests {
         let again = registry.get("t1", false).unwrap().unwrap();
         assert!(Arc::ptr_eq(&corpus, &again));
         assert!(registry.get("../escape", true).is_err());
+    }
+
+    #[test]
+    fn reader_pool_never_grows_past_max_readers_under_concurrency() {
+        let (_dir, corpus) = corpus();
+        corpus.upsert_chunks(&[chunk("a_size_10_chunk_0", "alpha beta")]).unwrap();
+        let corpus = Arc::new(corpus);
+        std::thread::scope(|scope| {
+            for _ in 0..32 {
+                let corpus = Arc::clone(&corpus);
+                scope.spawn(move || {
+                    for _ in 0..50 {
+                        assert_eq!(corpus.chunk_count().unwrap(), 1);
+                        assert!(!corpus.lexical_search("alpha", 5).unwrap().is_empty());
+                    }
+                });
+            }
+        });
+        assert!(
+            corpus.readers.lock().unwrap().len() <= READER_POOL_SIZE,
+            "reader pool must stay bounded at {READER_POOL_SIZE}"
+        );
+    }
+
+    #[test]
+    fn registry_evicts_only_idle_lru_tenants_when_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = CorpusRegistry::with_max_open(dir.path(), 3);
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(10));
+        let h1 = registry.get("t1", true).unwrap().unwrap();
+        pause();
+        drop(registry.get("t2", true).unwrap().unwrap());
+        pause();
+        drop(registry.get("t3", true).unwrap().unwrap());
+        pause();
+        // Refresh t3 so LRU order is t1 (oldest, borrowed), t2 (idle), t3 (newest).
+        drop(registry.get("t3", false).unwrap().unwrap());
+        pause();
+        drop(registry.get("t4", true).unwrap().unwrap());
+
+        assert!(registry.tenants.contains_key("t1"), "borrowed t1 must not be evicted");
+        assert!(!registry.tenants.contains_key("t2"), "oldest idle t2 should be evicted");
+        assert!(registry.tenants.contains_key("t4"));
+        assert_eq!(registry.open_tenants(), 3);
+
+        drop(h1);
+        pause();
+        drop(registry.get("t5", true).unwrap().unwrap());
+        assert!(!registry.tenants.contains_key("t1"), "once unborrowed, oldest t1 is evicted");
+        assert!(!registry.last_used.contains_key("t1"));
+        assert_eq!(registry.open_tenants(), 3);
+
+        registry.remove("t3");
+        assert!(!registry.tenants.contains_key("t3"));
+        assert!(!registry.last_used.contains_key("t3"));
     }
 }

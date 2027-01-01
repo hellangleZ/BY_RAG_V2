@@ -48,13 +48,16 @@ pub enum LlmProvider {
     OpenAiResponses,
     /// OpenAI-compatible Chat Completions (`POST /v1/chat/completions`).
     OpenAiCompatible,
+    /// Azure OpenAI Chat Completions (`POST <endpoint>/openai/deployments/<model>/chat/completions?api-version=...`, `api-key` header).
+    AzureOpenAi,
 }
 
 impl LlmProvider {
     /// Parse `LLM_PROVIDER`; unknown values fall back to the Responses API.
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "openai_compatible" | "chat" | "chat_completions" => Self::OpenAiCompatible,
+            "openai_compatible" | "openai" | "chat" | "chat_completions" => Self::OpenAiCompatible,
+            "azure_openai" | "azure" => Self::AzureOpenAi,
             _ => Self::OpenAiResponses,
         }
     }
@@ -64,6 +67,7 @@ impl LlmProvider {
         match self {
             Self::OpenAiResponses => "openai_responses",
             Self::OpenAiCompatible => "openai_compatible",
+            Self::AzureOpenAi => "azure_openai",
         }
     }
 }
@@ -109,6 +113,8 @@ pub struct LlmConfig {
     pub reasoning_effort: Option<String>,
     /// `LLM_MAX_RETRIES` (additional attempts after the first).
     pub max_retries: u32,
+    /// `AZURE_OPENAI_API_VERSION` (default `2024-10-21`, used by `azure_openai`).
+    pub azure_api_version: String,
     /// `ANSWER_MAX_TOKENS`.
     pub answer_max_tokens: u32,
 }
@@ -116,7 +122,11 @@ pub struct LlmConfig {
 impl LlmConfig {
     /// The LLM can be called when a base URL and a model are known.
     pub fn is_configured(&self) -> bool {
-        self.base_url.is_some() && self.model.is_some()
+        if self.provider == LlmProvider::AzureOpenAi {
+            self.base_url.is_some() && self.model.is_some() && !self.api_key.is_empty()
+        } else {
+            self.base_url.is_some() && self.model.is_some()
+        }
     }
 }
 
@@ -244,8 +254,10 @@ pub struct GraphConfig {
     pub max_seeds: usize,
     /// `GRAPH_BUILD_CHUNK_SIZE` — characters per extraction call.
     pub build_chunk_size: usize,
-    /// `GRAPH_BUILD_MAX_CHUNKS`.
+    /// `GRAPH_BUILD_MAX_CHUNKS` (cap per single build; also bounded by `MAX_GRAPH_CHUNKS`).
     pub build_max_chunks: usize,
+    /// `MAX_GRAPH_CHUNKS` (default 500 — original PR #2 graph extraction fan-out limit).
+    pub max_graph_chunks: usize,
     /// `GRAPH_BUILD_CONCURRENCY`.
     pub build_concurrency: usize,
 }
@@ -312,6 +324,36 @@ pub struct Config {
     pub cache: CacheConfig,
     /// Rate limits.
     pub rate_limit: RateLimitConfig,
+    /// Original Python env compatibility extras (AUTH_SECRET_KEY, CORS, rate-limit switch, local model defaults).
+    pub compat: CompatConfig,
+}
+
+/// Extra environment settings matching original `api.py`/`runtime_cache.py`/`core_logic.py` env names.
+#[derive(Debug, Clone)]
+pub struct CompatConfig {
+    /// `AUTH_SECRET_KEY` (alias of `BYRAG_AUTH_SECRET_KEY`).
+    pub auth_secret_key_set: bool,
+    /// `ALLOWED_ORIGINS` comma-separated list (empty = CORS off).
+    pub allowed_origins: Vec<String>,
+    /// `DISABLE_RATE_LIMIT=1` disables rate limits.
+    pub disable_rate_limit: bool,
+    /// `DISABLE_QUERY_CACHE` (`1` disables query caching).
+    pub disable_query_cache: bool,
+    /// `MAX_FILE_SIZE_MB` (default 30).
+    pub max_file_size_mb: usize,
+    /// `DEFAULT_LOCAL_MODEL_NAME` / `DEFAULT_LOCAL_DEVICE`.
+    /// `DEFAULT_LOCAL_MODEL_NAME`.
+    pub default_local_model_name: String,
+    /// `DEFAULT_LOCAL_DEVICE`.
+    pub default_local_device: String,
+    /// `BYRAG_ADMIN_USERS` (comma-separated usernames, `"*"` for any authenticated user).
+    pub admin_users: String,
+    /// `BYRAG_ALLOW_LEGACY_MIGRATION` (opt-in flag allowing any authenticated user to migrate legacy graphs).
+    pub allow_legacy_migration: bool,
+    /// `LOCAL_JOB_MAX_INFLIGHT_PER_TENANT` (default 50; exceeding returns HTTP 429).
+    pub local_job_max_inflight_per_tenant: usize,
+    /// `LOCAL_JOB_HISTORY_PER_TENANT` (default 200; never evicts queued/running jobs).
+    pub local_job_history_per_tenant: usize,
 }
 
 impl Config {
@@ -332,7 +374,7 @@ impl Config {
         let secret = |key: &str| Secret::new(env.text(key).unwrap_or_default());
         let bool_flag = |key: &str| env.text(key).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
-        let auth_secret = match env.text("BYRAG_AUTH_SECRET_KEY") {
+        let auth_secret = match env.text("BYRAG_AUTH_SECRET_KEY").or_else(|| env.text("AUTH_SECRET_KEY")) {
             Some(value) => Secret::new(value),
             None => {
                 tracing::warn!(
@@ -363,17 +405,47 @@ impl Config {
                 ),
                 bcrypt_cost: env.number("BYRAG_BCRYPT_COST", 12.0).clamp(4.0, 15.0) as u32,
             },
-            llm: LlmConfig {
-                provider: LlmProvider::parse(
-                    env.text("LLM_PROVIDER").as_deref().unwrap_or("openai_responses"),
-                ),
-                base_url: env.text("LLM_BASE_URL"),
-                api_key: secret("LLM_API_KEY"),
-                model: env.text("LLM_MODEL"),
+            llm: {
+                // Python `azure_client._resolve_provider`:
+                // explicit LLM_PROVIDER wins; else LLM_BASE_URL selects openai_responses (or openai_compatible
+                // when LLM_USE_RESPONSES_API != "1"); else azure_openai when AZURE_OPENAI_ENDPOINT is set;
+                // else openai_responses (default unchanged from prior Rust default).
+                let explicit = env.text("LLM_PROVIDER");
+                let provider = if let Some(raw) = explicit {
+                    LlmProvider::parse(&raw)
+                } else if env.text("LLM_BASE_URL").is_some() {
+                    if env.text("LLM_USE_RESPONSES_API").as_deref() == Some("0") {
+                        LlmProvider::OpenAiCompatible
+                    } else {
+                        LlmProvider::OpenAiResponses
+                    }
+                } else if env.text("AZURE_OPENAI_ENDPOINT").is_some() {
+                    LlmProvider::AzureOpenAi
+                } else {
+                    LlmProvider::OpenAiResponses
+                };
+                let azure = provider == LlmProvider::AzureOpenAi;
+                let api_key = if azure {
+                    let k = env.text("AZURE_OPENAI_API_KEY").unwrap_or_default();
+                    Secret::new(k)
+                } else {
+                    secret("LLM_API_KEY")
+                };
+                LlmConfig {
+                provider,
+                base_url: if azure {
+                    env.text("AZURE_OPENAI_ENDPOINT").or_else(|| env.text("LLM_BASE_URL"))
+                } else {
+                    env.text("LLM_BASE_URL")
+                },
+                api_key,
+                model: env.text("LLM_MODEL").or_else(|| env.text("DEPLOYMENT_NAME")),
+                    azure_api_version: env.text("AZURE_OPENAI_API_VERSION").unwrap_or_else(|| "2024-10-21".to_string()),
                 timeout: env.seconds("LLM_TIMEOUT", 120.0),
                 reasoning_effort: env.text("LLM_REASONING_EFFORT").or(Some("low".to_string())),
                 max_retries: env.number("LLM_MAX_RETRIES", 2.0).clamp(0.0, 5.0) as u32,
                 answer_max_tokens: env.number("ANSWER_MAX_TOKENS", 1024.0).clamp(64.0, 32768.0) as u32,
+            }
             },
             embedding: EmbeddingConfig {
                 base_url: env.text("EMBEDDING_BASE_URL"),
@@ -427,7 +499,8 @@ impl Config {
                 max_chars: env.number("GRAPH_CONTEXT_MAX_CHARS", 4000.0).clamp(200.0, 20000.0) as usize,
                 max_seeds: env.number("GRAPH_CONTEXT_MAX_SEEDS", 4.0).clamp(1.0, 20.0) as usize,
                 build_chunk_size: env.number("GRAPH_BUILD_CHUNK_SIZE", 4000.0).clamp(200.0, 50000.0) as usize,
-                build_max_chunks: env.number("GRAPH_BUILD_MAX_CHUNKS", 32.0).clamp(1.0, 500.0) as usize,
+                build_max_chunks: env.number("GRAPH_BUILD_MAX_CHUNKS", 500.0).clamp(1.0, 500.0) as usize,
+                max_graph_chunks: env.number("MAX_GRAPH_CHUNKS", 500.0).clamp(1.0, 100_000.0) as usize,
                 build_concurrency: env.number("GRAPH_BUILD_CONCURRENCY", 4.0).clamp(1.0, 16.0) as usize,
             },
             tenant_data_root: PathBuf::from(
@@ -438,11 +511,27 @@ impl Config {
                 question_concurrency: env.number("QUESTION_GEN_CONCURRENCY", 4.0).clamp(1.0, 16.0) as usize,
                 max_chunks: env.number("MAX_CHUNKS_PER_BUILD", 5000.0).clamp(1.0, 100000.0) as usize,
                 max_document_chars: env.number("MAX_DOCUMENT_CHARS", 2_000_000.0).clamp(1.0, 50_000_000.0) as usize,
-                max_upload_bytes: env.number("MAX_UPLOAD_BYTES", 20.0 * 1024.0 * 1024.0).clamp(1.0, 1e9) as usize,
+                max_upload_bytes: env.number("MAX_UPLOAD_BYTES", env.number("MAX_FILE_SIZE_MB", 30.0) * 1024.0 * 1024.0).clamp(1.0, 1e9) as usize,
             },
             cache: CacheConfig {
-                ttl: Duration::from_secs(env.number("QUERY_CACHE_TTL_SECS", 300.0).max(0.0) as u64),
-                capacity: env.number("QUERY_CACHE_CAPACITY", 2000.0).clamp(1.0, 1e6) as usize,
+                ttl: Duration::from_secs(if bool_flag("DISABLE_QUERY_CACHE") { 0 } else { env.number("QUERY_CACHE_TTL_SECS", env.number("QUERY_CACHE_TTL_SECONDS", 300.0)).max(0.0) as u64 }),
+                capacity: env.number("QUERY_CACHE_CAPACITY", env.number("QUERY_CACHE_SIZE", 512.0)).clamp(1.0, 1e6) as usize,
+            },
+            compat: CompatConfig {
+                auth_secret_key_set: env.text("AUTH_SECRET_KEY").is_some(),
+                allowed_origins: env
+                    .text("ALLOWED_ORIGINS")
+                    .map(|raw| raw.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect())
+                    .unwrap_or_default(),
+                disable_rate_limit: bool_flag("DISABLE_RATE_LIMIT"),
+                disable_query_cache: bool_flag("DISABLE_QUERY_CACHE"),
+                max_file_size_mb: env.number("MAX_FILE_SIZE_MB", 30.0).clamp(1.0, 4096.0) as usize,
+                default_local_model_name: env.text("DEFAULT_LOCAL_MODEL_NAME").unwrap_or_else(|| "all-MiniLM-L6-v2".to_string()),
+                default_local_device: env.text("DEFAULT_LOCAL_DEVICE").unwrap_or_else(|| "cpu".to_string()),
+                admin_users: env.text("BYRAG_ADMIN_USERS").unwrap_or_default(),
+                allow_legacy_migration: env.text("BYRAG_ALLOW_LEGACY_MIGRATION").map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")).unwrap_or(false),
+                local_job_max_inflight_per_tenant: env.number("LOCAL_JOB_MAX_INFLIGHT_PER_TENANT", 50.0).clamp(1.0, 1_000_000.0) as usize,
+                local_job_history_per_tenant: env.number("LOCAL_JOB_HISTORY_PER_TENANT", 200.0).clamp(1.0, 1_000_000.0) as usize,
             },
             rate_limit: RateLimitConfig {
                 query_per_minute: env.number("RATE_LIMIT_QUERY_PER_MINUTE", 60.0).clamp(1.0, 100000.0) as u32,
@@ -592,5 +681,27 @@ mod tests {
         assert_eq!(LlmProvider::parse(" OpenAI_Compatible "), LlmProvider::OpenAiCompatible);
         assert_eq!(LlmProvider::parse("responses"), LlmProvider::OpenAiResponses);
         assert_eq!(LlmProvider::parse("something-else"), LlmProvider::OpenAiResponses);
+    }
+
+    #[test]
+    fn azure_and_model_env_aliases_resolve() {
+        let cfg = config(&[
+            ("LLM_PROVIDER", "azure_openai"),
+            ("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com"),
+            ("AZURE_OPENAI_API_KEY", "az-key"),
+            ("DEPLOYMENT_NAME", "gpt-4o"),
+            ("AZURE_OPENAI_API_VERSION", "2024-10-21"),
+        ]);
+        assert_eq!(cfg.llm.provider, LlmProvider::AzureOpenAi);
+        assert_eq!(cfg.llm.model.as_deref(), Some("gpt-4o"));
+        assert!(cfg.llm.is_configured());
+
+        // LLM_USE_RESPONSES_API=0 selects chat completions like Python.
+        let cfg2 = config(&[("LLM_BASE_URL", "http://127.0.0.1:1/v1"), ("LLM_USE_RESPONSES_API", "0")]);
+        assert_eq!(cfg2.llm.provider, LlmProvider::OpenAiCompatible);
+        let cfg3 = config(&[("LLM_BASE_URL", "http://127.0.0.1:1/v1"), ("LLM_USE_RESPONSES_API", "1")]);
+        assert_eq!(cfg3.llm.provider, LlmProvider::OpenAiResponses);
+        assert_eq!(LlmProvider::parse("azure"), LlmProvider::AzureOpenAi);
+        assert_eq!(LlmProvider::parse("openai"), LlmProvider::OpenAiCompatible);
     }
 }

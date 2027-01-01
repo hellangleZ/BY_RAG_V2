@@ -114,8 +114,8 @@ async fn graph_search_limits_are_bounded() {
     assert_eq!(app.get("/graph/search?q=a&limit=201", Some(&token)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(app.get("/graph/search?q=", Some(&token)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     // A malformed query string is a request error.
-    assert_eq!(app.get("/graph/search?limit=5", Some(&token)).await.0, StatusCode::BAD_REQUEST);
-    assert_eq!(app.get("/graph/search?q=a&limit=abc", Some(&token)).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(app.get("/graph/search?limit=5", Some(&token)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(app.get("/graph/search?q=a&limit=abc", Some(&token)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(app.mock.count("neo4j.search"), 0, "invalid requests never reach the database");
 
     // The keyword alias of the Python API is accepted.
@@ -251,7 +251,7 @@ async fn neighbor_depth_is_clamped() {
 
     assert_eq!(app.get("/graph/entity/A/neighbors?depth=0", Some(&token)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(app.get("/graph/entity/A/neighbors?depth=5", Some(&token)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(app.get("/graph/entity/A/neighbors?depth=x", Some(&token)).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(app.get("/graph/entity/A/neighbors?depth=x", Some(&token)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(app.mock.total_requests(), 0);
 
     let (status, _) = app.get("/graph/entity/A/neighbors", Some(&token)).await;
@@ -326,7 +326,7 @@ async fn path_parameters_are_validated() {
         "/graph/path?from=a",
     ] {
         let (status, _) = app.get(path, Some(&token)).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}");
     }
     for path in [
         "/graph/path?from=&to=b",
@@ -384,17 +384,28 @@ async fn graph_health_reports_configuration_without_the_uri() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(health["configured"], true);
     assert_eq!(health["neo4j_available"], true);
-    // No endpoint, credential or URI is returned.
+    // Python `graph_health_endpoint` returns `uri` and `error` alongside availability;
+    // credentials must never appear in `uri` or `error`.
+    assert!(health.get("uri").is_some(), "{health}");
+    assert!(health.get("error").is_some(), "{health}");
+    assert!(health["error"].is_null(), "{health}");
     let rendered = health.to_string();
-    assert!(!rendered.contains("127.0.0.1"), "{rendered}");
     assert!(!rendered.contains("bW9jay1uZW80ajp0ZXN0"), "{rendered}");
-    assert_eq!(health.as_object().unwrap().len(), 2, "{health}");
+    assert!(!rendered.contains("super-secret-password"), "{rendered}");
+    assert!(!rendered.contains("secret-host"), "{rendered}");
+    if let Some(uri) = health["uri"].as_str() {
+        assert!(!uri.contains('@'), "{uri}");
+    }
+    assert_eq!(health.as_object().unwrap().len(), 4, "{health}");
 
     let without = TestApp::start(Options::default()).await;
     let (_, token) = without.register("alice").await;
     let (_, health) = without.get("/graph/health", Some(&token)).await;
     assert_eq!(health["configured"], false);
     assert_eq!(health["neo4j_available"], false);
+    assert!(health.get("uri").is_some(), "{health}");
+    assert!(health.get("error").is_some(), "{health}");
+    assert!(health["error"].is_string(), "{health}");
 }
 
 #[tokio::test]
@@ -411,14 +422,14 @@ async fn graph_routes_fail_with_bad_gateway_when_the_database_errors() {
     );
 
     let (status, response) = app.get("/graph/search?q=a", Some(&token)).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{response}");
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
     assert!(response["detail"].as_str().unwrap().starts_with("The neo4j service failed"));
     assert!(!response.to_string().contains("Invalid input"), "{response}");
 
     // A transport-level failure is the same shape.
     app.mock.on("neo4j.search", Reply::json(401, json!({ "errors": [{ "message": "unauthorized" }] })));
     let (status, response) = app.get("/graph/search?q=a", Some(&token)).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{response}");
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
 }
 
 #[tokio::test]
@@ -466,7 +477,7 @@ async fn graph_stats_fail_with_bad_gateway_when_a_configured_database_errors() {
         .always("neo4j.stats", Reply::json(500, json!({ "errors": [{ "message": "database is down" }] })));
 
     let (status, response) = app.get("/graph/stats", Some(&token)).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{response}");
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
     assert!(!response.to_string().contains("database is down"), "{response}");
 }
 
@@ -606,11 +617,65 @@ async fn graph_build_validates_its_input() {
     }
     let (status, _) = app.post("/graph/build", Some(&token), json!({})).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    let (status, _) = app
-        .post("/graph/build", Some(&token), json!({ "text": "x", "tenant_id": "other" }))
-        .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(app.mock.total_requests(), 0);
+
+    // Python Pydantic ignores extra fields (`tenant_id` in body is never read;
+    // tenant always comes from the caller's JWT).
+    let app2 = TestApp::start(Options {
+        neo4j: true,
+        ..Options::default()
+    })
+    .await;
+    let (user2, token2) = app2.register("alice").await;
+    let tenant2 = TestApp::tenant_of(&user2);
+    app2.mock.always(
+        "llm.responses",
+        responses_reply("{\"entities\":[{\"name\":\"Alice\",\"type\":\"Person\"}],\"relations\":[]}"),
+    );
+    let (status, response) = app2
+        .post(
+            "/graph/build",
+            Some(&token2),
+            json!({ "text": "x", "tenant_id": "other", "source": "test" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["status"], "success", "{response}");
+    let neo4j_statements: Vec<(String, Value)> = app2
+        .mock
+        .all_requests()
+        .into_iter()
+        .filter(|request| request.path.ends_with("/tx/commit"))
+        .flat_map(|request| {
+            request.body["statements"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|statement| {
+                    (
+                        statement["statement"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                        statement["parameters"].clone(),
+                    )
+                })
+        })
+        .collect();
+    assert!(!neo4j_statements.is_empty(), "expected Neo4j upsert calls");
+    for (_, parameters) in &neo4j_statements {
+        assert_eq!(
+            parameters["tenant_id"],
+            json!(tenant2),
+            "Cypher tenant_id must always come from the caller JWT: {parameters}"
+        );
+        assert_ne!(
+            parameters["tenant_id"],
+            json!("other"),
+            "spoofed body tenant_id must never be used"
+        );
+    }
 }
 
 #[tokio::test]
@@ -668,3 +733,46 @@ fn urlencode(value: &str) -> String {
     }
     out
 }
+
+#[tokio::test]
+async fn graph_path_from_entity_to_itself_returns_zero_hop_without_neo4j_error() {
+    let app = TestApp::start(Options {
+        neo4j: true,
+        ..Options::default()
+    })
+    .await;
+    let (_, token) = app.register("selfpath").await;
+    // Search mock returns the requested node row so existence lookup finds it.
+    app.mock.always(
+        "neo4j.search",
+        neo4j_results(&[(
+            &["name", "type", "description", "aliases", "attributes_json"],
+            vec![vec![
+                json!("支付服务"),
+                json!("System"),
+                json!("订单支付服务"),
+                json!([]),
+                json!("{}"),
+            ]],
+        )]),
+    );
+    let (status, body) = app
+        .get(
+            &format!("/graph/path?from_entity={}&to_entity={}", "%E6%94%AF%E4%BB%98%E6%9C%8D%E5%8A%A1", "%E6%94%AF%E4%BB%98%E6%9C%8D%E5%8A%A1"),
+            Some(&token),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["found"], json!(true), "{body}");
+    assert_eq!(body["path"]["nodes"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(body["path"]["relations"], json!([]), "{body}");
+    // shortestPath must NEVER be called for a self path.
+    let any_shortest = app
+        .mock
+        .all_requests()
+        .iter()
+        .flat_map(|r| r.body["statements"].as_array().cloned().unwrap_or_default())
+        .any(|s| s["statement"].as_str().unwrap_or("").contains("shortestPath"));
+    assert!(!any_shortest, "self path must not call Neo4j shortestPath");
+}
+

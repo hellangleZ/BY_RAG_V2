@@ -197,6 +197,7 @@ pub fn stream_query(state: Arc<AppState>, tenant_id: String, request: QueryReque
     let started = Instant::now();
     let (question, top_k) = request.validate()?;
     state.rate_limiter.check(LimitClass::Query, tenant_id.as_str())?;
+    crate::pipeline::ensure_corpus_ready(&state, &tenant_id)?;
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>(CHANNEL_CAPACITY);
     tokio::spawn(async move {

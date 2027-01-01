@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "rust/byrag-types",
     "rust/byrag-memory",
-    "rust/byrag-models",
     "rust/byrag-vector",
     "rust/byrag-vector-adapter",
     "rust/byrag-bench",
@@ -21,7 +20,6 @@ publish = false
 [workspace.dependencies]
 byrag-types = { path = "rust/byrag-types" }
 byrag-memory = { path = "rust/byrag-memory" }
-byrag-models = { path = "rust/byrag-models" }
 byrag-vector = { path = "rust/byrag-vector" }
 byrag-vector-adapter = { path = "rust/byrag-vector-adapter" }
 byrag-bench = { path = "rust/byrag-bench" }
@@ -29,6 +27,7 @@ byrag-rag = { path = "rust/byrag-rag" }
 byrag-mcp = { path = "rust/byrag-mcp" }
 
 async-trait = "0.1"
+anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 dashmap = "6"
@@ -43,6 +42,16 @@ serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
+regex = "1"
+encoding_rs = "0.8"
+csv = "1"
+quick-xml = { version = "0.36", features = ["serialize"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+lopdf = "0.34"
+html-escape = "0.2"
+similar = "2"
+tower-http = { version = "0.6", features = ["fs", "cors"] }
+redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal", "time"] }
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"

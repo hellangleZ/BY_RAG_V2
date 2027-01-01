@@ -385,6 +385,10 @@ impl MemoryService {
     }
 
     /// `GET /v1/memory/status`
+    ///
+    /// The memory `graph` tier is relation-triple text memory, not a graph
+    /// database; the status reports the `knowledge_graph` stats key for
+    /// AMF compatibility only.
     pub fn status(&self, _request: StatusRequest) -> StatusResponse {
         let capabilities = Capabilities::from_env();
         let vector_enabled = self.config.vector.is_enabled();
@@ -464,12 +468,16 @@ pub const DECISION_MODEL: &str = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16";
 
 /// Which optional model endpoints are configured (names and models only, never keys).
 ///
-/// The memory service never calls an LLM, a reranker or the decision router on
-/// any request path; these flags only describe the environment so that AMF can
-/// report what the deployment has.
+/// The memory service never calls an LLM or the decision router on any request
+/// path. With a configured vector backend it may call the embedding service and,
+/// when `RERANK_BASE_URL` is set and the `VECTOR_RERANK_POLICY` allows it, the
+/// reranker as part of vector recall. These flags report the environment so that
+/// AMF can tell what the deployment has configured.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Capabilities {
-    /// `RERANK_BASE_URL` is set.
+    /// `RERANK_BASE_URL` is set (describes the environment for AMF status
+    /// reporting; the reranker is used during vector recall when the
+    /// `VECTOR_RERANK_POLICY` allows it).
     pub rerank: bool,
     /// `DECISION_API_URL` is set.
     pub decision: bool,

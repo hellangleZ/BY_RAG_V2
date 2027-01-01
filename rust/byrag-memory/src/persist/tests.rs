@@ -397,3 +397,274 @@ async fn delete_matching_compacts_file_and_index() {
     .unwrap();
     assert!(missing.is_empty());
 }
+
+/// Map each entry id in `text` to the 1-based line of its `am:entry` header.
+fn header_lines_on_disk(text: &str) -> std::collections::BTreeMap<String, u64> {
+    text.lines()
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            let meta = byrag_types::parse_entry_header(line)?;
+            let id = meta.get("id")?.as_str()?.to_string();
+            Some((id, idx as u64 + 1))
+        })
+        .collect()
+}
+
+#[test]
+fn replace_in_file_resyncs_every_line_number_after_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(dir.path());
+    let path = "preferences/alice.md";
+
+    // Four 1-line preferences share one file: headers start on lines 1, 3, 5, 7.
+    let keys = ["k1", "k2", "k3", "k4"];
+    let mut entry_ids = std::collections::HashMap::new();
+    for key in keys {
+        let written = persist_entry(
+            &state,
+            &prepare_write(plan(
+                Tier::Preferences,
+                path,
+                WriteMode::ReplaceInFile,
+                Some(key),
+                &format!("{key}_initial_value"),
+            )),
+            "t1",
+            "w1",
+        )
+        .unwrap();
+        assert_eq!(written.line_start, 2 * (entry_ids.len() as u64) + 1);
+        entry_ids.insert(key, written.entry_id);
+    }
+
+    // Overwrite `k2` (middle of the file) with a much longer body. Compaction
+    // removes the old `k2` and appends the new one at EOF, so `k3` and `k4` shift
+    // up by 2 lines while their superseding-free rows are untouched in disk order.
+    let long_k2 = (0..8)
+        .map(|n| format!("{key}_long_body_{n}", key = "k2"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let k2_v2 = persist_entry(
+        &state,
+        &prepare_write(plan(
+            Tier::Preferences,
+            path,
+            WriteMode::ReplaceInFile,
+            Some("k2"),
+            &long_k2,
+        )),
+        "t1",
+        "w1",
+    )
+    .unwrap();
+    assert_eq!(k2_v2.superseded_entry_ids, vec![entry_ids["k2"].clone()]);
+    entry_ids.insert("k2", k2_v2.entry_id.clone());
+
+    // After compaction + append, on-disk header lines are:
+    // k1 -> 1, k3 -> 3, k4 -> 5, k2(v2) -> 7 (appended at EOF).
+    assert_eq!(k2_v2.line_start, 7);
+    assert_path_lines_match_disk(&state, path, &entry_ids);
+
+    // Now overwrite `k1` (first entry) with a 1-line body again. Removing `k1`
+    // shifts `k3` from 3 -> 1, `k4` from 5 -> 3, and `k2` from 7 -> 5; the new
+    // `k1` lands after them on line 14 (NOT line 1!).
+    let k1_v2 = persist_entry(
+        &state,
+        &prepare_write(plan(
+            Tier::Preferences,
+            path,
+            WriteMode::ReplaceInFile,
+            Some("k1"),
+            "k1_replaced_short",
+        )),
+        "t1",
+        "w1",
+    )
+    .unwrap();
+    assert_eq!(k1_v2.superseded_entry_ids, vec![entry_ids["k1"].clone()]);
+    entry_ids.insert("k1", k1_v2.entry_id.clone());
+
+    let disk = std::fs::read_to_string(state.root.join(path)).unwrap();
+    assert!(disk.contains("k1_replaced_short"));
+    assert!(!disk.contains("k1_initial_value"));
+    assert!(!disk.contains("k2_initial_value"));
+
+    assert_path_lines_match_disk(&state, path, &entry_ids);
+    assert_eq!(
+        k1_v2.line_start, 14,
+        "line_start returned for the appended replacement must match its actual EOF header line"
+    );
+
+    // Search for tokens on entries AFTER the compacted entries: each must come
+    // back at its current line, never the stale pre-compact line.
+    for (key, token, expected_line, stale_line) in [
+        ("k3", "k3_initial_value", 1, 5),
+        ("k4", "k4_initial_value", 3, 7),
+        ("k2", "k2_long_body_5", 5, 7),
+    ] {
+        let hits = state
+            .index
+            .search(
+                &crate::tokenizer::build_match_queries(token)[0],
+                &crate::index::SearchFilters::default(),
+                10,
+            )
+            .unwrap();
+        let hit = hits
+            .iter()
+            .find(|hit| hit.row.entry_id == entry_ids[key])
+            .unwrap_or_else(|| panic!("expected search hit for {key} ({token})"));
+        assert_eq!(
+            hit.row.line, expected_line,
+            "{key} line stale? expected {expected_line}, not pre-compact {stale_line}"
+        );
+        assert_ne!(hit.row.line, stale_line);
+        assert!(hit.row.content.contains(token));
+    }
+}
+
+fn assert_path_lines_match_disk(
+    state: &WorkspaceState,
+    path: &str,
+    expected_ids: &std::collections::HashMap<&str, String>,
+) {
+    let text = std::fs::read_to_string(state.root.join(path)).unwrap();
+    let disk_lines = header_lines_on_disk(&text);
+    assert_eq!(disk_lines.len(), expected_ids.len());
+    let rows = state.index.entries_for_path(path).unwrap();
+    assert_eq!(rows.len(), expected_ids.len());
+    let mut seen_lines = std::collections::BTreeSet::new();
+    for row in &rows {
+        assert_eq!(
+            disk_lines.get(&row.entry_id),
+            Some(&row.line),
+            "index line {} for {:?} differs from disk header line {:?}",
+            row.line,
+            row.pref_key,
+            disk_lines.get(&row.entry_id)
+        );
+        assert!(seen_lines.insert(row.line), "two rows share line {}", row.line);
+        let header_line = text.lines().nth((row.line - 1) as usize).unwrap();
+        assert!(byrag_types::parse_entry_header(header_line).is_some());
+    }
+    for (key, id) in expected_ids {
+        assert!(
+            rows.iter().any(|row| &row.entry_id == id),
+            "missing current id for key {key}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn memory_service_search_reports_shifted_lines_after_replace_in_file() {
+    use byrag_types::{SearchRequest, WriteRequest};
+    use crate::{MemoryService, TenantAllowList};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = MemoryConfig::new(
+        dir.path(),
+        Some("k".into()),
+        TenantAllowList::parse("*"),
+    );
+    let service = MemoryService::new(config);
+
+    let write_pref = |key: &str, body: &str| -> WriteRequest {
+        serde_json::from_value(serde_json::json!({
+            "tenant_id": "t1",
+            "workspace_id": "w1",
+            "tier": "preferences",
+            "scope": "project",
+            "content": body,
+            "key": key,
+            "actor_user_id": "alice",
+        }))
+        .unwrap()
+    };
+
+    let mut written = Vec::new();
+    for (key, body) in [
+        ("pkeyone", "zebraone\nextra line one\nextra line two"),
+        ("pkeytwo", "zebratwo single line"),
+        ("pkeythree", "zebrathree trailing uniquezebra"),
+    ] {
+        written.push(service.write(write_pref(key, body)).await.unwrap());
+    }
+    let path = written[0].path.clone();
+    assert_eq!(written[1].path, path);
+    assert_eq!(written[2].path, path);
+
+    let third_line_before = service
+        .search(SearchRequest {
+            tenant_id: "t1".into(),
+            workspace_id: "w1".into(),
+            query: "uniquezebra".into(),
+            top_k: Some(5),
+            tiers: None,
+            scopes: None,
+            memory_kinds: None,
+            path_prefixes: None,
+            actor_user_id: Some("alice".into()),
+            actor_role: None,
+        })
+        .await
+        .unwrap()
+        .hits
+        .into_iter()
+        .find(|hit| hit.entry_id.as_deref() == Some(written[2].entry_id.as_str()))
+        .expect("third preference indexed")
+        .line;
+
+    // Replacing the first preference (4 lines -> 2 lines) compacts the file and
+    // shifts every following entry up by 2 lines.
+    let replaced = service
+        .write(write_pref("pkeyone", "zebraone replaced"))
+        .await
+        .unwrap();
+    assert_eq!(
+        replaced.superseded_entry_ids,
+        vec![written[0].entry_id.clone()]
+    );
+
+    let root = dir.path().join("t1").join("w1");
+    let disk = std::fs::read_to_string(root.join(&path)).unwrap();
+    let expected_lines = header_lines_on_disk(&disk);
+    assert_eq!(expected_lines.len(), 3);
+
+    let third_hit = service
+        .search(SearchRequest {
+            tenant_id: "t1".into(),
+            workspace_id: "w1".into(),
+            query: "uniquezebra".into(),
+            top_k: Some(5),
+            tiers: None,
+            scopes: None,
+            memory_kinds: None,
+            path_prefixes: None,
+            actor_user_id: Some("alice".into()),
+            actor_role: None,
+        })
+        .await
+        .unwrap()
+        .hits
+        .into_iter()
+        .find(|hit| hit.entry_id.as_deref() == Some(written[2].entry_id.as_str()))
+        .expect("third preference still searchable");
+
+    assert_ne!(
+        third_hit.line, third_line_before,
+        "search hit must not report the pre-compact stale line"
+    );
+    assert!(third_hit.line < third_line_before);
+    assert_eq!(third_hit.line, expected_lines[&written[2].entry_id]);
+    assert!(third_hit.snippet.contains("zebrathree"));
+
+    assert!(disk.contains("zebraone replaced"));
+    assert!(disk.contains("zebraone replaced"));
+    assert!(!disk.contains("extra line one"));
+    assert_eq!(
+        disk.lines()
+            .nth((third_hit.line - 1) as usize)
+            .map(|line| line.starts_with("<!-- am:entry ")),
+        Some(true)
+    );
+}

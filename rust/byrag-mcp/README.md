@@ -9,8 +9,9 @@ table and one request handler behind two transports:
 | streamable HTTP | `byrag-mcp-http` (or `byrag-mcp --http`) | `POST /mcp`, one JSON response |
 
 The memory tools speak the AMF-compatible `/v1/memory/*` contract of
-`byrag-mem`. **The memory path never calls an LLM.** `rag_query` is the one
-tool whose final answer is written by an LLM (on `byrag-rag-server`).
+`byrag-mem`. **The memory path never calls an LLM** (with a vector backend it
+may call the embedding service and the reranker). `rag_query` is the one tool
+whose final answer is written by an LLM (on `byrag-rag-server`).
 
 ## Build
 
@@ -93,14 +94,35 @@ an array in `inputSchema`, and every `memory_*` tool takes optional
 | `memory_status` | — (`[]`) | `tenant_id`, `workspace_id`, `actor_user_id`, `actor_role` | `GET /v1/memory/status` |
 | `rag_query` | `question` | `top_k` (int 1–20), `use_bm25`, `use_graph`, `use_rerank`, `auto_route`, `check_groundedness`, `tenant_id` | `POST /api/query` — **calls an LLM** |
 | `rag_build` | `documents` (`[{name, text}]`) or `name` + `text` | `chunk_sizes` (`"500,1000"` or `[500, 1000]`), `generate_questions` | `POST /api/build` |
-| `graph_search` | `query` or `name` | `tenant_id` | `GET /graph/search?q=…`, or `GET /graph/entity/{name}/relations` when `name` is given |
-| `graph_neighbors` | `name` | `depth`, `tenant_id` | `GET /graph/entity/{name}/neighbors` |
-| `graph_path` | `from`, `to` | `max_depth`, `tenant_id` | `GET /graph/path` |
+| `graph_search` | `query` or `name` | `tenant_id` | `GET /graph/search?q=…`, or `GET /graph/entity/{name}/relations` when `name` is given (Neo4j document graph) |
+| `graph_neighbors` | `name` | `depth`, `tenant_id` | `GET /graph/entity/{name}/neighbors` (Neo4j document graph) |
+| `graph_path` | `from`, `to` | `max_depth`, `tenant_id` | `GET /graph/path` (Neo4j document graph) |
+
+### Graph: two different things
+
+* **Memory `graph` tier = relation triple text memory.** `/v1/memory/*`
+  `graph` entries are relation triples (`subject -[relation]-> obj`) stored
+  under `graph/relations/` and retrieved by the same lexical + vector search as
+  every other memory tier. There is no traversal and no graph database behind
+  the memory path. The wire names `tier=graph`, `memory_kind=kg_relation`, the
+  `graph/relations/` path prefix and the AMF stats key `knowledge_graph` are
+  frozen for compatibility.
+* **Document knowledge graph = Neo4j, in `byrag-rag-server` only.** The
+  `graph_search` / `graph_neighbors` / `graph_path` tools (via
+  `BYRAG_MCP_RAG_URL`) and `rag_query`'s `use_graph` hit the BY_RAG document
+  knowledge graph (`byrag-rag-server` `/graph/*`). That graph is scoped by
+  tenant only (derived from the Bearer JWT), has no workspace or user fields,
+  and is not mapped to or merged with memory entries (memory is
+  tenant + workspace + owner).
+* The memory path may call the embedding service and the reranker when
+  `byrag-mem` runs with a vector backend (`RERANK_BASE_URL`,
+  `VECTOR_RERANK_POLICY`); it never calls an LLM.
 
 `memory_context` in the default (non-`CONTEXT_URL`) mode posts the standard
 lanes to `/v1/memory/retrieve`: `preferences` (read, limit 50, `user_id` from the
 argument or actor), `stm` (read, limit 2 — only when `conversation_id` is given),
-`semantic` (search, top_k 5) and `graph` (search, top_k 5). `actor_user_id` /
+`semantic` (search, top_k 5) and `graph` (search, top_k 5 — relation triples).
+`actor_user_id` /
 `actor_role` set the envelope's actor (defaulting to `BYRAG_MCP_ACTOR_USER_ID` /
 `BYRAG_MCP_ACTOR_ROLE`); the filter arguments (`top_k`, `tiers`, `scopes`,
 `memory_kinds`, `path_prefixes`) are ignored in this mode. It renders the

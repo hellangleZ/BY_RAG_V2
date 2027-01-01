@@ -18,8 +18,29 @@ use serde_json::{json, Value};
 
 use crate::config::GraphConfig;
 use crate::error::{ApiError, ApiResult};
+/// Ontology compliance audit over the tenant graph.
+pub mod audit;
+/// Text extraction for `/graph/build-file` uploads (txt/md/csv/pdf/docx).
+pub mod build_file_extract;
+/// Bilingual entity similarity, dedup scan, confirmation and atomic merge.
+pub mod dedup;
 pub mod extract;
+/// Graph governance: neighborhoods, visualization payload, sources, clear, stats.
+pub mod govern;
+/// One-click migration of legacy Graphiti (`group_id` / `RELATES_TO`) data.
+pub mod migrate;
+
+/// Atomic entity merge in a single Neo4j transaction.
+pub mod merge;
 pub mod neo4j;
+/// Ontology-guided graph building (prompt construction, normalization, upsert).
+pub mod ontology_prompt;
+
+/// Built-in Ontology preset literal tables.
+pub mod ontology_presets;
+
+/// Ontology entity & relation validation and normalization.
+pub mod ontology_validate;
 
 use crate::graph::neo4j::{Neo4jClient, Statement};
 use crate::util::validate_tenant_id;
@@ -30,6 +51,10 @@ pub const DEFAULT_ENTITY_TYPE: &str = "Concept";
 pub const DEFAULT_CONFIDENCE: f64 = 0.85;
 /// Longest entity name accepted.
 pub const MAX_NAME_CHARS: usize = 256;
+/// Maximum neighbourhood rows returned by `neighbors_statement`.
+pub const NEIGHBORS_MAX_ROWS: usize = 1000;
+/// Maximum neighbourhood neighbours collected before scope expansion.
+pub const NEIGHBORS_MAX_SCOPE: usize = 500;
 
 const ENTITY_RETURN: &str = "e.name AS name, COALESCE(e.type, 'Concept') AS type, \
      COALESCE(e.description, '') AS description, COALESCE(e.aliases, []) AS aliases, \
@@ -125,11 +150,18 @@ pub fn relation_from_row(row: &Value) -> Option<Relation> {
         .or_else(|| row.get("type"))
         .and_then(Value::as_str)
         .filter(|v| !v.is_empty())?;
+    let description = row
+        .get("description")
+        .or_else(|| row.get("rel_desc"))
+        .or_else(|| row.get("desc"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     Some(Relation {
         source: source.to_string(),
         relation: relation.to_string(),
         target: target.to_string(),
-        description: as_string(row, "description"),
+        description,
         confidence: as_f64(row, "confidence", DEFAULT_CONFIDENCE).clamp(0.0, 1.0),
     })
 }
@@ -166,22 +198,31 @@ pub fn search_statement(keyword: &str, limit: usize) -> ApiResult<Statement> {
     ))
 }
 
-/// Cypher: incoming and outgoing relations of one entity.
+/// Cypher: incoming and outgoing relations of one entity (at most 500 of each).
 pub fn relations_statement(name: &str) -> ApiResult<Statement> {
     validate_name(name)?;
     Ok(Statement::new(
-        "MATCH (e:Entity {tenant_id: $tenant_id, name: $name})-[r:RELATES]->(other:Entity)
-         WHERE other.tenant_id = $tenant_id AND r.tenant_id = $tenant_id
-         RETURN e.name AS source, r.type AS relation, other.name AS target,
-                COALESCE(r.description, '') AS description,
-                COALESCE(r.confidence, 0.85) AS confidence
-         UNION ALL
-         MATCH (other:Entity)-[r:RELATES]->(e:Entity {tenant_id: $tenant_id, name: $name})
-         WHERE other.tenant_id = $tenant_id AND r.tenant_id = $tenant_id
-         RETURN other.name AS source, r.type AS relation, e.name AS target,
-                COALESCE(r.description, '') AS description,
-                COALESCE(r.confidence, 0.85) AS confidence
-         LIMIT 500",
+        "CALL {
+             MATCH (e:Entity {tenant_id: $tenant_id, name: $name})-[r:RELATES]->(other:Entity)
+             WHERE other.tenant_id = $tenant_id AND r.tenant_id = $tenant_id
+             RETURN e.name AS source, r.type AS relation, other.name AS target,
+                    COALESCE(r.description, '') AS description,
+                    COALESCE(r.confidence, 0.85) AS confidence,
+                    COALESCE(other.type, 'Concept') AS target_type,
+                    'target_type' AS endpoint_kind
+             LIMIT 500
+             UNION ALL
+             MATCH (other:Entity)-[r:RELATES]->(e:Entity {tenant_id: $tenant_id, name: $name})
+             WHERE other.tenant_id = $tenant_id AND r.tenant_id = $tenant_id
+             RETURN other.name AS source, r.type AS relation, e.name AS target,
+                    COALESCE(r.description, '') AS description,
+                    COALESCE(r.confidence, 0.85) AS confidence,
+                    COALESCE(other.type, 'Concept') AS target_type,
+                    'source_type' AS endpoint_kind
+             LIMIT 500
+         }
+         RETURN source, relation, target, description, confidence, target_type, endpoint_kind
+         LIMIT 1000",
         json!({ "name": name }),
     ))
 }
@@ -199,7 +240,7 @@ pub fn path_statement(from: &str, to: &str, max_depth: u32) -> ApiResult<Stateme
              WHERE ALL(n IN nodes(path) WHERE n.tenant_id = $tenant_id)
                AND ALL(r IN relationships(path) WHERE r.tenant_id = $tenant_id)
              RETURN [n IN nodes(path) | {{name: n.name, type: COALESCE(n.type, 'Concept')}}] AS nodes,
-                    [r IN relationships(path) | {{type: r.type, description: COALESCE(r.description, ''),
+                    [r IN relationships(path) | {{type: r.type, relation: r.type, desc: COALESCE(r.description, ''), description: COALESCE(r.description, ''),
                                                    confidence: COALESCE(r.confidence, 0.85)}}] AS relations
              LIMIT 1"
         ),
@@ -208,26 +249,39 @@ pub fn path_statement(from: &str, to: &str, max_depth: u32) -> ApiResult<Stateme
 }
 
 /// Cypher: the neighbourhood of one entity within `depth` hops.
+///
+/// Every node and relationship on every traversal path must belong to `$tenant_id`
+/// (`ALL(... nodes(p))` and `ALL(... relationships(p))`), so neither a foreign
+/// intermediate node nor a cross-tenant edge can bridge into foreign data.
+/// Neighbour count is bounded before the scope expansion and output rows are capped.
 pub fn neighbors_statement(name: &str, depth: u32) -> ApiResult<Statement> {
     validate_name(name)?;
     let depth = depth.clamp(1, 4);
     Ok(Statement::new(
         format!(
             "MATCH (center:Entity {{tenant_id: $tenant_id, name: $name}})
-             OPTIONAL MATCH (center)-[:RELATES*1..{depth}]-(neighbor:Entity)
-             WHERE neighbor.tenant_id = $tenant_id
+             CALL {{
+                 WITH center
+                 OPTIONAL MATCH p = (center)-[:RELATES*1..{depth}]-(neighbor:Entity)
+                 WHERE ALL(n IN nodes(p) WHERE n.tenant_id = $tenant_id)
+                   AND ALL(rel IN relationships(p) WHERE rel.tenant_id = $tenant_id)
+                 RETURN neighbor AS neighbor
+                 LIMIT {NEIGHBORS_MAX_SCOPE}
+             }}
              WITH center, collect(DISTINCT neighbor) AS neighbors
-             WITH [center] + [n IN neighbors WHERE n IS NOT NULL] AS scope
+             WITH center, [center] + neighbors AS scope
              UNWIND scope AS node
-             WITH collect(DISTINCT node) AS scope
+             WITH center, collect(DISTINCT node) AS scope
              UNWIND scope AS n
              OPTIONAL MATCH (n)-[r:RELATES]->(m:Entity)
-             WHERE m IN scope AND r.tenant_id = $tenant_id
+             WHERE m IN scope AND n.tenant_id = $tenant_id AND m.tenant_id = $tenant_id AND r.tenant_id = $tenant_id
              RETURN n.name AS source, COALESCE(n.type, 'Concept') AS source_type,
                     r.type AS relation, COALESCE(r.description, '') AS description,
                     COALESCE(r.confidence, 0.85) AS confidence,
-                    m.name AS target, COALESCE(m.type, 'Concept') AS target_type
-             LIMIT 1000"
+                    m.name AS target, COALESCE(m.type, 'Concept') AS target_type,
+                    center.name AS center_name, COALESCE(center.type, 'Concept') AS center_type,
+                    COALESCE(center.description, '') AS center_desc, COALESCE(center.aliases, []) AS center_aliases
+             LIMIT {NEIGHBORS_MAX_ROWS}"
         ),
         json!({ "name": name }),
     ))
@@ -441,12 +495,70 @@ impl<'a> GraphService<'a> {
     /// Incoming and outgoing relations of one entity.
     pub async fn relations(&self, tenant_id: &str, name: &str) -> ApiResult<Vec<Relation>> {
         let statement = relations_statement(name)?;
-        let rows = self.client.query_for_tenant(tenant_id, &statement.cypher, statement.parameters).await?;
+        let rows = self
+            .client
+            .query_for_tenant(tenant_id, &statement.cypher, statement.parameters)
+            .await?;
         Ok(rows.iter().filter_map(relation_from_row).collect())
+    }
+
+    /// Incoming and outgoing relations serialized with both Rust (`relation`,
+    /// `description`) and Python (`rel_desc`, `target_type`/`source_type`) keys.
+    pub async fn relation_items(&self, tenant_id: &str, name: &str) -> ApiResult<Vec<Value>> {
+        let statement = relations_statement(name)?;
+        let rows = self
+            .client
+            .query_for_tenant(tenant_id, &statement.cypher, statement.parameters)
+            .await?;
+        let mut items = Vec::new();
+        for row in &rows {
+            if let Some(rel) = relation_from_row(row) {
+                let mut obj = serde_json::Map::new();
+                obj.insert("source".to_string(), json!(rel.source));
+                obj.insert("relation".to_string(), json!(rel.relation));
+                obj.insert("target".to_string(), json!(rel.target));
+                obj.insert("description".to_string(), json!(rel.description));
+                obj.insert("rel_desc".to_string(), json!(rel.description));
+                obj.insert("confidence".to_string(), json!(rel.confidence));
+                if let Some(endpoint_type) = row
+                    .get("target_type")
+                    .or_else(|| row.get("source_type"))
+                    .and_then(Value::as_str)
+                {
+                    if row.get("endpoint_kind").and_then(Value::as_str) == Some("source_type") {
+                        obj.insert("source_type".to_string(), json!(endpoint_type));
+                    } else {
+                        obj.insert("target_type".to_string(), json!(endpoint_type));
+                    }
+                }
+                items.push(Value::Object(obj));
+            }
+        }
+        Ok(items)
     }
 
     /// Shortest path between two entities: `Ok(None)` when there is none.
     pub async fn path(&self, tenant_id: &str, from: &str, to: &str, max_depth: u32) -> ApiResult<Option<Path>> {
+        validate_name(from)?;
+        validate_name(to)?;
+        // Neo4j `shortestPath` throws when start and end nodes are identical;
+        // a path from an entity to itself is the 0-hop path (found iff entity exists).
+        if from == to {
+            // Exact lookup by canonical name (never fuzzy substring search).
+            let cypher = format!("MATCH (e:Entity {{tenant_id: $tenant_id, name: $exact_name}}) RETURN {ENTITY_RETURN} LIMIT 1");
+            let rows = self
+                .client
+                .query_for_tenant(tenant_id, &cypher, json!({ "exact_name": from }))
+                .await?;
+            return Ok(rows
+                .iter()
+                .filter_map(entity_from_row)
+                .next()
+                .map(|entity| Path {
+                    nodes: vec![entity],
+                    relations: Vec::new(),
+                }));
+        }
         let statement = path_statement(from, to, max_depth)?;
         let rows = self.client.query_for_tenant(tenant_id, &statement.cypher, statement.parameters).await?;
         Ok(rows.first().and_then(path_from_row))
@@ -617,13 +729,32 @@ fn path_from_row(row: &Value) -> Option<Path> {
             .iter()
             .enumerate()
             .filter_map(|(index, relation)| {
-                let source = nodes.get(index)?.get("name")?.as_str()?.to_string();
-                let target = nodes.get(index + 1)?.get("name")?.as_str()?.to_string();
+                let fallback_source = nodes.get(index)?.get("name")?.as_str()?.to_string();
+                let fallback_target = nodes.get(index + 1)?.get("name")?.as_str()?.to_string();
+                let source = relation
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or(fallback_source);
+                let target = relation
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or(fallback_target);
                 Some(Relation {
                     source,
-                    relation: relation.get("type")?.as_str()?.to_string(),
+                    relation: relation
+                        .get("type")
+                        .or_else(|| relation.get("relation"))
+                        .and_then(Value::as_str)?
+                        .to_string(),
                     target,
-                    description: as_string(relation, "description"),
+                    description: relation
+                        .get("description")
+                        .or_else(|| relation.get("desc"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
                     confidence: as_f64(relation, "confidence", DEFAULT_CONFIDENCE).clamp(0.0, 1.0),
                 })
             })
@@ -836,6 +967,7 @@ mod tests {
             max_seeds: 4,
             build_chunk_size: 4000,
             build_max_chunks: 32,
+            max_graph_chunks: 500,
             build_concurrency: 4,
         };
         let summary = summarize(
@@ -858,6 +990,7 @@ mod tests {
             max_seeds: 4,
             build_chunk_size: 4000,
             build_max_chunks: 32,
+            max_graph_chunks: 500,
             build_concurrency: 4,
         };
         let relations: Vec<Relation> = (0..20)

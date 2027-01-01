@@ -46,9 +46,9 @@ async fn register_ignores_a_client_supplied_tenant_id() {
         )
         .await;
 
-    // `tenant_id` is not a field of the request: it is rejected, never honoured.
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{user}");
-    assert_eq!(app.post("/api/auth/register", None, json!({ "username": "alice", "password": "Passw0rd" })).await.0, StatusCode::CREATED);
+    // Python parity (`test_register_ignores_client_tenant_id`): `tenant_id` is ignored and a new tenant is created.
+    assert_eq!(status, StatusCode::CREATED, "{user}");
+    assert_ne!(user["tenant_id"], "someone-elses-tenant");
 }
 
 #[tokio::test]
@@ -227,15 +227,16 @@ async fn registration_validates_its_input() {
 async fn malformed_auth_bodies_are_rejected_with_the_right_status() {
     let app = TestApp::start(Options::default()).await;
 
-    // Unknown field: schema violation.
-    let (status, _) = app
+    // Python Pydantic default ignores extra fields (`role` is ignored, never honoured).
+    let (status, user) = app
         .post(
             "/api/auth/register",
             None,
             json!({ "username": "alice", "password": "Passw0rd", "role": "admin" }),
         )
         .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(status, StatusCode::CREATED, "{user}");
+    assert!(user.get("role").is_none(), "role must not be echoed: {user}");
 
     // Not JSON at all.
     let (status, _) = app

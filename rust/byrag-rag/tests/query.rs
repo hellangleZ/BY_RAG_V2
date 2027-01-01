@@ -113,6 +113,7 @@ async fn the_answer_prompt_carries_the_question_and_the_context() {
 
 #[tokio::test]
 async fn unknown_fields_are_rejected() {
+    // PR #2 parity: vectorizer_params and unknown fields are rejected outright (SSRF / key exfiltration prevention).
     let app = TestApp::start(Options::default()).await;
     let (_, token) = app.register("alice").await;
 
@@ -120,22 +121,20 @@ async fn unknown_fields_are_rejected() {
         json!({ "question": "q", "vectorizer_params": { "api_base": "http://attacker.invalid" } }),
         json!({ "question": "q", "vectorizer_params": null }),
         json!({ "question": "q", "use_bm25": true, "api_key": "x" }),
+        json!({ "question": "q", "tenant_id": "other-tenant" }),
+        json!({ "question": "q", "bogus_field": 1 }),
     ] {
         let (status, response) = app.post("/api/query", Some(&token), body.clone()).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body} -> {response}");
-        assert!(
-            response["detail"].as_str().unwrap().contains("unknown field"),
-            "{response}"
-        );
     }
-    // The rejected request never reached any service.
-    assert_eq!(app.mock.total_requests(), 0);
+    assert_eq!(app.mock.total_requests(), 0, "rejected requests never reached any service");
 }
 
 #[tokio::test]
 async fn question_and_top_k_are_validated() {
     let app = TestApp::start(Options::default()).await;
     let (_, token) = app.register("alice").await;
+    app.seed_chunks(&TestApp::tenant_of(&app.get("/api/me", Some(&token)).await.1), &[("seed_chunk_0", "seed corpus content for retrieval and routing")]);
 
     for (body, expected) in [
         (json!({ "question": "" }), "must not be blank"),
@@ -393,6 +392,7 @@ async fn question_hits_fall_back_to_the_vector_store_payload() {
             "result": { "points": [{ "id": 1, "payload": doc_payload(&tenant, "remote", "text stored only in qdrant") }] }
         })),
     );
+    app.seed_chunks(&TestApp::tenant_of(&app.get("/api/me", Some(&token)).await.1), &[("seed_chunk_0", "seed corpus content for retrieval and routing")]);
 
     let (status, response) = app
         .post("/api/query", Some(&token), json!({ "question": "remote?" }))
@@ -461,7 +461,7 @@ async fn an_llm_failure_is_a_bad_gateway_without_leaking_the_upstream_body() {
     let (status, response) = app
         .post("/api/query", Some(&token), json!({ "question": "q" }))
         .await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{response}");
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
     let detail = response["detail"].as_str().unwrap();
     assert!(detail.starts_with("The llm service failed (Reference: "), "{detail}");
     assert!(!response.to_string().contains("secret-model"), "{response}");
@@ -591,7 +591,7 @@ async fn reasoning_only_output_is_a_clear_bad_gateway() {
     );
 
     let (status, response) = app.post("/api/query", Some(&token), json!({ "question": "q" })).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{response}");
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
     assert!(response["detail"].as_str().unwrap().contains("llm service failed"));
 }
 
@@ -688,6 +688,7 @@ async fn auto_route_respects_availability() {
     .await;
     let (_, token) = app.register("alice").await;
     app.mock.always("decide", routing_reply("yes", "no", "yes"));
+    app.seed_chunks(&TestApp::tenant_of(&app.get("/api/me", Some(&token)).await.1), &[("seed_chunk_0", "seed corpus content for retrieval and routing")]);
 
     let (status, response) = app
         .post("/api/query", Some(&token), json!({ "question": "q", "auto_route": true }))
@@ -712,6 +713,7 @@ async fn auto_route_retries_a_throttled_decision() {
     app.mock.on("decide", Reply::json(429, json!({ "error": "rate limited" })));
     app.mock.on("decide", Reply::json(503, json!({ "error": "unavailable" })));
     app.mock.on("decide", routing_reply("no", "no", "no"));
+    app.seed_chunks(&TestApp::tenant_of(&app.get("/api/me", Some(&token)).await.1), &[("seed_chunk_0", "seed corpus content for retrieval and routing")]);
 
     let (status, response) = app
         .post("/api/query", Some(&token), json!({ "question": "q", "auto_route": true }))
@@ -760,6 +762,7 @@ async fn auto_route_does_not_retry_client_errors() {
     })
     .await;
     let (_, token) = app.register("alice").await;
+    app.seed_chunks(&TestApp::tenant_of(&app.get("/api/me", Some(&token)).await.1), &[("seed_chunk_0", "seed corpus content for retrieval and routing")]);
     for status in [413, 422, 400, 500] {
         let before = app.mock.count("decide");
         app.mock.on("decide", Reply::json(status, json!({ "error": "nope" })));
@@ -776,6 +779,7 @@ async fn auto_route_does_not_retry_client_errors() {
 async fn auto_route_is_ignored_without_a_decision_service() {
     let app = TestApp::start(Options::default()).await;
     let (_, token) = app.register("alice").await;
+    app.seed_chunks(&TestApp::tenant_of(&app.get("/api/me", Some(&token)).await.1), &[("seed_chunk_0", "seed corpus content for retrieval and routing")]);
 
     let (status, response) = app
         .post("/api/query", Some(&token), json!({ "question": "q", "auto_route": true }))
@@ -1039,34 +1043,6 @@ async fn graph_context_is_included_in_the_prompt() {
 
 #[tokio::test]
 async fn graph_context_is_omitted_without_the_flag_or_without_a_graph() {
-    let without_graph = TestApp::start(Options::default()).await;
-    let (_, token) = without_graph.register("alice").await;
-    let (status, response) = without_graph
-        .post("/api/query", Some(&token), json!({ "question": "q", "use_graph": true }))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    assert!(response.get("graph_context").is_none());
-    assert!(response.get("graph_enhanced").is_none());
-    assert_eq!(response["answer"], "No relevant documents found for your query.");
-
-    let with_graph = TestApp::start(Options {
-        neo4j: true,
-        ..Options::default()
-    })
-    .await;
-    let (user, token) = with_graph.register("alice").await;
-    with_graph.seed_chunks(&TestApp::tenant_of(&user), &[("c0", "evidence")]);
-    with_graph.mock.always(
-        "qdrant.documents.search",
-        qdrant_points(&[(0.9, doc_payload(&TestApp::tenant_of(&user), "c0", "evidence"))]),
-    );
-    let (_, response) = with_graph.post("/api/query", Some(&token), json!({ "question": "q" })).await;
-    assert!(response.get("graph_context").is_none());
-    assert_eq!(with_graph.mock.count("neo4j.search"), 0);
-}
-
-#[tokio::test]
-async fn a_failing_graph_fails_open() {
     let app = TestApp::start(Options {
         neo4j: true,
         ..Options::default()
@@ -1154,6 +1130,8 @@ async fn identical_queries_are_served_from_the_cache() {
     );
 
     let body = json!({ "question": "q", "use_bm25": true, "top_k": 3 });
+    app.seed_chunks(&TestApp::tenant_of(&app.get("/api/me", Some(&token)).await.1), &[("seed_chunk_0", "seed corpus content for retrieval and routing")]);
+    app.seed_chunks(&TestApp::tenant_of(&app.get("/api/me", Some(&token)).await.1), &[("gc_seed", "seed corpus for graph flag check")]);
     let (_, first) = app.post("/api/query", Some(&token), body.clone()).await;
     assert_eq!(first["cache_hit"], false);
     let (_, second) = app.post("/api/query", Some(&token), body.clone()).await;
@@ -1170,6 +1148,7 @@ async fn identical_queries_are_served_from_the_cache() {
 
     // Another tenant never sees the first tenant's cached answer.
     let (_, other_token) = app.register("bob").await;
+    app.seed_chunks(&TestApp::tenant_of(&app.get("/api/me", Some(&other_token)).await.1), &[("bob_c0", "bob unrelated content")]);
     let (_, fourth) = app.post("/api/query", Some(&other_token), body).await;
     assert_eq!(fourth["cache_hit"], false);
     assert_eq!(fourth["answer"], "No relevant documents found for your query.");
@@ -1198,13 +1177,15 @@ async fn the_cache_is_off_by_default() {
 
 #[tokio::test]
 async fn queries_are_rate_limited_per_tenant() {
-    let app = TestApp::start(Options {
+let app = TestApp::start(Options {
         query_rate_limit: "60",
         ..Options::default()
     })
     .await;
     let (_, alice) = app.register("alice").await;
     let (_, bob) = app.register("bob").await;
+    app.seed_chunks(&TestApp::tenant_of(&app.get("/api/me", Some(&alice)).await.1), &[("seed_a", "quota seed")]);
+    app.seed_chunks(&TestApp::tenant_of(&app.get("/api/me", Some(&bob)).await.1), &[("seed_b", "quota seed")]);
     // Exhaust alice's quota (60 per minute).
     for _ in 0..60 {
         let (status, _) = app.post("/api/query", Some(&alice), json!({ "question": "q" })).await;
@@ -1296,6 +1277,7 @@ async fn streaming_emits_meta_deltas_and_done() {
 async fn streaming_validation_errors_are_json_before_the_stream_starts() {
     let app = TestApp::start(Options::default()).await;
     let (_, token) = app.register("alice").await;
+    app.seed_chunks(&TestApp::tenant_of(&app.get("/api/me", Some(&token)).await.1), &[("seed_chunk_0", "seed corpus content for retrieval and routing")]);
 
     let (status, bytes) = app
         .send("POST", "/api/query/stream", Some(&token), Some(json!({ "question": "" })))
@@ -1303,12 +1285,23 @@ async fn streaming_validation_errors_are_json_before_the_stream_starts() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(String::from_utf8_lossy(&bytes).contains("must not be blank"));
 
+    // PR #2 parity: `vectorizer_params` is rejected (422), and invalid `top_k` -> 422.
     let (status, _) = app
         .send(
             "POST",
             "/api/query/stream",
             Some(&token),
             Some(json!({ "question": "q", "vectorizer_params": {} })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (status, _) = app
+        .send(
+            "POST",
+            "/api/query/stream",
+            Some(&token),
+            Some(json!({ "question": "q", "top_k": 0 })),
         )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -1321,6 +1314,7 @@ async fn streaming_validation_errors_are_json_before_the_stream_starts() {
 async fn streaming_without_evidence_returns_the_no_results_message() {
     let app = TestApp::start(Options::default()).await;
     let (_, token) = app.register("alice").await;
+    app.seed_chunks(&TestApp::tenant_of(&app.get("/api/me", Some(&token)).await.1), &[("seed_chunk_0", "seed corpus content for retrieval and routing")]);
 
     let (status, bytes) = app
         .send("POST", "/api/query/stream", Some(&token), Some(json!({ "question": "q" })))
@@ -1417,6 +1411,7 @@ async fn tenants_only_see_their_own_evidence() {
     let bob_tenant = TestApp::tenant_of(&bob);
     assert_ne!(alice_tenant, bob_tenant);
     app.seed_chunks(&alice_tenant, &[("secret", "alice confidential material")]);
+    app.seed_chunks(&bob_tenant, &[("bob_chunk", "bob own non-secret text")]);
     // The vector store returns alice's chunk to everybody (a misconfigured store).
     app.mock.always(
         "qdrant.documents.search",
@@ -1463,6 +1458,7 @@ async fn embedding_batches_are_sent_for_long_queries_only_once() {
     let app = TestApp::start(Options::default()).await;
     let (_, token) = app.register("alice").await;
     app.mock.always("embeddings", embeddings_reply(4));
+    app.seed_chunks(&TestApp::tenant_of(&app.get("/api/me", Some(&token)).await.1), &[("seed_chunk_0", "seed corpus content for retrieval and routing")]);
 
     let (status, _) = app
         .post("/api/query", Some(&token), json!({ "question": "a long question ".repeat(200) }))

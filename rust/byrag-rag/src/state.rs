@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use crate::auth::AuthStore;
-use crate::cache::AnswerCache;
 use crate::clients::decision::DecisionClient;
 use crate::clients::embedding::EmbeddingClient;
 use crate::clients::llm::LlmClient;
@@ -15,6 +14,9 @@ use crate::error::ApiResult;
 use crate::graph::neo4j::Neo4jClient;
 use crate::metrics::Metrics;
 use crate::rate_limit::RateLimiter;
+use crate::cache_tiered::{CorpusVersions, TieredCache};
+use crate::jobs::JobQueue;
+use crate::tenant_corpus::TenantDataRegistry;
 
 /// Everything a request handler needs.
 pub struct AppState {
@@ -27,7 +29,7 @@ pub struct AppState {
     /// Per-tenant SQLite corpora.
     pub corpus: CorpusRegistry,
     /// Answer cache.
-    pub cache: AnswerCache,
+    pub cache: TieredCache,
     /// Per-tenant rate limits.
     pub rate_limiter: RateLimiter,
     /// LLM client.
@@ -42,6 +44,12 @@ pub struct AppState {
     pub qdrant: QdrantClient,
     /// Graph client.
     pub neo4j: Neo4jClient,
+    /// Shared per-tenant monotonic corpus versions (L1 + optional Redis).
+    pub corpus_versions: CorpusVersions,
+    /// Async job queue (local thread pool or Redis list/state hashes).
+    pub jobs: JobQueue,
+    /// Per-tenant data registry (per-tenant locks, file hash registry, persisted BM25 flag, files manifest).
+    pub tenant_data: TenantDataRegistry,
 }
 
 impl AppState {
@@ -52,8 +60,12 @@ impl AppState {
         let auth = Arc::new(AuthStore::open(config.auth.clone())?);
         std::fs::create_dir_all(&config.tenant_data_root)
             .map_err(|err| crate::error::ApiError::internal("create tenant data root", err))?;
+        let tenant_data = TenantDataRegistry::new(config.tenant_data_root.clone());
+        let cache_root = config.tenant_data_root.clone();
         Ok(Arc::new(Self {
-            cache: AnswerCache::new(config.cache.capacity, config.cache.ttl),
+            corpus_versions: CorpusVersions::new(cache_root),
+            jobs: JobQueue::from_env(),
+            cache: TieredCache::new(config.cache.ttl, config.cache.capacity, config.tenant_data_root.join("cache")),
             rate_limiter: RateLimiter::new(
                 config.rate_limit.query_per_minute,
                 config.rate_limit.build_per_minute,
@@ -68,6 +80,7 @@ impl AppState {
             config,
             metrics,
             auth,
+            tenant_data,
         }))
     }
 }

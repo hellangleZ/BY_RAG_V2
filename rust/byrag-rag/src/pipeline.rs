@@ -5,7 +5,6 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::cache::AnswerCache;
 use crate::clients::decision::{Groundedness, RoutingDecision};
 use crate::clients::llm::{CompletionOptions, Message};
 use crate::error::{ApiError, ApiResult};
@@ -22,8 +21,7 @@ pub const NO_RESULTS_ANSWER: &str = "No relevant documents found for your query.
 
 /// `POST /api/query` body.
 ///
-/// Unknown fields are rejected (`deny_unknown_fields`): the embedding endpoint
-/// and other retrieval parameters are server-side configuration only.
+/// Unknown fields (including legacy `vectorizer_params`) are rejected with 422 so clients cannot inject embedding endpoints or keys (PR #2).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryRequest {
@@ -322,6 +320,7 @@ pub fn cache_flags(request: &QueryRequest, top_k: u32) -> String {
     )
 }
 
+
 /// Assemble the response body (without `cache_hit` / `latency_ms`).
 pub fn response_body(answer: String, prepared: &Prepared, groundedness: Option<Groundedness>) -> Value {
     let related_questions = retrieval::related_questions_value(&prepared.retrieval.related_questions);
@@ -358,14 +357,29 @@ pub fn response_body(answer: String, prepared: &Prepared, groundedness: Option<G
     body
 }
 
+/// Ensure the tenant has a built local corpus (mirrors Python `Missing required files` -> HTTP 400).
+pub fn ensure_corpus_ready(state: &AppState, tenant_id: &str) -> ApiResult<()> {
+    let corpus_path = state.corpus.corpus_path(tenant_id)?;
+    if !corpus_path.exists() {
+        return Err(ApiError::bad_request(
+            "Missing required files: corpus index. Please rebuild the database.",
+        ));
+    }
+    Ok(())
+}
+
 /// `POST /api/query`.
 pub async fn run_query(state: &AppState, tenant_id: &str, request: &QueryRequest) -> ApiResult<QueryResponse> {
     let started = Instant::now();
     let (question, top_k) = request.validate()?;
     state.rate_limiter.check(LimitClass::Query, tenant_id)?;
+    ensure_corpus_ready(state, tenant_id)?;
 
-    let cache_key = AnswerCache::key(tenant_id, &question, &cache_flags(request, top_k));
-    if let Some(cached) = cache_key.as_deref().and_then(|key| state.cache.get(key)) {
+    let corpus_ver = state.corpus_versions.get_async(tenant_id).await;
+    let flags = format!("v{corpus_ver};{}", cache_flags(request, top_k));
+    let cache_key = crate::cache::AnswerCache::key(tenant_id, &question, &flags);
+    if let Some(key) = cache_key.as_deref() {
+        if let Some(cached) = state.cache.get(key).await {
         state.metrics.cache_hits_total.add(1);
         state.metrics.queries_total.add(1);
         let mut body = cached;
@@ -378,6 +392,7 @@ pub async fn run_query(state: &AppState, tenant_id: &str, request: &QueryRequest
         }
         return serde_json::from_value(body)
             .map_err(|err| ApiError::internal("deserialize cached answer", err));
+        }
     }
 
     let prepared = prepare(state, tenant_id, &question, request, top_k).await?;
@@ -393,12 +408,16 @@ pub async fn run_query(state: &AppState, tenant_id: &str, request: &QueryRequest
     };
 
     let mut body = response_body(answer, &prepared, groundedness);
-    if let (Some(key), Some(object)) = (cache_key, body.as_object_mut()) {
+    // Only cache complete answers: a fail-open answer produced while Qdrant or the
+    // embedding service was degraded (`channel_errors` non-empty) is returned to the
+    // caller but must NOT be served from L1/L2 for the full TTL once upstream recovers.
+    let cacheable = prepared.retrieval.channel_errors.is_empty();
+    if let (Some(key), Some(object)) = (cache_key.filter(|_| cacheable), body.as_object_mut()) {
         object.insert(
             "latency_ms".to_string(),
             serde_json::json!(round_ms(started.elapsed().as_secs_f64() * 1000.0)),
         );
-        state.cache.insert(key, body.clone());
+        state.cache.insert(key, body.clone()).await;
     }
     state.metrics.queries_total.add(1);
 
@@ -453,9 +472,11 @@ mod tests {
 
     #[test]
     fn unknown_fields_are_rejected() {
-        let body = r#"{"question":"q","vectorizer_params":{"api_base":"http://evil"}}"#;
-        let error = serde_json::from_str::<QueryRequest>(body).unwrap_err();
-        assert!(error.to_string().contains("vectorizer_params"), "{error}");
+        // PR #2: vectorizer_params and unknown fields are rejected outright (no endpoint/SSRF injection).
+        let with_vp = r#"{"question":"q","vectorizer_params":{"query_prefix":"Query: "}}"#;
+        assert!(serde_json::from_str::<QueryRequest>(with_vp).is_err());
+        let extra = r#"{"question":"q","unexpected_param":1}"#;
+        assert!(serde_json::from_str::<QueryRequest>(extra).is_err());
 
         let ok = r#"{"question":"q","use_bm25":true,"top_k":3}"#;
         let parsed: QueryRequest = serde_json::from_str(ok).unwrap();

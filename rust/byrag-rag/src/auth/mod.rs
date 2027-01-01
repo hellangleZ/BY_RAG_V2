@@ -24,14 +24,19 @@ pub const ANONYMOUS_TENANT: &str = "anonymous";
 const BCRYPT_MAX_BYTES: usize = 72;
 
 /// JWT claims.
+///
+/// Python `get_current_user` requires only `sub`; `tenant_id` is optional in
+/// tokens and `exp` is validated only when present (PyJWT default options).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Claims {
     /// Username.
     pub sub: String,
-    /// Tenant id.
-    pub tenant_id: String,
-    /// Expiry, seconds since the Unix epoch.
-    pub exp: u64,
+    /// Tenant id (omitted by `auth.create_access_token({"sub": ...})`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    /// Expiry, seconds since the Unix epoch (optional in PyJWT decode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp: Option<u64>,
 }
 
 /// A user, as returned by `/api/me` and `/api/auth/register`.
@@ -82,7 +87,9 @@ pub fn validate_password(password: &str) -> ApiResult<()> {
         return Err(ApiError::bad_request("Password must not be empty."));
     }
     if password.chars().count() < 8 {
-        return Err(ApiError::bad_request("Password must be at least 8 characters."));
+        return Err(ApiError::bad_request(
+            "Password must be at least 8 characters.",
+        ));
     }
     let has_lower = password.chars().any(|ch| ch.is_ascii_lowercase());
     let has_upper = password.chars().any(|ch| ch.is_ascii_uppercase());
@@ -132,6 +139,21 @@ fn open_connection(path: &Path, create: bool) -> rusqlite::Result<Connection> {
     Ok(connection)
 }
 
+/// Open a read-only pooled connection: WAL snapshot reads never block the writer,
+/// `query_only` prevents accidental writes, and `busy_timeout` absorbs brief
+/// checkpoint locks.
+fn open_reader_connection(path: &Path) -> rusqlite::Result<Connection> {
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    connection.pragma_update(None, "journal_mode", "WAL")?;
+    connection.pragma_update(None, "busy_timeout", 5_000)?;
+    connection.pragma_update(None, "foreign_keys", "ON")?;
+    connection.pragma_update(None, "query_only", "ON")?;
+    Ok(connection)
+}
+
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS tenants (
   id         TEXT PRIMARY KEY,
@@ -150,10 +172,15 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE INDEX IF NOT EXISTS idx_users_tenant_id ON users(tenant_id);
 "#;
 
+/// Maximum idle reader connections kept for read-only auth lookups.
+const MAX_READER_CONNECTIONS: usize = 8;
+
 /// The tenant/user store and token authority.
 pub struct AuthStore {
     config: AuthConfig,
     connection: Mutex<Connection>,
+    readers: Mutex<Vec<Connection>>,
+    max_readers: usize,
     encoding_key: EncodingKey,
     decoding_key: DecodingKey,
 }
@@ -186,6 +213,8 @@ impl AuthStore {
         Ok(Self {
             config,
             connection: Mutex::new(connection),
+            readers: Mutex::new(Vec::new()),
+            max_readers: MAX_READER_CONNECTIONS,
             encoding_key,
             decoding_key,
         })
@@ -201,7 +230,7 @@ impl AuthStore {
         self.config.allow_anonymous
     }
 
-    fn with_connection<T, F>(&self, f: F) -> ApiResult<T>
+    pub(crate) fn with_connection<T, F>(&self, f: F) -> ApiResult<T>
     where
         F: FnOnce(&Connection) -> ApiResult<T>,
     {
@@ -210,6 +239,38 @@ impl AuthStore {
             .lock()
             .map_err(|_| ApiError::internal("auth database", "poisoned"))?;
         f(&guard)
+    }
+
+    /// Run a read-only query on a pooled reader connection.
+    ///
+    /// The pool mutex is held only for `pop()` / `push()`, never across SQL, so
+    /// concurrent `authenticate` / `user_public` calls execute in parallel on
+    /// separate SQLite connections in WAL mode.
+    pub(crate) fn with_reader<T, F>(&self, f: F) -> ApiResult<T>
+    where
+        F: FnOnce(&Connection) -> ApiResult<T>,
+    {
+        let pooled = self
+            .readers
+            .lock()
+            .map_err(|_| ApiError::internal("auth database", "reader pool poisoned"))?
+            .pop();
+        let connection = match pooled {
+            Some(connection) => connection,
+            None => open_reader_connection(&self.config.db_path)
+                .map_err(|err| ApiError::internal("open auth reader", err))?,
+        };
+        let result = f(&connection);
+        {
+            let mut pool = self
+                .readers
+                .lock()
+                .map_err(|_| ApiError::internal("auth database", "reader pool poisoned"))?;
+            if pool.len() < self.max_readers {
+                pool.push(connection);
+            }
+        }
+        result
     }
 
     /// Create a tenant. Returns its id.
@@ -228,11 +289,26 @@ impl AuthStore {
     ///
     /// The password is validated and hashed before anything is written, so a
     /// rejected registration never leaves an orphan tenant behind.
-    pub fn register(&self, username: &str, password: &str, tenant_name: Option<&str>) -> ApiResult<UserPublic> {
+    pub fn register(
+        &self,
+        username: &str,
+        password: &str,
+        tenant_name: Option<&str>,
+    ) -> ApiResult<UserPublic> {
         if !is_valid_username(username) {
             return Err(ApiError::bad_request(
                 "Invalid username. Use 3-64 chars of [A-Za-z0-9_.@+-].",
             ));
+        }
+        // Python `auth.create_user` checks duplicate username BEFORE hashing/validating
+        // password strength, so duplicate accounts report "already exists" first.
+        let dup: bool = self.with_connection(|connection| {
+            Ok(connection
+                .query_row("SELECT 1 FROM users WHERE username = ?1", [username], |_| Ok(true))
+                .unwrap_or(false))
+        })?;
+        if dup {
+            return Err(ApiError::bad_request("Username already exists."));
         }
         let hashed = hash_password(password, self.config.bcrypt_cost)?;
         self.with_connection(|connection| {
@@ -300,23 +376,46 @@ impl AuthStore {
             + self.config.token_ttl;
         let claims = Claims {
             sub: username.to_string(),
-            tenant_id: tenant_id.to_string(),
-            exp: expires.as_secs(),
+            tenant_id: Some(tenant_id.to_string()),
+            exp: Some(expires.as_secs()),
         };
         jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &self.encoding_key)
             .map_err(|err| ApiError::internal("sign token", err))
     }
 
+    /// bcrypt work factor configured for this store.
+    pub(crate) fn bcrypt_cost(&self) -> u32 {
+        self.config.bcrypt_cost
+    }
+
     /// Decode and verify a token, then confirm the user still exists and is active.
+    ///
+    /// Matches Python `get_current_user`: only `sub` is required in claims;
+    /// `exp` is validated when present (PyJWT default allows tokens without `exp`);
+    /// `tenant_id` always comes from the database row (a `tenant_id` claim in the
+    /// token is ignored, matching Python `get_current_user`).
     pub fn authenticate(&self, token: &str) -> ApiResult<Principal> {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.validate_exp = true;
-        validation.set_required_spec_claims(&["exp", "sub"]);
+        validation.validate_nbf = true;
+        validation.leeway = 0;
+        // PyJWT allows tokens without `exp` (validated only when present); `sub`
+        // is required and checked against `payload.get("sub")` like Python.
+        validation.set_required_spec_claims(&["sub"]);
         let token_data = jsonwebtoken::decode::<Claims>(token, &self.decoding_key, &validation)
             .map_err(|_| ApiError::unauthorized("Could not validate credentials"))?;
         let claims = token_data.claims;
-        if claims.sub.is_empty() || claims.tenant_id.is_empty() {
+        if claims.sub.trim().is_empty() {
             return Err(ApiError::unauthorized("Could not validate credentials"));
+        }
+        if let Some(exp) = claims.exp {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+                .unwrap_or(0);
+            if exp <= now {
+                return Err(ApiError::unauthorized("Could not validate credentials"));
+            }
         }
         let user = self
             .find_user(&claims.sub)?
@@ -324,9 +423,9 @@ impl AuthStore {
         if !user.is_active {
             return Err(ApiError::forbidden("Inactive user"));
         }
-        if user.tenant_id != claims.tenant_id {
-            return Err(ApiError::unauthorized("Could not validate credentials"));
-        }
+        // Python `get_current_user` (`auth.py`) resolves `tenant_id` from the DB row
+        // looked up by `sub`; any `tenant_id` in the signed JWT payload is ignored
+        // (it cannot change which tenant the caller belongs to).
         Ok(Principal {
             username: user.username,
             tenant_id: user.tenant_id,
@@ -334,7 +433,7 @@ impl AuthStore {
     }
 
     fn find_user(&self, username: &str) -> ApiResult<Option<UserRow>> {
-        self.with_connection(|connection| {
+        self.with_reader(|connection| {
             connection
                 .query_row(
                     "SELECT id, username, hashed_password, tenant_id, is_active FROM users WHERE username = ?1",
@@ -372,7 +471,7 @@ impl AuthStore {
 
     /// Number of tenants (used for diagnostics).
     pub fn tenant_count(&self) -> ApiResult<i64> {
-        self.with_connection(|connection| {
+        self.with_reader(|connection| {
             connection
                 .query_row("SELECT COUNT(*) FROM tenants", [], |row| row.get(0))
                 .map_err(|err| ApiError::internal("count tenants", err))
@@ -432,7 +531,13 @@ mod tests {
     #[test]
     fn password_rules() {
         assert!(validate_password("Passw0rd").is_ok());
-        for bad in ["", "short1A", "alllowercase1", "ALLUPPERCASE1", "NoDigitsHere"] {
+        for bad in [
+            "",
+            "short1A",
+            "alllowercase1",
+            "ALLUPPERCASE1",
+            "NoDigitsHere",
+        ] {
             assert!(validate_password(bad).is_err(), "{bad}");
         }
     }
@@ -551,5 +656,91 @@ mod tests {
         assert_eq!(bearer_token("Bearer"), None);
         assert_eq!(bearer_token("Bearer  "), None);
         assert_eq!(bearer_token(""), None);
+    }
+
+    #[test]
+    fn concurrent_authenticate_uses_pool_and_sees_deactivation_immediately() {
+        let (dir, store) = store();
+        let db_path = dir.path().join("auth.db");
+        store.register("alice", "Passw0rd", Some("Acme")).unwrap();
+        let token = store.issue_token("alice", "ignored-claim-tenant").unwrap();
+
+        // Populate the reader pool deterministically: hold 8 reader connections
+        // checked out simultaneously until all 8 threads reach a barrier, which
+        // forces 8 distinct connections out of the pool regardless of core count.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let barrier = std::sync::Arc::clone(&barrier);
+                let store = &store;
+                scope.spawn(move || {
+                    store
+                        .with_reader(|conn| {
+                            let count: i64 = conn
+                                .query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))
+                                .map_err(|err| ApiError::internal("count", err))?;
+                            assert_eq!(count, 1);
+                            barrier.wait();
+                            Ok(())
+                        })
+                        .unwrap();
+                });
+            }
+        });
+        {
+            let pooled = store.readers.lock().unwrap().len();
+            assert_eq!(pooled, 8, "all 8 concurrent readers retained distinct pooled connections");
+        }
+
+        // Now hammer `authenticate` from 8 threads sharing those pooled readers.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let barrier = std::sync::Arc::clone(&barrier);
+                let token = &token;
+                let store = &store;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..50 {
+                        let principal = store.authenticate(token).expect("authenticate");
+                        assert_eq!(principal.username, "alice");
+                    }
+                });
+            }
+        });
+        assert!(store.readers.lock().unwrap().len() <= MAX_READER_CONNECTIONS);
+
+        // Deactivate from a separate connection (as an external admin would) and
+        // verify the next authenticate on a reused pooled reader sees it immediately.
+        let external = Connection::open(&db_path).unwrap();
+        external
+            .execute("UPDATE users SET is_active = 0 WHERE username = 'alice'", [])
+            .unwrap();
+        assert!(matches!(
+            store.authenticate(&token),
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(
+            !store.user_public("alice").unwrap().is_active,
+            "user_public must also bypass any stale cache"
+        );
+
+        // Concurrent write lock acquisition while readers run never deadlocks.
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let token = &token;
+                scope.spawn(|| {
+                    for _ in 0..20 {
+                        let _ = store.authenticate(token);
+                    }
+                });
+            }
+            scope.spawn(|| {
+                for _ in 0..10 {
+                    store.tenant_count().unwrap();
+                }
+            });
+        });
+        assert_eq!(store.tenant_count().unwrap(), 1);
     }
 }

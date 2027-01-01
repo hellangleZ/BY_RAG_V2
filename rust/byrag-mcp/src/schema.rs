@@ -250,9 +250,9 @@ const RAG_TENANT: Param = Param::string(
 pub static TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "memory_context",
-        description: "Assemble the memory context of a turn: preferences, short-term conversation memory, semantic facts and graph relations. Pure retrieval — never calls an LLM.",
+        description: "Assemble the memory context of a turn: preferences, short-term conversation memory, semantic facts and relation triples (memory graph tier). Pure retrieval — never calls an LLM.",
         params: &[
-            Param::string("query", "What the user is talking about; drives the semantic and graph lanes."),
+            Param::string("query", "What the user is talking about; drives the semantic and relation-triple lanes."),
             Param::string("conversation_id", "Conversation whose short-term memory (stm lane) to include."),
             Param::string("user_id", "Owner of the preferences and stm lanes; defaults to the configured actor."),
             Param::integer("max_chars", "Maximum length of the returned context in characters (default 6000).").min(1),
@@ -271,15 +271,15 @@ pub static TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "memory_write",
-        description: "Write one memory entry to a tier (preferences, stm, wm, semantic, graph).",
+        description: "Write one memory entry to a tier (preferences, stm, wm, semantic, or graph — relation triples, text memory only).",
         params: &[
             Param::string("tier", "One of preferences | stm | wm | semantic | graph."),
             Param::string("content", "Entry body (Markdown, plain text or a JSON code block)."),
             Param::string("key", "Preference key (preferences tier)."),
             Param::any("value", "Preference value (preferences tier)."),
-            Param::string("subject", "Triple subject (graph tier)."),
-            Param::string("relation", "Triple relation (graph tier)."),
-            Param::string("obj", "Triple object (graph tier)."),
+            Param::string("subject", "Relation-triple subject (memory graph tier, text only; not a graph database)."),
+            Param::string("relation", "Relation-triple predicate (memory graph tier)."),
+            Param::string("obj", "Relation-triple object (memory graph tier)."),
             Param::string("conversation_id", "Conversation the entry belongs to (stm tier)."),
             Param::string("task_id", "Task the entry belongs to (wm tier)."),
             Param::string("scope", "user | project | workspace; defaults to project."),
@@ -316,14 +316,14 @@ pub static TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "memory_read",
-        description: "Read one tier: preferences map, stm items, wm state, or graph hits.",
+        description: "Read one tier: preferences map, stm items, wm state, or graph relation-triple hits.",
         params: &[
             Param::string("tier", "One of preferences | stm | wm | graph."),
             Param::string("key", "Preference key (preferences tier)."),
             Param::string("conversation_id", "Conversation to read (stm tier)."),
             Param::string("task_id", "Task to read (wm tier)."),
             USER,
-            Param::string("query", "Query text (graph tier)."),
+            Param::string("query", "Query text (memory graph tier: relation triples)."),
             Param::integer("limit", "Item cap (stm: default 15; preferences: default 50)."),
             Param::integer("top_k", "Alternative cap for stm and graph."),
             TENANT,
@@ -387,7 +387,7 @@ pub static TOOLS: &[ToolSpec] = &[
             Param::string("question", "The question, 1–4000 characters."),
             Param::integer("top_k", "Number of chunks passed to the LLM, 1–20 (default 5).").min(1).max(20),
             Param::boolean("use_bm25", "Enable the lexical channel."),
-            Param::boolean("use_graph", "Enable knowledge-graph context."),
+            Param::boolean("use_graph", "Enable knowledge-graph context (BY_RAG document graph, Neo4j; not the memory graph tier)."),
             Param::boolean("use_rerank", "Enable the reranker; omitted means the server decides."),
             Param::boolean("auto_route", "Let the decision model pick the channels."),
             Param::boolean("check_groundedness", "Ask the decision model whether the answer is grounded."),
@@ -411,7 +411,7 @@ pub static TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "graph_search",
-        description: "Search knowledge-graph entities by keyword, or list the relations of one entity when `name` is given.",
+        description: "Search knowledge-graph entities of the BY_RAG document graph (Neo4j) by keyword, or list the relations of one entity when `name` is given. This is the document graph, not the memory graph tier (relation triples).",
         params: &[
             Param::string("query", "Keyword to search entities for."),
             Param::string("name", "Entity whose relations to list (takes precedence over `query`)."),
@@ -422,7 +422,7 @@ pub static TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "graph_neighbors",
-        description: "Neighbourhood of a knowledge-graph entity.",
+        description: "Neighbourhood of a knowledge-graph entity in the BY_RAG document graph (Neo4j).",
         params: &[
             Param::string("name", "Entity name."),
             RAG_TENANT,
@@ -433,7 +433,7 @@ pub static TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "graph_path",
-        description: "Shortest path between two knowledge-graph entities.",
+        description: "Shortest path between two knowledge-graph entities in the BY_RAG document graph (Neo4j).",
         params: &[
             Param::string("from", "Start entity."),
             Param::string("to", "End entity."),

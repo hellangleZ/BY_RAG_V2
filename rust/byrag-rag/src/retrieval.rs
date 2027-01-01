@@ -85,11 +85,23 @@ pub async fn retrieve(
     limit: usize,
     use_bm25: bool,
 ) -> ApiResult<Retrieval> {
+    retrieve_with_prefix(state, tenant_id, question, limit, use_bm25, None).await
+}
+
+/// Like [`retrieve`], with an optional `query_prefix` override from `vectorizer_params`.
+pub async fn retrieve_with_prefix(
+    state: &AppState,
+    tenant_id: &str,
+    question: &str,
+    limit: usize,
+    use_bm25: bool,
+    query_prefix: Option<&str>,
+) -> ApiResult<Retrieval> {
     validate_tenant_id(tenant_id)?;
     let limit = channel_k(limit);
 
     let mut channel_errors = Vec::new();
-    let vector = match embed_query(state, question).await {
+    let vector = match embed_query(state, question, query_prefix).await {
         Ok(vector) => vector,
         Err(error) => {
             // Without an embedding the vector channels cannot run; BM25 may still answer.
@@ -172,11 +184,29 @@ pub async fn retrieve(
 }
 
 /// Embed the question once; `Ok(None)` when a vector channel is not configured.
-async fn embed_query(state: &AppState, question: &str) -> ApiResult<Option<Vec<f32>>> {
+async fn embed_query(state: &AppState, question: &str, query_prefix: Option<&str>) -> ApiResult<Option<Vec<f32>>> {
     if !state.qdrant.is_configured() || !state.embedding.is_configured() {
         return Ok(None);
     }
-    state.embedding.embed_query(question).await.map(Some)
+    // Embedding vector cache (L1 + Redis L2 when enabled), keyed by model + effective prefix + text
+    // so prefix changes never mix vectors (PR #2 / owner P2 wiring of embedding cache).
+    let effective_prefix = query_prefix.unwrap_or(&state.config.embedding.query_prefix);
+    let cache_key = crate::cache_tiered::TieredCache::make_embedding_key(
+        &format!("{}:{}", state.config.embedding.model, effective_prefix),
+        question,
+    );
+    if state.cache.is_enabled() {
+        if let Some(cached) = state.cache.get_embedding(&cache_key).await {
+            if !cached.is_empty() {
+                return Ok(Some(cached));
+            }
+        }
+    }
+    let vec = state.embedding.embed_query_with_prefix(question, query_prefix).await?;
+    if state.cache.is_enabled() && !vec.is_empty() {
+        state.cache.set_embedding(&cache_key, &vec, 3600).await;
+    }
+    Ok(Some(vec))
 }
 
 /// The lexical channel. A tenant without a corpus yields no hits (and no file is created).

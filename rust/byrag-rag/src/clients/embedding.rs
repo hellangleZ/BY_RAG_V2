@@ -73,7 +73,13 @@ impl EmbeddingClient {
 
     /// Embed one query, applying `EMBEDDING_QUERY_PREFIX`.
     pub async fn embed_query(&self, query: &str) -> ApiResult<Vec<f32>> {
-        let prefixed = format!("{}{}", self.config.query_prefix, query);
+        self.embed_query_with_prefix(query, None).await
+    }
+
+    /// Embed one query, optionally overriding `query_prefix` (from `vectorizer_params.query_prefix`).
+    pub async fn embed_query_with_prefix(&self, query: &str, prefix: Option<&str>) -> ApiResult<Vec<f32>> {
+        let p = prefix.unwrap_or(&self.config.query_prefix);
+        let prefixed = if p.is_empty() || query.starts_with(p) { query.to_string() } else { format!("{p}{query}") };
         let mut vectors = self.embed_documents(&[prefixed.as_str()]).await?;
         vectors
             .pop()
@@ -169,19 +175,26 @@ pub fn parse_embeddings(body: &Value, expected: usize) -> ApiResult<Vec<Vec<f32>
         ));
     }
 
-    let mut items: Vec<(usize, &Value)> = data
-        .iter()
-        .enumerate()
-        .map(|(position, item)| {
-            let index = item
-                .get("index")
-                .and_then(Value::as_u64)
-                .map(|index| index as usize)
-                .unwrap_or(position);
-            (index, item)
-        })
-        .collect();
+    let mut items: Vec<(usize, &Value)> = Vec::with_capacity(data.len());
+    for (position, item) in data.iter().enumerate() {
+        let raw_index = match item.get("index") {
+            None | Some(Value::Null) => position,
+            Some(v) => v.as_u64().and_then(|u| usize::try_from(u).ok()).ok_or_else(|| {
+                ApiError::upstream("embedding", format!("non-integer embedding index at position {position}"))
+            })?,
+        };
+        items.push((raw_index, item));
+    }
     items.sort_by_key(|(index, _)| *index);
+    // Reject duplicate, missing or out-of-range indices: never write a mis-mapped vector.
+    for (expected_pos, (index, _)) in items.iter().enumerate() {
+        if *index != expected_pos || *index >= expected {
+            return Err(ApiError::upstream(
+                "embedding",
+                format!("invalid or duplicate embedding index {index} (expected 0..{expected})"),
+            ));
+        }
+    }
 
     let mut dimension: Option<usize> = None;
     let mut vectors = Vec::with_capacity(items.len());
@@ -262,5 +275,25 @@ mod tests {
     fn blank_text_is_replaced_by_a_space() {
         assert_eq!(sanitize("  "), " ");
         assert_eq!(sanitize("  hello "), "hello");
+    }
+
+    #[test]
+    fn rejects_duplicate_and_out_of_range_indices() {
+        let dup = serde_json::json!({
+            "data": [
+                {"index": 0, "embedding": [1.0, 0.0]},
+                {"index": 0, "embedding": [0.0, 1.0]},
+                {"index": 2, "embedding": [0.5, 0.5]}
+            ]
+        });
+        assert!(parse_embeddings(&dup, 3).is_err());
+        let oob = serde_json::json!({
+            "data": [
+                {"index": 0, "embedding": [1.0, 0.0]},
+                {"index": 1, "embedding": [0.0, 1.0]},
+                {"index": 5, "embedding": [0.5, 0.5]}
+            ]
+        });
+        assert!(parse_embeddings(&oob, 3).is_err());
     }
 }

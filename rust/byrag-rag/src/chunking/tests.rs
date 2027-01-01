@@ -162,12 +162,11 @@ fn char_count(text: &str) -> usize {
     fn chunk_sizes_are_validated_strictly() {
         assert_eq!(parse_chunk_sizes("1000").unwrap(), vec![1000]);
         assert_eq!(parse_chunk_sizes(" 500, 1000 ,,500 ").unwrap(), vec![500, 1000]);
-        assert_eq!(parse_chunk_sizes("1,10000").unwrap(), vec![1, 10_000]);
-        for bad in ["", " , ", "0", "10001", "abc", "12x", "-5", "1.5", "٣", "1000000000"] {
+        assert_eq!(parse_chunk_sizes("100,50000").unwrap(), vec![100, 50_000]);
+        for bad in ["", " , ", "0", "99", "50001", "abc", "12x", "-5", "1.5", "٣", "1000000000"] {
             assert!(parse_chunk_sizes(bad).is_err(), "{bad:?} must be rejected");
         }
-        let many = (1..=21).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
-        assert!(parse_chunk_sizes(&many).is_err());
-        let twenty = (1..=20).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
-        assert_eq!(parse_chunk_sizes(&twenty).unwrap().len(), 20);
+        let four = "100,200,300,400";
+        assert!(parse_chunk_sizes(four).is_err());
+        assert_eq!(parse_chunk_sizes("100,200,300").unwrap(), vec![100, 200, 300]);
     }

@@ -6,7 +6,6 @@
 //! `NEO4J_HTTP_AUTH` is sent as-is and never logged.
 
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -22,6 +21,10 @@ pub const DEFAULT_BOLT_PORT: u16 = 7687;
 const MAX_ERROR_CHARS: usize = 300;
 /// Reachability cache lifetime: a probe is at most one TCP connect.
 const REACHABILITY_TTL: Duration = Duration::from_secs(10);
+/// How long a transport-level failure marks an HTTP-only client unreachable.
+const FAILURE_TTL: Duration = Duration::from_secs(5);
+/// How long a successful Cypher query skips the TCP probe for a bolt config.
+const SUCCESS_TTL: Duration = Duration::from_secs(5);
 /// Timeout of the TCP probe.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 
@@ -79,10 +82,11 @@ pub fn parse_bolt_uri(uri: &str) -> Option<SocketAddr> {
 pub struct Neo4jClient {
     config: Neo4jConfig,
     http: reqwest::Client,
-    /// Cached result of the last reachability probe: `(checked_at, reachable)`.
+    /// Cached reachability observation: `(checked_at, reachable)`. Updated by
+    /// TCP probes, transport failures and successful Cypher queries alike.
     reachable: std::sync::Mutex<Option<(Instant, bool)>>,
-    /// Set once a query has succeeded, so the probe can be skipped.
-    query_succeeded: AtomicBool,
+    /// Last time a Cypher query succeeded (time-bounded, never a permanent latch).
+    last_success_at: std::sync::Mutex<Option<Instant>>,
 }
 
 impl Neo4jClient {
@@ -93,7 +97,7 @@ impl Neo4jClient {
             config,
             http,
             reachable: std::sync::Mutex::new(None),
-            query_succeeded: AtomicBool::new(false),
+            last_success_at: std::sync::Mutex::new(None),
         })
     }
 
@@ -102,30 +106,71 @@ impl Neo4jClient {
         self.config.is_configured()
     }
 
+    fn record_success(&self) {
+        let now = Instant::now();
+        if let Ok(mut guard) = self.last_success_at.lock() {
+            *guard = Some(now);
+        }
+        if let Ok(mut guard) = self.reachable.lock() {
+            *guard = Some((now, true));
+        }
+    }
+
+    fn record_transport_failure(&self) {
+        let now = Instant::now();
+        if let Ok(mut guard) = self.last_success_at.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.reachable.lock() {
+            *guard = Some((now, false));
+        }
+    }
+
     /// Whether a graph query can run: the HTTP endpoint is configured and, when a
-    /// bolt URI is given, the port answers. Cached for a few seconds.
+    /// bolt URI is given, the port answers. Results are cached only for a short
+    /// TTL, and a transport failure during `run()` is reflected immediately.
     pub async fn is_reachable(&self) -> bool {
         if !self.is_configured() {
             return false;
         }
-        if self.query_succeeded.load(Ordering::Relaxed) {
-            return true;
-        }
+        let cached = self
+            .reachable
+            .lock()
+            .ok()
+            .and_then(|guard| *guard);
         let Some(uri) = self.config.bolt_uri.clone() else {
+            // HTTP-only configuration: do not issue unmocked Cypher probes; only a
+            // recent transport failure flips availability to false (for FAILURE_TTL).
+            if let Some((checked_at, reachable)) = cached {
+                let elapsed = checked_at.elapsed();
+                if !reachable && elapsed < FAILURE_TTL {
+                    return false;
+                }
+                if reachable && elapsed < REACHABILITY_TTL {
+                    return true;
+                }
+            }
             return true;
         };
-        if let Ok(guard) = self.reachable.lock() {
-            if let Some((checked_at, reachable)) = *guard {
-                if checked_at.elapsed() < REACHABILITY_TTL {
-                    return reachable;
+        if let Ok(guard) = self.last_success_at.lock() {
+            if let Some(at) = *guard {
+                if at.elapsed() < SUCCESS_TTL {
+                    return true;
                 }
+            }
+        }
+        if let Some((checked_at, reachable)) = cached {
+            if checked_at.elapsed() < REACHABILITY_TTL {
+                return reachable;
             }
         }
         let reachable = tokio::task::spawn_blocking(move || probe_tcp(&uri))
             .await
             .unwrap_or(false);
-        if let Ok(mut guard) = self.reachable.lock() {
-            *guard = Some((Instant::now(), reachable));
+        if reachable {
+            self.record_success();
+        } else {
+            self.record_transport_failure();
         }
         reachable
     }
@@ -166,7 +211,10 @@ impl Neo4jClient {
             .json(&payload)
             .send()
             .await
-            .map_err(|err| ApiError::upstream("neo4j", err))?;
+            .map_err(|err| {
+                self.record_transport_failure();
+                ApiError::upstream("neo4j", err)
+            })?;
         if !response.status().is_success() {
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
@@ -191,7 +239,7 @@ impl Neo4jClient {
                 return Err(ApiError::upstream("neo4j", rendered));
             }
         }
-        self.query_succeeded.store(true, Ordering::Relaxed);
+        self.record_success();
         Ok(body
             .get("results")
             .and_then(Value::as_array)
