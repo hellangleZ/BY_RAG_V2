@@ -1303,12 +1303,23 @@ async fn streaming_validation_errors_are_json_before_the_stream_starts() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(String::from_utf8_lossy(&bytes).contains("must not be blank"));
 
+    // Python parity: empty `vectorizer_params` is falsy -> defaults (accepted), invalid `top_k` -> 422.
     let (status, _) = app
         .send(
             "POST",
             "/api/query/stream",
             Some(&token),
             Some(json!({ "question": "q", "vectorizer_params": {} })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = app
+        .send(
+            "POST",
+            "/api/query/stream",
+            Some(&token),
+            Some(json!({ "question": "q", "top_k": 0 })),
         )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
