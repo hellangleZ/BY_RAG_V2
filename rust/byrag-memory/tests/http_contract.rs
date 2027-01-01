@@ -3278,3 +3278,84 @@ async fn tolerant_salvage_accepts_llm_malformed_fields_and_preserves_text() {
         Value::Null
     );
 }
+
+#[tokio::test]
+async fn metadata_only_canonical_fields_without_data_are_fully_normalized() {
+    let harness = harness();
+    // Simulate a proxy that stripped `data` — canonical fields mirrored in `metadata` + top-level fields.
+    let pref_meta = json!({"key": "theme_mode", "value": "dark", "type": "string", "valid_from": "2027-01-01T00:00:00Z"});
+    let (st, w1) = harness.call("/v1/memory/write", scope(json!({
+        "tier": "preferences", "actor_user_id": "alice", "metadata": pref_meta, "key": "theme_mode", "value": "dark"
+    }))).await;
+    assert_eq!(st, StatusCode::OK, "{w1}");
+
+    let (st, _) = harness.call("/v1/memory/write", scope(json!({
+        "tier": "semantic", "actor_user_id": "alice",
+        "content": "网关超时时间上限为 120ms",
+        "metadata": {
+            "text": "网关超时时间上限为 120ms", "category": "constraint", "tags": ["timeout"],
+            "importance": 0.85, "source": "api", "occurred_at": "2027-01-01T10:00:00Z",
+            "valid_from": "2027-01-02T00:00:00Z",
+            "relationship": {"subject": "gateway", "relation": "depends_on", "object": "upstream-svc"}
+        }
+    }))).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = harness.call("/v1/memory/write", scope(json!({
+        "tier": "stm", "conversation_id": "meta-only-conv", "actor_user_id": "alice",
+        "content": "今晚灰度发布 Helios-Release-V9",
+        "metadata": {
+            "summary": "今晚灰度发布 Helios-Release-V9",
+            "covers_from_turn": 1, "covers_to_turn": 4, "round_id": "4",
+            "key_points": ["Helios-Release-V9"], "occurred_at": "2027-01-02T09:00:00Z",
+            "relationship": {"subject": "canary", "relation": "hosted_in", "object": "sg-cluster"}
+        }
+    }))).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let phits = harness
+        .search(scope(
+            json!({"query": "theme_mode", "tiers": ["preferences"], "actor_user_id": "alice"}),
+        ))
+        .await;
+    assert_eq!(phits[0]["data"]["key"], "theme_mode");
+    assert_eq!(phits[0]["data"]["value"], "dark");
+    assert_eq!(phits[0]["data"]["valid_from"], "2027-01-01T00:00:00Z");
+    assert!(phits[0]["data"]["entry_id"].is_string());
+
+    let shits = harness
+        .search(scope(
+            json!({"query": "网关超时时间上限", "tiers": ["semantic"], "actor_user_id": "alice"}),
+        ))
+        .await;
+    let sd = &shits[0]["data"];
+    assert_eq!(sd["text"], "网关超时时间上限为 120ms");
+    assert_eq!(sd["category"], "constraint");
+    assert_eq!(sd["tags"], json!(["timeout"]));
+    assert_eq!(sd["importance"], json!(0.85));
+    assert_eq!(sd["occurred_at"], "2027-01-01T10:00:00Z");
+    assert_eq!(sd["valid_from"], "2027-01-02T00:00:00Z");
+    assert_eq!(
+        sd["relationship"],
+        json!({"subject": "gateway", "relation": "depends_on", "object": "upstream-svc"})
+    );
+
+    let stm_read = harness
+        .read(scope(
+            json!({"tier": "stm", "conversation_id": "meta-only-conv", "actor_user_id": "alice"}),
+        ))
+        .await;
+    assert_eq!(stm_read[0]["summary"], "今晚灰度发布 Helios-Release-V9");
+    assert_eq!(stm_read[0]["covers_from_turn"], 1);
+    assert_eq!(stm_read[0]["covers_to_turn"], 4);
+    assert_eq!(stm_read[0]["key_points"], json!(["Helios-Release-V9"]));
+    assert_eq!(stm_read[0]["relationship"]["object"], "sg-cluster");
+
+    let shits_st = harness
+        .search(scope(
+            json!({"query": "Helios-Release-V9", "tiers": ["stm"], "actor_user_id": "alice"}),
+        ))
+        .await;
+    assert_eq!(shits_st[0]["data"]["summary"], stm_read[0]["summary"]);
+    assert_eq!(shits_st[0]["data"]["covers_to_turn"], 4);
+}

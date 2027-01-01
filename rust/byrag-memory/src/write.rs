@@ -598,6 +598,7 @@ fn plan_stm(
                 .and_then(Value::as_str)
         })
         .or_else(|| metadata.get("summary").and_then(Value::as_str))
+        .or_else(|| metadata.get("text").and_then(Value::as_str))
         .map(str::to_string)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| {
