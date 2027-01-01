@@ -127,6 +127,13 @@ fn default_color() -> String {
     DEFAULT_ENTITY_COLOR.to_string()
 }
 
+/// Whether `color` matches the strict `^#[0-9a-fA-F]{6}$` pattern (PR #2 XSS guard).
+pub fn is_hex_color(color: &str) -> bool {
+    color.len() == 7
+        && color.starts_with('#')
+        && color.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+}
+
 /// Definition of a canonical relation type with Domain/Range constraints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelationTypeDef {
@@ -274,11 +281,17 @@ impl EntityTypeDef {
         } else {
             name.clone()
         };
-        let color_trimmed = py_str_or_empty(object.get("color")).trim().to_string();
+        let color_raw = py_str_or_empty(object.get("color"));
+        let color_trimmed = color_raw.trim();
         let color = if color_trimmed.is_empty() {
             DEFAULT_ENTITY_COLOR.to_string()
         } else {
-            color_trimmed
+            if !is_hex_color(color_trimmed) {
+                return Err(format!(
+                    "Entity type '{name}' has invalid color {color_trimmed:.64}; expected #RRGGBB."
+                ));
+            }
+            color_trimmed.to_string()
         };
         Ok(Self {
             name,
@@ -721,4 +734,47 @@ pub async fn suggest_ontology_from_text(
         .await?;
     let value = parse_json_object(&completion.text).map_err(ApiError::bad_request)?;
     Ontology::from_value(&value).map_err(ApiError::bad_request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entity_color_defaults_and_accepts_strict_hex_preserving_case() {
+        for body in [
+            json!({"name": "Person"}),
+            json!({"name": "Person", "color": null}),
+            json!({"name": "Person", "color": ""}),
+            json!({"name": "Person", "color": "   "}),
+        ] {
+            let def = EntityTypeDef::from_value(&body).unwrap();
+            assert_eq!(def.color, DEFAULT_ENTITY_COLOR, "{body}");
+        }
+        for hex in ["#A1b2C3", "#38bdf8", "#000000", "#FFFFFF", "#a1B2c3"] {
+            let def = EntityTypeDef::from_value(&json!({"name": "Person", "color": format!("  {hex}  ")})).unwrap();
+            assert_eq!(def.color, hex);
+        }
+    }
+
+    #[test]
+    fn entity_color_rejects_non_hex_values() {
+        for bad in [
+            "red",
+            "#fff",
+            "#38bdf8ff",
+            "#38bdg8",
+            "38bdf8",
+            "\"><img src=x onerror=alert(document.domain)>",
+            "url(javascript:alert(1))",
+            "#38bdf8; background: url(http://evil)",
+        ] {
+            let err = EntityTypeDef::from_value(&json!({"name": "Person", "color": bad})).unwrap_err();
+            assert!(err.contains("color"), "{bad}: {err}");
+            assert!(err.contains("expected #RRGGBB"), "{bad}: {err}");
+        }
+        assert!(is_hex_color("#38bdf8"));
+        assert!(!is_hex_color("#38bdg8"));
+        assert!(!is_hex_color("#fff"));
+    }
 }

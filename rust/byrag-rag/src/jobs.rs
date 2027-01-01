@@ -1436,7 +1436,11 @@ pub async fn submit_graph_build_endpoint(
                 "Expected request with `Content-Type: application/json`",
             ));
         }
-        check_build_rate_limit(&s, &tenant_id)?;
+        if !s.config.compat.disable_rate_limit && !s.rate_limiter.is_disabled() {
+            let lim = s.config.rate_limit.build_per_minute.min(10);
+            s.rate_limiter
+                .check_key("rate:jobs:graph-build", &format!("tenant:{tenant_id}"), lim)?;
+        }
         let (_parts, body) = req.into_parts();
         const MAX_GRAPH_JOB_BODY_BYTES: usize = 2 * 1024 * 1024;
         let bytes = axum::body::to_bytes(body, MAX_GRAPH_JOB_BODY_BYTES)

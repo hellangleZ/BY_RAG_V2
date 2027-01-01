@@ -359,7 +359,8 @@ async fn h1_dedup_confirm_rejects_oversize_names_and_aliases_with_422() {
 
 #[tokio::test]
 async fn h1_dedup_confirm_normal_works_and_enforces_build_rate_limit() {
-    let env = start_env(vec![("RATE_LIMIT_BUILD_PER_MINUTE", "2".to_string())]).await;
+    // PR #2 parity: `/graph/dedup/confirm` is limited to 20/minute per tenant by default.
+    let env = start_env(vec![]).await;
     // Invalid requests must not consume rate-limit quota.
     let (status, _, _) = send(
         &env.router,
@@ -371,7 +372,7 @@ async fn h1_dedup_confirm_normal_works_and_enforces_build_rate_limit() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
-    for _ in 1..=2 {
+    for i in 1..=20 {
         let (status, verdict, _) = send(
             &env.router,
             "POST",
@@ -383,7 +384,7 @@ async fn h1_dedup_confirm_normal_works_and_enforces_build_rate_limit() {
             })),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{verdict}");
+        assert_eq!(status, StatusCode::OK, "call {i}: {verdict}");
         assert_eq!(verdict["are_duplicates"], true, "{verdict}");
     }
     let (status, _, _) = send(
@@ -397,16 +398,12 @@ async fn h1_dedup_confirm_normal_works_and_enforces_build_rate_limit() {
     assert_eq!(
         status,
         StatusCode::TOO_MANY_REQUESTS,
-        "3rd confirm must hit 429"
+        "21st confirm must hit 429 (20/minute)"
     );
 
     // DISABLE_RATE_LIMIT = true allows it again.
-    let env_disabled = start_env(vec![
-        ("RATE_LIMIT_BUILD_PER_MINUTE", "2".to_string()),
-        ("DISABLE_RATE_LIMIT", "1".to_string()),
-    ])
-    .await;
-    for _ in 0..6 {
+    let env_disabled = start_env(vec![("DISABLE_RATE_LIMIT", "1".to_string())]).await;
+    for _ in 0..25 {
         let (status, _, _) = send(
             &env_disabled.router,
             "POST",
@@ -980,11 +977,11 @@ fn unreachable_upstream() -> MockUpstream {
 // --- URL ingest chunk_sizes cap mapping (422) --------------------------------------
 
 #[tokio::test]
-async fn m1_parse_python_chunk_sizes_over_20_returns_422_via_endpoint_and_hooks() {
+async fn m1_parse_python_chunk_sizes_over_limit_returns_422_via_endpoint_and_hooks() {
     let env = start_env(vec![]).await;
 
-    // Endpoint `/api/build-url` with 4 distinct chunk sizes (PR #2 cap = 3) -> 422 (before any fetch).
-    let sizes_21 = "100,200,300,400".to_string();
+    // PR #2 `MAX_CHUNK_SIZES = 3`: >3 distinct chunk sizes -> 422 (before any fetch).
+    let sizes_over_limit = "100,200,300,400".to_string();
     let (status, body, _) = send(
         &env.router,
         "POST",
@@ -992,21 +989,21 @@ async fn m1_parse_python_chunk_sizes_over_20_returns_422_via_endpoint_and_hooks(
         Some(&env.token),
         Some(json!({
             "url": "https://93.184.216.34/page",
-            "chunk_sizes": sizes_21,
+            "chunk_sizes": sizes_over_limit,
         })),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert!(body["detail"].as_str().unwrap_or("").contains("3"));
 
-    // Direct `build_url_with_hooks` also returns 422 for >3 valid sizes and mixed invalid sizes.
-    let mixed: Vec<String> = (1..=21).map(|n| format!("{}", n * 10)).collect();
+    // Direct `build_url_with_hooks` also returns 422 for >3 valid sizes or mixed invalid sizes.
+    let mixed: Vec<String> = (1..=4).map(|n| format!("{}", n * 100)).collect();
     let mixed_str = format!("{},abc", mixed.join(","));
     let fetcher: byrag_rag::url_fetch::FetchFn =
         Arc::new(|_| Box::pin(async { Ok(("title".to_string(), "body".to_string())) }));
     let builder: byrag_rag::url_fetch::GraphBuildFn =
         Arc::new(|_, _, _, _, _| Box::pin(async { unreachable!() }));
-    for raw in [sizes_21, mixed_str] {
+    for raw in [sizes_over_limit, mixed_str] {
         let err = build_url_with_hooks(
             &env.state,
             &env.tenant_id,
@@ -1018,7 +1015,7 @@ async fn m1_parse_python_chunk_sizes_over_20_returns_422_via_endpoint_and_hooks(
             Arc::clone(&builder),
         )
         .await
-        .expect_err("21 sizes must fail");
+        .expect_err("4 sizes must fail");
         assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 }
