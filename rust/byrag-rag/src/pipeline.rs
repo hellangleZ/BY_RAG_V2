@@ -5,7 +5,6 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::cache::AnswerCache;
 use crate::clients::decision::{Groundedness, RoutingDecision};
 use crate::clients::llm::{CompletionOptions, Message};
 use crate::error::{ApiError, ApiResult};
@@ -381,8 +380,11 @@ pub async fn run_query(state: &AppState, tenant_id: &str, request: &QueryRequest
     let (question, top_k) = request.validate()?;
     state.rate_limiter.check(LimitClass::Query, tenant_id)?;
 
-    let cache_key = AnswerCache::key(tenant_id, &question, &cache_flags(request, top_k));
-    if let Some(cached) = cache_key.as_deref().and_then(|key| state.cache.get(key)) {
+    let corpus_ver = state.corpus_versions.get_async(tenant_id).await;
+    let flags = format!("v{corpus_ver};{}", cache_flags(request, top_k));
+    let cache_key = crate::cache::AnswerCache::key(tenant_id, &question, &flags);
+    if let Some(key) = cache_key.as_deref() {
+        if let Some(cached) = state.cache.get(key).await {
         state.metrics.cache_hits_total.add(1);
         state.metrics.queries_total.add(1);
         let mut body = cached;
@@ -395,6 +397,7 @@ pub async fn run_query(state: &AppState, tenant_id: &str, request: &QueryRequest
         }
         return serde_json::from_value(body)
             .map_err(|err| ApiError::internal("deserialize cached answer", err));
+        }
     }
 
     let prepared = prepare(state, tenant_id, &question, request, top_k).await?;
@@ -415,7 +418,7 @@ pub async fn run_query(state: &AppState, tenant_id: &str, request: &QueryRequest
             "latency_ms".to_string(),
             serde_json::json!(round_ms(started.elapsed().as_secs_f64() * 1000.0)),
         );
-        state.cache.insert(key, body.clone());
+        state.cache.insert(key, body.clone()).await;
     }
     state.metrics.queries_total.add(1);
 

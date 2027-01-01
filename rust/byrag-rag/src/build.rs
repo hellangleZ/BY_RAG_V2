@@ -496,6 +496,7 @@ pub async fn build(state: &AppState, tenant_id: &str, request: &BuildRequest) ->
     }
 
     state.cache.invalidate_tenant(tenant_id);
+    state.corpus_versions.bump(tenant_id);
     Ok(outcome)
 }
 

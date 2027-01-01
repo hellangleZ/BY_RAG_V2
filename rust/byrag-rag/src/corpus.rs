@@ -526,6 +526,33 @@ pub struct CorpusRegistry {
     root: PathBuf,
 }
 
+
+impl TenantCorpus {
+    /// Delete every chunk, question and FTS row for this tenant's local index (keeps the DB file/schema).
+    pub fn clear_all(&self) -> ApiResult<()> {
+        self.with_writer(|connection| {
+            connection.execute("DELETE FROM questions", [])?;
+            connection.execute("DELETE FROM documents", [])?;
+            connection.execute("INSERT INTO documents_fts(documents_fts) VALUES ('rebuild')", [])?;
+            Ok(())
+        })
+    }
+
+    /// List distinct document sources with their chunk counts (`source`, `count`).
+    pub fn list_sources(&self) -> ApiResult<Vec<(String, usize)>> {
+        self.with_reader(|connection| {
+            let mut stmt = connection.prepare("SELECT source, COUNT(*) FROM documents GROUP BY source ORDER BY source")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            let mut out = Vec::new();
+            for r in rows {
+                let (s, c) = r?;
+                out.push((s, c.max(0) as usize));
+            }
+            Ok(out)
+        })
+    }
+}
+
 impl std::fmt::Debug for TenantCorpus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("TenantCorpus")

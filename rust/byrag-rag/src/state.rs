@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use crate::auth::AuthStore;
-use crate::cache::AnswerCache;
 use crate::clients::decision::DecisionClient;
 use crate::clients::embedding::EmbeddingClient;
 use crate::clients::llm::LlmClient;
@@ -30,7 +29,7 @@ pub struct AppState {
     /// Per-tenant SQLite corpora.
     pub corpus: CorpusRegistry,
     /// Answer cache.
-    pub cache: AnswerCache,
+    pub cache: TieredCache,
     /// Per-tenant rate limits.
     pub rate_limiter: RateLimiter,
     /// LLM client.
@@ -45,8 +44,6 @@ pub struct AppState {
     pub qdrant: QdrantClient,
     /// Graph client.
     pub neo4j: Neo4jClient,
-    /// Tiered answer/embedding cache with corpus versions (L1 + optional Redis L2).
-    pub tiered_cache: TieredCache,
     /// Shared per-tenant monotonic corpus versions (L1 + optional Redis).
     pub corpus_versions: CorpusVersions,
     /// Async job queue (local thread pool or Redis list/state hashes).
@@ -66,10 +63,9 @@ impl AppState {
         let tenant_data = TenantDataRegistry::new(config.tenant_data_root.clone());
         let cache_root = config.tenant_data_root.clone();
         Ok(Arc::new(Self {
-            tiered_cache: TieredCache::new(config.tenant_data_root.join("cache")),
             corpus_versions: CorpusVersions::new(cache_root),
             jobs: JobQueue::from_env(),
-            cache: AnswerCache::new(config.cache.capacity, config.cache.ttl),
+            cache: TieredCache::new(config.cache.ttl, config.cache.capacity, config.tenant_data_root.join("cache")),
             rate_limiter: RateLimiter::new(
                 config.rate_limit.query_per_minute,
                 config.rate_limit.build_per_minute,

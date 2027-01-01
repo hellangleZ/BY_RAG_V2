@@ -463,7 +463,7 @@ impl Config {
                 max_upload_bytes: env.number("MAX_UPLOAD_BYTES", 20.0 * 1024.0 * 1024.0).clamp(1.0, 1e9) as usize,
             },
             cache: CacheConfig {
-                ttl: Duration::from_secs(env.number("QUERY_CACHE_TTL_SECS", 300.0).max(0.0) as u64),
+                ttl: Duration::from_secs(if bool_flag("DISABLE_QUERY_CACHE") { 0 } else { env.number("QUERY_CACHE_TTL_SECS", env.number("QUERY_CACHE_TTL_SECONDS", 300.0)).max(0.0) as u64 }),
                 capacity: env.number("QUERY_CACHE_CAPACITY", 2000.0).clamp(1.0, 1e6) as usize,
             },
             compat: CompatConfig {
