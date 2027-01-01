@@ -733,3 +733,46 @@ fn urlencode(value: &str) -> String {
     }
     out
 }
+
+#[tokio::test]
+async fn graph_path_from_entity_to_itself_returns_zero_hop_without_neo4j_error() {
+    let app = TestApp::start(Options {
+        neo4j: true,
+        ..Options::default()
+    })
+    .await;
+    let (_, token) = app.register("selfpath").await;
+    // Search mock returns the requested node row so existence lookup finds it.
+    app.mock.always(
+        "neo4j.search",
+        neo4j_results(&[(
+            &["name", "type", "description", "aliases", "attributes_json"],
+            vec![vec![
+                json!("支付服务"),
+                json!("System"),
+                json!("订单支付服务"),
+                json!([]),
+                json!("{}"),
+            ]],
+        )]),
+    );
+    let (status, body) = app
+        .get(
+            &format!("/graph/path?from_entity={}&to_entity={}", "%E6%94%AF%E4%BB%98%E6%9C%8D%E5%8A%A1", "%E6%94%AF%E4%BB%98%E6%9C%8D%E5%8A%A1"),
+            Some(&token),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["found"], json!(true), "{body}");
+    assert_eq!(body["path"]["nodes"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(body["path"]["relations"], json!([]), "{body}");
+    // shortestPath must NEVER be called for a self path.
+    let any_shortest = app
+        .mock
+        .all_requests()
+        .iter()
+        .flat_map(|r| r.body["statements"].as_array().cloned().unwrap_or_default())
+        .any(|s| s["statement"].as_str().unwrap_or("").contains("shortestPath"));
+    assert!(!any_shortest, "self path must not call Neo4j shortestPath");
+}
+

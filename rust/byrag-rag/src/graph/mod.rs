@@ -517,6 +517,20 @@ impl<'a> GraphService<'a> {
 
     /// Shortest path between two entities: `Ok(None)` when there is none.
     pub async fn path(&self, tenant_id: &str, from: &str, to: &str, max_depth: u32) -> ApiResult<Option<Path>> {
+        validate_name(from)?;
+        validate_name(to)?;
+        // Neo4j `shortestPath` throws when start and end nodes are identical;
+        // a path from an entity to itself is the 0-hop path (found iff entity exists).
+        if from == to {
+            let rows = self.search(tenant_id, from, 50).await?;
+            return Ok(rows
+                .into_iter()
+                .find(|entity| entity.name == from)
+                .map(|entity| Path {
+                    nodes: vec![entity],
+                    relations: Vec::new(),
+                }));
+        }
         let statement = path_statement(from, to, max_depth)?;
         let rows = self.client.query_for_tenant(tenant_id, &statement.cypher, statement.parameters).await?;
         Ok(rows.first().and_then(path_from_row))

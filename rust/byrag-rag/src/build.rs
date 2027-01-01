@@ -34,7 +34,6 @@ const QUESTION_CONTEXT_CHARS: usize = 4000;
 
 /// One document to ingest.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DocumentInput {
     /// File name; becomes the document id and the `source` payload field.
     pub name: String,
@@ -44,7 +43,6 @@ pub struct DocumentInput {
 
 /// `POST /api/build` body (JSON variant).
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct BuildRequest {
     /// Documents to ingest.
     pub documents: Vec<DocumentInput>,
@@ -850,11 +848,11 @@ mod tests {
     }
 
     #[test]
-    fn unknown_fields_are_rejected() {
+    fn unknown_fields_are_ignored_like_pydantic() {
         let body = r#"{"documents":[{"name":"a","text":"b"}],"vectorizer_params":{}}"#;
-        assert!(serde_json::from_str::<BuildRequest>(body).is_err());
+        assert!(serde_json::from_str::<BuildRequest>(body).is_ok());
         let body = r#"{"documents":[{"name":"a","text":"b","extra":1}]}"#;
-        assert!(serde_json::from_str::<BuildRequest>(body).is_err());
+        assert!(serde_json::from_str::<BuildRequest>(body).is_ok());
         let ok = r#"{"documents":[{"name":"a","text":"b"}]}"#;
         let parsed: BuildRequest = serde_json::from_str(ok).unwrap();
         assert_eq!(parsed.chunk_sizes, "1000");

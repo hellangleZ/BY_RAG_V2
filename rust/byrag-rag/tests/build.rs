@@ -306,27 +306,24 @@ async fn build_validates_its_input() {
         );
     }
 
-    // Unknown fields are rejected.
-    let (status, _) = app
-        .post(
-            "/api/build",
-            Some(&token),
-            json!({ "documents": [{ "name": "a.md", "text": "x" }], "vectorizer_params": {} }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    let (status, _) = app
-        .post(
-            "/api/build",
-            Some(&token),
-            json!({ "documents": [{ "name": "a.md", "text": "x", "url": "http://attacker.invalid" }] }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-
-    // Nothing was written or upserted by any rejected request.
-    assert_eq!(app.chunk_count(&TestApp::tenant_of(&app.get("/api/me", Some(&token)).await.1)), None);
-    assert_eq!(app.mock.total_requests(), 0);
+    // Extra fields are ignored like Python Pydantic (`vectorizer_params`, `url`), never executed or spoofed.
+    for body in [
+        json!({ "documents": [{ "name": "a.md", "text": "x" }], "vectorizer_params": {} }),
+        json!({ "documents": [{ "name": "a.md", "text": "x", "url": "http://attacker.invalid" }], "tenant_id": "attacker-tenant" }),
+    ] {
+        let (status, response) = app.post("/api/build", Some(&token), body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body} -> {response}");
+        assert_eq!(response["detail"]["documents"][0]["doc_id"], "a.md", "{response}");
+    }
+    // All ingested chunks belong to the JWT caller's tenant, never body `tenant_id`.
+    let me = app.get("/api/me", Some(&token)).await.1;
+    let tenant = TestApp::tenant_of(&me);
+    assert!(app.chunk_count(&tenant).unwrap_or(0) >= 1, "chunks written to caller tenant");
+    assert_eq!(app.chunk_count("attacker-tenant"), None, "no chunks ever written to spoofed tenant");
+    for req in app.mock.all_requests() {
+        assert!(!req.body.to_string().contains("attacker-tenant"), "spoofed tenant_id must never reach any upstream request: {req:?}");
+        assert!(!req.body.to_string().contains("attacker.invalid"), "spoofed document url field must never be fetched: {req:?}");
+    }
 }
 
 #[tokio::test]
