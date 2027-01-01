@@ -279,6 +279,8 @@ Full reference: [`rust/byrag-mcp/README.md`](rust/byrag-mcp/README.md).
 
 ### Full-stack Compose: enterprise projection, AMF docs fanout & `context_pack` MCP
 
+> **Upgrading an existing deployment from PR #14 (pre-PR#16)?** Rebuild/pull the updated `byrag-api` and `byrag-worker` images from this hotfix: PR #16 had a startup migration bug (`CREATE INDEX` on `binding_kind` before `ALTER TABLE` added the column) that crashed pre-PR#16 `auth.db` files with `no such column: binding_kind`. Existing data and projection rows are preserved in place.
+
 `Dockerfile.rust` ships `byrag-mcp` and `byrag-mcp-http` alongside `byrag-rag-server`, `byrag-worker`, and `byrag-mem`. In `docker-compose.full-stack.yml` all projection/fanout variables are off or non-breaking by default, and `byrag-mcp` sits under its **own opt-in profile `mcp` only** (default `infra`/`byrag`/`amf` startup never starts it).
 
 1. **Tenant projection key (`BYRAG_TENANT_PROJECTION_KEY`)**
@@ -293,6 +295,10 @@ Full reference: [`rust/byrag-mcp/README.md`](rust/byrag-mcp/README.md).
 3. **Enable AMF docs fanout (`AGENT_MEMORY_BYRAG_DOCS_FANOUT_ENABLED`)**
    - Default is `0` (OFF — 100% backward compatible: AMF only queries `byrag-mem`). Set `AGENT_MEMORY_BYRAG_DOCS_FANOUT_ENABLED=1` in `.env.full-stack` so AMF also fans out to BY_RAG `POST /api/retrieve` (retrieval only — never `/api/query`/LLM) using the caller's tenant/workspace identity.
    - Defaults work out of the box in compose: `AGENT_MEMORY_BYRAG_DOCS_URL` defaults to `http://byrag-api:8000` (internal container port `8000`) and `AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY` defaults to `BYRAG_TENANT_PROJECTION_KEY`. Also tunable: `AGENT_MEMORY_BYRAG_DOCS_TIMEOUT_MS` (default `2000`) and `AGENT_MEMORY_BYRAG_DOCS_TOP_K` (default `5`).
+
+3b. **AMF → BY_RAG user-sync bridge (`AGENT_MEMORY_BYRAG_USER_SYNC_ENABLED`)**
+   - Default is `0` (OFF — 100% backward compatible with older AMF gateway images). Set `AGENT_MEMORY_BYRAG_USER_SYNC_ENABLED=1` in `.env.full-stack` to enable AMF `POST /portal/v1/admin/users/disable` → BY_RAG user deactivation sync and AMF `POST /portal/v1/admin/byrag/sync-users` bulk sync.
+   - Requires an **AMF gateway image that includes AMF PR #8** (the user-sync bridge); older AMF images simply ignore these variables. Compose passes through `AGENT_MEMORY_BYRAG_USER_SYNC_ENABLED`, `AGENT_MEMORY_BYRAG_RAG_URL` (leave empty/unset to fall back to `AGENT_MEMORY_BYRAG_DOCS_URL`, `http://byrag-api:8000`), `AGENT_MEMORY_BYRAG_USER_SYNC_TIMEOUT_MS` (default `2000`), and reuses `AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY` (defaults to `BYRAG_TENANT_PROJECTION_KEY`).
 
 4. **Start `byrag-mcp` over HTTP and call `context_pack` (`--profile mcp`)**
    - `byrag-mcp` listens on container port `8099` and publishes `${BIND_ADDR:-127.0.0.1}:${BYRAG_MCP_HOST_PORT:-18090}` → `http://127.0.0.1:18090/mcp` (`GET /mcp/health` for liveness). `deploy-full-stack.sh` manages roles `infra,byrag,amf`; start the MCP profile explicitly with Compose:
