@@ -11,3 +11,5 @@ __pycache__/
 auth.db
 /tenant_data/
 .pytest_cache/
+# Generated full-stack secrets (never commit)
+.env.full-stack
