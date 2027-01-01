@@ -175,6 +175,23 @@ Job `progress` and `message` update live per completed chunk during Q2Q generati
 
 For complete route and environment-variable mapping, see [`docs/RUST_PARITY.md`](docs/RUST_PARITY.md) and the machine-readable `/openapi.json`.
 
+## Memory Tiers, Canonical JSON & Format Validation (`byrag-mem`)
+
+`byrag-mem` (`/v1/memory/*`) stores **exactly three** memory tiers — legacy `wm` and `graph` memory tiers are removed and rejected with **HTTP 422** (`preferences` and `stm` are owner-private, `semantic` is workspace-shared). This is separate from `byrag-rag`'s Neo4j document knowledge graph (`/graph/*`, `graph_search`, `graph_neighbors`, `graph_path`), which is unchanged.
+
+* **Canonical JSON schemas** (`search.hits[].data` for all 3 tiers; `stm` `/read` items have the exact 15 keys; `preferences` `/read` returns `{key: native_value}` map or single native value; `semantic` `/read` returns 422 → use `/search`):
+  - `preferences` `data` (**11 keys**): `{key, value, type, user_id, valid_from, valid_until, recorded_at, created_at, updated_at, expires_at, entry_id}`. `value` keeps its native JSON type (`"123"` stays string, `15` stays number); `created_at` is preserved across upserts while `recorded_at`/`updated_at` update.
+  - `semantic` `data` (**15 keys**): `{text, category, tags, importance, source, user_id, occurred_at, valid_from, valid_until, recorded_at, created_at, expires_at, supersedes, relationship, entry_id}`.
+  - `stm` `data` / `/read` items (**15 keys**): `{summary, content, covers_from_turn, covers_to_turn, round_id, conversation_id, key_points, occurred_at, occurred_from, occurred_to, recorded_at, created_at, expires_at, relationship, entry_id}` (`content == summary` so old and new readers both work).
+* **Bitemporal times** (UTC `YYYY-MM-DDTHH:MM:SSZ` strings; input also accepts RFC 3339 offsets and epoch seconds): `recorded_at` = system record time vs `occurred_at`/`occurred_from`/`occurred_to` (event time) and `valid_from`/`valid_until` (validity window). Query params `as_of` (`recorded_at <= as_of`, "what we knew then") and `valid_at` (event/valid time at that instant) are independent.
+* **Lifecycle & conflict handling**: TTL (`ttl_s` or explicit `expires_at`, which wins over `ttl_s`) and superseded entries (`metadata.superseded_by`) are filtered by default on all reads/searches/retrieve lanes (over-fetch buffer `min(500, max(limit*5, limit+100))` applied before post-filters; `include_superseded: true` opts back in). Explicit `supersedes: [entry_id, ...]` marks older entries without deleting them and never lets one user supersede another user's private entries (403). `auto_supersede: true` on `semantic` only auto-supersedes single-valued relations (`hosted_in`, `deployed_in`, `reports_to`, `belongs_to`), never multi-valued ones (`depends_on` etc.).
+* **Relationships as fields (not a `graph` memory tier)**: `relationship` is `null` or `{"subject": "...", "relation": "canonical_predicate", "object": "..."}` (e.g. `"Depends On"` → `"depends_on"`, `"托管于"` → `"hosted_in"`). Filter via `entity` (matches `subject` or `object` case-insensitively) and/or `relation` on `/search` and `/retrieve`.
+* **Lenient input + tolerant salvage**: `WriteRequest` accepts `data` (alias `json`) or legacy `content` / `metadata.key` / `metadata.value` / `metadata.stm_summary`. LLM format flaws on non-text fields are salvaged (bad timestamps → `null`, inverted windows → `null`, string `tags` → array, `category` synonyms → canonical enum or `"fact"`, `importance` clamped `0..1`, missing `relation` → `"related_to"`) and flagged with `metadata.format_repaired: true` + `metadata.format_notes` — **never 422** over salvageable field flaws. The only `422` hard rejections are removed `wm`/`graph` tiers/targets, truly blank memory text / missing preference key after all fallbacks, and invalid query filter timestamps/values.
+* **Backward-compat fields**: `task_id` (and `target`) remain optional on `WriteRequest` / `ReadRequest` only so existing clients sending `task_id` don't hit an unknown-field error; `task_id` is informational metadata and **never** creates `wm/` paths. Legacy pre-upgrade `wm`/`graph` rows and Qdrant vectors are also excluded from recall via tier allowlists.
+* **Standalone format check script**: run `BYRAG_MEM_URL=http://127.0.0.1:8010 MEMORY_SERVICE_API_KEY="$MEMORY_SERVICE_API_KEY" python3 scripts/validate_memory_format.py` (stdlib-only Python, unique test tenant, deletes all written entries in `finally`).
+
+Full schemas, field rules, `exclude_recent_turns` semantics and salvage table: **[`docs/MEMORY_TIERS_AND_SCHEMAS.md`](docs/MEMORY_TIERS_AND_SCHEMAS.md)**.
+
 ---
 
 ## Architecture & Storage
@@ -201,19 +218,22 @@ For complete route and environment-variable mapping, see [`docs/RUST_PARITY.md`]
 
 ### `context_pack` — dual memory + document context in one call
 
-Inspired by the 3-scenario A/B/C benchmark (AMF local FTS 5.3/10 → AMF `byrag` profile 7.3/10 → **dual memory + BY_RAG document retrieval 9.7/10**), `context_pack` gives an external LLM both memory facts (preferences, STM, WM, semantic facts, relation triples) and exact document-only parameters in a single tool call.
+Inspired by the 3-scenario A/B/C benchmark (AMF local FTS 5.3/10 → AMF `byrag` profile 7.3/10 → **dual memory + BY_RAG document retrieval 9.7/10**), `context_pack` gives an external LLM both memory facts (user preferences, semantic facts with optional entity relationships, and STM conversation summaries) and exact document-only parameters in a single tool call.
 
 | Argument | Type | Default | Meaning |
 |---|---|---|---|
 | `query` (required) | string | — | Non-empty query (1–4000 chars) used for both backends |
 | `top_k` | integer | `8` | Memory items per lane / preferences cap, clamped to `1..=50` |
 | `doc_top_k` | integer | `5` | Document chunks requested (`1..=50`), automatically clamped to BY_RAG's `1..=20` limit for `/api/retrieve` |
-| `tiers` | string[] | all tiers | Subset of `preferences`, `stm`, `wm`, `semantic`, `graph` |
+| `tiers` | string[] | all tiers | Subset of `preferences`, `semantic`, `stm` (`wm`/`graph` memory tiers are removed and rejected) |
 | `include_memory` | boolean | `true` | Query `byrag-mem` `/v1/memory/retrieve` |
 | `include_documents` | boolean | `true` | Query `byrag-rag` `/api/retrieve` |
 | `timeout_ms` | integer | `2000` | Overall per-backend budget in ms, clamped to `50..=10000` (never unbounded) |
 | `workspace_id` | string | `BYRAG_MCP_WORKSPACE_ID` | Workspace passed to memory (and to projected BY_RAG documents); **never** changes `tenant_id` |
 | `conversation_id` | string | unset | Enables a `stm` `read` lane; without it `stm` is retrieved via `search` |
+| `exclude_recent_turns` | integer | unset | Excludes STM summaries overlapping the last N turns (zero overlap with the agent's recent raw history) |
+| `as_of` | string (ISO 8601) | unset | Record-time point-in-time filter (`recorded_at <= as_of`), forwarded inside each retrieve query |
+| `entity` / `relation` | string | unset | Filter memory search lanes by relationship entity (`subject` or `object`) and canonical predicate |
 | `max_chars` | integer | `12000` | Maximum characters of the rendered text block (minimum `200`) |
 | `use_bm25` / `use_graph` / `use_rerank` | boolean | unset | Optional pass-through flags to `/api/retrieve` |
 | `auto_route` | boolean | `false` | `/api/retrieve` remote Decision channel routing (off by default to keep latency low and avoid Decision calls) |
@@ -235,7 +255,7 @@ Inspired by the 3-scenario A/B/C benchmark (AMF local FTS 5.3/10 → AMF `byrag`
   </document_context>
   ```
 - MCP `structuredContent`:
-  - `memories`: array of `{lane, tier, score?, text, source?, entry_id?}`
+  - `memories`: array of `{lane, tier, score?, text, source?, entry_id?, summary?, relationship?, occurred_at?, recorded_at?}`
   - `documents`: array of `{id?, source, text, score?}`
   - `timings_ms`: `{memory_ms, documents_ms, total_ms}`
   - `degraded`: `boolean`

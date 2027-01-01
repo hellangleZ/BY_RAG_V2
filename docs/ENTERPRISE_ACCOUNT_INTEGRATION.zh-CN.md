@@ -18,7 +18,7 @@ BY_RAG 由三个核心服务加一个 MCP 适配器组成：
 | 组件 | 默认端口（compose 宿主机 / 单机默认） | 职责 | 接收的身份凭证 |
 |---|---|---|---|
 | **`byrag-rag`**（`byrag-rag-server`） | `18000`（compose）/ `8000`（单机默认） | 文档入库（`/api/build`）、纯检索（`/api/retrieve`）、LLM 问答（`/api/query`）、知识图谱（`/graph/*`）、原生账户（`/api/auth/*`）、租户投影同步（`/api/tenant/sync/*`）与**显式语料绑定**（`/api/tenant/bindings*`） | BY_RAG 原生 JWT（`Authorization: Bearer`）、外部 OIDC JWT（JWKS 验签）、服务密钥投影头（`X-Byrag-Tenant-Key` + `X-Tenant-Id` + 可选 `X-Workspace-Id` / `X-Actor-User-Id`） |
-| **`byrag-mem`** | `18010`（compose）/ `8010`（单机） | 记忆服务（`/v1/memory/*`）：`preferences`、`stm`、`wm`、`semantic`、`graph` 五种记忆层级，服务密钥认证 + 按属主隔离的私有层级 | `x-agent-memory-service-key` 服务密钥 + 信封里的 `tenant_id` / `workspace_id` / `actor_user_id` / `actor_role`。**绝不直接暴露给最终用户或浏览器。** |
+| **`byrag-mem`** | `18010`（compose）/ `8010`（单机） | 记忆服务（`/v1/memory/*`）：`preferences`、`semantic`、`stm` 三种记忆层级（规范 JSON + 双时态/TTL 过滤），服务密钥认证 + 按属主隔离的私有层级（`preferences`/`stm`） | `x-agent-memory-service-key` 服务密钥 + 信封里的 `tenant_id` / `workspace_id` / `actor_user_id` / `actor_role`。**绝不直接暴露给最终用户或浏览器。** |
 | **`byrag-mcp`**（`byrag-mcp` stdio / `byrag-mcp-http`） | `18090`（compose，需显式 `--profile mcp`）/ 容器内 `8099` | Model Context Protocol 适配器：暴露记忆工具（`memory_*`）、融合工具 `context_pack` 与文档/图谱工具（`rag_build`、`rag_query`、`graph_*`），支持 stdio 与 Streamable HTTP（`POST /mcp`） | 每次请求的 `Authorization: Bearer <byrag-rag JWT>` 或 `X-Byrag-Tenant-Key` + `X-Tenant-Id`（用 `BYRAG_MCP_TENANT_SERVICE_KEYS` / `BYRAG_MCP_RAG_PROJECTION_KEY` 常数时间比对，并经 `byrag-rag` `/api/me` 验证） |
 | **AMF 文档扇出（`amf-gateway`）** | `18080`（AMF 网关） | 开启 `AGENT_MEMORY_BYRAG_DOCS_FANOUT_ENABLED=1` 后，AMF 在处理用户请求时自动同时扇出到 BY_RAG `POST /api/retrieve` 拉取文档证据 | AMF 已认证的 JWT 调用方的 `tenant_id` / `workspace_id` / 用户 ID 作为 `X-Tenant-Id` / `X-Workspace-Id` / `X-Actor-User-Id`，配合 `AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY` |
 
@@ -452,15 +452,15 @@ curl -sS -X POST "$BYRAG_URL/api/tenant/sync/users" \
 
 ### 6.4 记忆层级：私有 vs 共享（切勿混淆）
 
-在 `byrag-mem`（以及 `byrag-mcp` 的 `context_pack` / `memory_*` 工具）中，五种记忆层级的可见范围完全不同：
+在 `byrag-mem`（以及 `byrag-mcp` 的 `context_pack` / `memory_*` 工具）中，**只有三种**记忆层级，可见范围完全不同：
 
-| 层级（tier） | 可见范围 | 说明 |
+| 层级（tier） | 可见范围 | 规范记录格式（`data` 对象） |
 |---|---|---|
-| `preferences`（偏好） | **属主私有**（按 `actor_user_id` 隔离） | 个人偏好设置，仅属主本人可见 |
-| `stm`（短期记忆） | **属主私有** | 会话短期上下文；带 `conversation_id` 走 read lane，不带则走 search lane |
-| `wm`（工作记忆） | **属主私有** | 用户工作记忆，仅属主可见 |
-| `semantic`（语义记忆） | **`(tenant_id, workspace_id)` 内共享** | 同一租户同一工作空间下的所有成员都能读到！ |
-| `graph`（图谱关系记忆） | **`(tenant_id, workspace_id)` 内共享** | 主体-关系-客体三元组在同一租户工作空间内共享 |
+| `preferences`（偏好） | **属主私有**（按 `actor_user_id` 隔离） | 按 `(owner, key)` upsert；`value` 保留原生 JSON 类型；`/read` 返回 `{key: value}` 映射或单个原生值；`data` 固定 11 键 `{key, value, type, user_id, valid_from, valid_until, recorded_at, created_at, updated_at, expires_at, entry_id}` |
+| `stm`（短期记忆） | **属主私有** | 会话滚动摘要（append），`summary` 与 `content` 内容一致；`/read` 项和搜索 `data` 均为固定 15 键 `{summary, content, covers_from_turn, covers_to_turn, round_id, conversation_id, key_points, occurred_at, occurred_from, occurred_to, recorded_at, created_at, expires_at, relationship, entry_id}`；`/read` 支持 `exclude_recent_turns`（排除最近 N 轮，保证零重叠） |
+| `semantic`（语义记忆） | **`(tenant_id, workspace_id)` 内共享** | 长期事实（append），同租户同工作空间成员都能读到（`user_id` 仅作来源，不影响共享可见性）。用 `/search` 读取（`/read` 对 `semantic` 返回 `422`）。`data` 固定 15 键，含 `text`、`category`、`tags`、`importance`、`source`、`occurred_at`、`valid_*`、`recorded_at`/`created_at`/`expires_at`、`supersedes`、`relationship`（`{subject, relation, object}` 或 `null`）、`entry_id` |
+
+**已删除的旧 `wm` 和 `graph` 记忆层级：** 任务工作态 `wm` 交给技能/Agent 任务状态管理，文本三元组 `graph` 记忆改为使用 BY_RAG 的 **Neo4j 文档知识图谱**（`/graph/*`、`graph_search` 等文档图谱接口/工具完全不变），或在 `semantic`/`stm` 的 `relationship` JSON 字段中记录。任何携带 `tier: "wm"`、`tier: "graph"`、`target: "wm"`、`target: "graph"` 或在 `tiers` 中显式包含 `wm`/`graph` 的请求都会返回 **HTTP 422**；不传 `tiers` 只检索上述 3 种层级。升级后旧 Qdrant 集合中遗留的 `wm`/`graph` 向量也绝不会被召回。三层均输出规范 JSON，支持**宽容格式容错清洗**（LLM 非文本字段格式瑕疵自动修复并在 `metadata.format_repaired: true` 标记，绝不丢弃有意义的正文）、双时态过滤（`as_of` 按记录时间、`valid_at` 按事件/生效时间）、全层级 TTL 过期过滤以及显式/单值自动取代（`supersedes` / `auto_supersede`）。完整 Schema 见 [`MEMORY_TIERS_AND_SCHEMAS.md`](MEMORY_TIERS_AND_SCHEMAS.md)。
 
 > **特权角色陷阱（务必小心）：** `byrag-mem` 内部定义了特权角色 `PRIVILEGED_ROLES = ["admin", "owner", "system", "service"]` —— **这些角色可以读取任意属主的私有记忆！**
 > - `byrag-mcp` 对所有经过验证的 HTTP 调用方**强制使用 `actor_role = "user"`**，且绝不允许通过工具参数 `actor_role` 覆盖，这正是为了堵死“调用方伪装 admin/service 读取他人私有记忆”的路径。
@@ -534,7 +534,7 @@ Agent 通过 `byrag-mcp`（本地 `stdio`，或全栈 compose `--profile mcp` �
 6. **网络监听与防火墙：**
    - `byrag-mcp` 始终用 `BIND_ADDR=127.0.0.1` 绑定回环地址（或用防火墙限制来源），因为无请求头默认作用域是无鉴权的。
    - `byrag-rag` 与 `byrag-mem` 监听内网地址（`BIND_ADDR`），只对可信后端开放；如需公网访问 `byrag-rag`，前面必须放带鉴权的反向代理（或网关校验 IAM 会话状态后转发）。**永远不要把 `byrag-mem` 裸奔到公网。**
-7. **区分 `semantic`/`graph` 共享记忆与 `preferences`/`stm`/`wm` 私有记忆：** 见 [§6.4](#64-记忆层级私有-vs-共享切勿混淆)。核心原则：MCP 已强制 `actor_role="user"`；你们自己的后端直连 `byrag-mem` 时也必须传 `actor_role="user"` 和真实 `actor_user_id`（不要传 `"admin"`/`"service"`），并始终携带 `X-Actor-User-Id`（省略时文档侧变成 `svc_<hash>` 主体，私有记忆没有明确用户属主）。
+7. **区分 `semantic` 共享记忆与 `preferences`/`stm` 私有记忆：** 见 [§6.4](#64-记忆层级私有-vs-共享切勿混淆)。核心原则：MCP 已强制 `actor_role="user"`；你们自己的后端直连 `byrag-mem` 时也必须传 `actor_role="user"` 和真实 `actor_user_id`（不要传 `"admin"`/`"service"`），并始终携带 `X-Actor-User-Id`（省略时文档侧变成 `svc_<hash>` 主体，私有记忆没有明确用户属主）。
 8. **保护 `auth.db` 与语料文件：** `auth.db`（SQLite WAL 模式）存有 bcrypt 哈希、邀请码哈希与投影映射。放在本地磁盘、权限设 `0600`、定期一致性备份，多机集群切勿放在 NFS/EFS 上做多写者共享。
 9. **像对待密码一样对待邀请码传输：** `byrag_inv_...` 必须通过加密且已认证的渠道（HTTPS / 企业 IM 私聊）从原生所有者交给指定外部管理员；建议每次创建都传 `external_tenant_id` 限定接收方、使用短 TTL（如 15–30 分钟），一旦送达失败立即按 `id` 撤销。
 10. **主密钥绑定 vs 邀请码绑定的取舍：** 在你们自己的平台内部（主密钥保管已严格受控）用功能 A 最高效；把语料使用权授予一个**绝不能看到主密钥**的客户或团队时，一律用功能 B 邀请码绑定。
@@ -577,7 +577,7 @@ Agent 通过 `byrag-mcp`（本地 `stdio`，或全栈 compose `--profile mcp` �
 | `POST /api/build`（JSON） | `documents: [{"name": "file.md", "text": "..."}]`（不能为空，空则 `422`），`chunk_sizes`（如 `"500"`、`"500,1000"`），`generate_questions`（JSON 默认 `false`），`use_bm25`（JSON 默认 `true`）。`multipart/form-data` 上传需 `files` 字段且 `generate_questions` 默认 `true` |
 | `POST /api/tenant/sync/users` | `external_tenant_id`（主密钥/JWT 必填；专属密钥可省略默认用绑定租户）、`workspace_id`（**省略 = 全租户所有现存及未来工作空间生效**，写入 `external_user_global_status` 且返回 `propagated_tenant_wide: true`；非空 = 仅该工作空间生效，返回 `propagated_tenant_wide: false`，且全局 `is_active=false` 仍一票否决）、`users` 数组（**1..=500** 条；空数组或 `>500` 返回 `422`）。每项：`external_user_id`（必填，≤200 字符、无控制字符）、`is_active`（可选 bool，默认 `true`）、`role`（可选字符串 ≤100 字符，仅展示用途） |
 | `POST /api/tenant/sync/tenants` | `external_tenant_id`（必填）、`workspace_id`、`name`（≤200 字符）、`workspace_isolation`（仅 `"separate"` 或 `"shared"`，否则 `422`）、`is_active`（可选 bool）、`internal_tenant_id`（仅主密钥可传，不可变，绝不能指向已存在的原生非投影租户 ID） |
-| `context_pack`（MCP 工具） | `query`（**注意这里叫 `query`**，1–4000 字符）、`top_k`（`1..=50`，默认 `8`，记忆条数）、`doc_top_k`（入参 `1..=50`，自动夹到 `/api/retrieve` 的 `1..=20`，默认 `5`）、`tiers`（`preferences`、`stm`、`wm`、`semantic`、`graph` 的子集）、`include_memory`（默认 `true`）、`include_documents`（默认 `true`，两者至少一个为 `true`）、`timeout_ms`（`50..=10000`，默认 `2000`）、`max_chars`（`200..=100000`，默认 `12000`）、`conversation_id`（可选，启用 `stm` read lane）、`use_bm25`/`use_graph`/`use_rerank`、`auto_route`（默认 `false`）。**不接受** `tenant_id`、`actor_user_id`、`actor_role` 作为工具参数（`additionalProperties: false`） |
+| `context_pack`（MCP 工具） | `query`（**注意这里叫 `query`**，1–4000 字符）、`top_k`（`1..=50`，默认 `8`，记忆条数）、`doc_top_k`（入参 `1..=50`，自动夹到 `/api/retrieve` 的 `1..=20`，默认 `5`）、`tiers`（`preferences`、`semantic`、`stm` 的子集；`wm`/`graph` 会被拒绝）、`include_memory`（默认 `true`）、`include_documents`（默认 `true`，两者至少一个为 `true`）、`timeout_ms`（`50..=10000`，默认 `2000`）、`max_chars`（`200..=100000`，默认 `12000`）、`conversation_id`（可选，启用 `stm` read lane）、`use_bm25`/`use_graph`/`use_rerank`、`auto_route`（默认 `false`）。**不接受** `tenant_id`、`actor_user_id`、`actor_role` 作为工具参数（`additionalProperties: false`） |
 | `byrag-mem` 逻辑 ID 与“点安全（dot-safe）”路径 | `tenant_id`、`workspace_id`、`actor_user_id` 逻辑值里**可以带`.` 点号、`@`、中文**（如 `zhang.san@corp.com`、`tenant.prod`）。`byrag-mem` **只在拼磁盘目录名时**把 `.` 转成 `%2E`、`%` → `%25`、`/` → `%2F`、`\` → `%5C` 和控制字符百分号编码（编码后总长上限 200 字节，超出 `422`；永远不会形成 `.` 或 `..`），元数据与 Qdrant 过滤始终保留原始字符串；`/read`、`/delete` 同时接受原始路径和编码路径。对比之下，`byrag-rag` 的内部语料目录 `internal_tenant_id` 必须匹配 `^[A-Za-z0-9_-]{1,64}$`，所以带`.`/中文的外部 ID 自动投影时会哈希成 `<prefix>_<hash8>`。 |
 
 ### 8.4 `byrag-mcp` 环境变量速查

@@ -11,9 +11,36 @@ and `byrag-worker`).
 > - **`byrag-mem` / `byrag-mcp`** (in `rust/byrag-memory` and `rust/byrag-mcp`) are a
 >   **separate memory service** (AMF-compatible agent memory + MCP adapter). They are not
 >   part of `api.py`, do not replace it, and their service API key is **never** accepted as a
->   user JWT by `byrag-rag-server`. Their knowledge graph / triples are also separate from
->   `byrag-rag`'s document knowledge graph in Neo4j.
+>   user JWT by `byrag-rag-server`. Agent memory has exactly three tiers (`preferences`,
+>   `semantic`, `stm`) and is separate from `byrag-rag`'s document knowledge graph in Neo4j.
 > - **Python files are retained in the repository** for reference and black-box parity tests.
+
+> **Memory tier scope note (`byrag-mem` vs Python/AMF legacy 5-tier contract):**
+> The Rust memory store (`byrag-memory` / `byrag-types` / `byrag-mcp`) intentionally
+> narrowed from the legacy 5 AMF memory tiers to **3 canonical tiers**: `preferences`,
+> `semantic` and `stm`.
+> * **Removed `wm` task-state memory** (now delegated to skills / agent task state) and
+>   **removed text-triple `graph` memory** (entity/document relations belong in BY_RAG's
+>   Neo4j document knowledge graph, or as an optional `relationship` JSON field inside
+>   `semantic`/`stm` records). `Tier::Wm`/`Tier::Graph` and `WriteMode::OverwriteFile` are gone.
+> * Requests with `tier: "wm"`/`"graph"` (or `target: "wm"`/`"graph"`, or explicit
+>   `tiers` containing `wm`/`graph`) return **HTTP 422** (`Unsupported tier ...`);
+>   omitting `tiers` searches only the 3 supported tiers. Pre-existing legacy `wm`/`graph`
+>   vectors in Qdrant and Markdown rows on disk are excluded from recall and rebuild by
+>   tier allowlists. `task_id` remains an optional serde-compatible field on
+>   `WriteRequest`/`ReadRequest` and is treated as informational metadata only.
+> * All three tiers emit **canonical JSON** (`data` objects on search hits with locked
+>   11/15/15 keys and 15-key `stm` `/read` items), support **bitemporal** timestamps
+>   (`recorded_at` vs `occurred_*` / `valid_*` with `as_of` and `valid_at` queries),
+>   TTL (`ttl_s` / `expires_at`) filtering on all tiers, explicit `supersedes` and
+>   single-valued `auto_supersede`, `entity`/`relation` search filters, tolerant
+>   field-level format salvage (`metadata.format_repaired`), and `stm`
+>   `exclude_recent_turns` (alias `skip_recent`).
+> * **Document graph is unchanged**: `byrag-rag`'s `/graph/*` routes, Neo4j ontology and
+>   deduplication, and `byrag-mcp`'s `graph_search` / `graph_neighbors` / `graph_path`
+>   tools are **not** touched.
+> * Full schema and verification reference: [`MEMORY_TIERS_AND_SCHEMAS.md`](MEMORY_TIERS_AND_SCHEMAS.md);
+>   standalone live check script: `scripts/validate_memory_format.py`.
 
 ---
 
