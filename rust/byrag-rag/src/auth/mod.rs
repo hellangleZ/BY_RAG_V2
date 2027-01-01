@@ -24,14 +24,19 @@ pub const ANONYMOUS_TENANT: &str = "anonymous";
 const BCRYPT_MAX_BYTES: usize = 72;
 
 /// JWT claims.
+///
+/// Python `get_current_user` requires only `sub`; `tenant_id` is optional in
+/// tokens and `exp` is validated only when present (PyJWT default options).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Claims {
     /// Username.
     pub sub: String,
-    /// Tenant id.
-    pub tenant_id: String,
-    /// Expiry, seconds since the Unix epoch.
-    pub exp: u64,
+    /// Tenant id (omitted by `auth.create_access_token({"sub": ...})`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    /// Expiry, seconds since the Unix epoch (optional in PyJWT decode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp: Option<u64>,
 }
 
 /// A user, as returned by `/api/me` and `/api/auth/register`.
@@ -82,7 +87,9 @@ pub fn validate_password(password: &str) -> ApiResult<()> {
         return Err(ApiError::bad_request("Password must not be empty."));
     }
     if password.chars().count() < 8 {
-        return Err(ApiError::bad_request("Password must be at least 8 characters."));
+        return Err(ApiError::bad_request(
+            "Password must be at least 8 characters.",
+        ));
     }
     let has_lower = password.chars().any(|ch| ch.is_ascii_lowercase());
     let has_upper = password.chars().any(|ch| ch.is_ascii_uppercase());
@@ -228,7 +235,12 @@ impl AuthStore {
     ///
     /// The password is validated and hashed before anything is written, so a
     /// rejected registration never leaves an orphan tenant behind.
-    pub fn register(&self, username: &str, password: &str, tenant_name: Option<&str>) -> ApiResult<UserPublic> {
+    pub fn register(
+        &self,
+        username: &str,
+        password: &str,
+        tenant_name: Option<&str>,
+    ) -> ApiResult<UserPublic> {
         if !is_valid_username(username) {
             return Err(ApiError::bad_request(
                 "Invalid username. Use 3-64 chars of [A-Za-z0-9_.@+-].",
@@ -300,23 +312,45 @@ impl AuthStore {
             + self.config.token_ttl;
         let claims = Claims {
             sub: username.to_string(),
-            tenant_id: tenant_id.to_string(),
-            exp: expires.as_secs(),
+            tenant_id: Some(tenant_id.to_string()),
+            exp: Some(expires.as_secs()),
         };
         jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &self.encoding_key)
             .map_err(|err| ApiError::internal("sign token", err))
     }
 
+    /// bcrypt work factor configured for this store.
+    pub(crate) fn bcrypt_cost(&self) -> u32 {
+        self.config.bcrypt_cost
+    }
+
     /// Decode and verify a token, then confirm the user still exists and is active.
+    ///
+    /// Matches Python `get_current_user`: only `sub` is required in claims;
+    /// `exp` is validated when present (PyJWT default allows tokens without
+    /// `exp`), `tenant_id` falls back to the database row, and an explicitly
+    /// presented `tenant_id` must match the user's database tenant.
     pub fn authenticate(&self, token: &str) -> ApiResult<Principal> {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.validate_exp = true;
-        validation.set_required_spec_claims(&["exp", "sub"]);
+        validation.leeway = 0;
+        // PyJWT allows tokens without `exp` (validated only when present); `sub`
+        // is required and checked against `payload.get("sub")` like Python.
+        validation.set_required_spec_claims(&["sub"]);
         let token_data = jsonwebtoken::decode::<Claims>(token, &self.decoding_key, &validation)
             .map_err(|_| ApiError::unauthorized("Could not validate credentials"))?;
         let claims = token_data.claims;
-        if claims.sub.is_empty() || claims.tenant_id.is_empty() {
+        if claims.sub.trim().is_empty() {
             return Err(ApiError::unauthorized("Could not validate credentials"));
+        }
+        if let Some(exp) = claims.exp {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+                .unwrap_or(0);
+            if exp <= now {
+                return Err(ApiError::unauthorized("Could not validate credentials"));
+            }
         }
         let user = self
             .find_user(&claims.sub)?
@@ -324,8 +358,10 @@ impl AuthStore {
         if !user.is_active {
             return Err(ApiError::forbidden("Inactive user"));
         }
-        if user.tenant_id != claims.tenant_id {
-            return Err(ApiError::unauthorized("Could not validate credentials"));
+        if let Some(claim_tenant) = claims.tenant_id {
+            if claim_tenant != user.tenant_id {
+                return Err(ApiError::unauthorized("Could not validate credentials"));
+            }
         }
         Ok(Principal {
             username: user.username,
@@ -432,7 +468,13 @@ mod tests {
     #[test]
     fn password_rules() {
         assert!(validate_password("Passw0rd").is_ok());
-        for bad in ["", "short1A", "alllowercase1", "ALLUPPERCASE1", "NoDigitsHere"] {
+        for bad in [
+            "",
+            "short1A",
+            "alllowercase1",
+            "ALLUPPERCASE1",
+            "NoDigitsHere",
+        ] {
             assert!(validate_password(bad).is_err(), "{bad}");
         }
     }

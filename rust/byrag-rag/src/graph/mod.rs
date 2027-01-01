@@ -18,13 +18,29 @@ use serde_json::{json, Value};
 
 use crate::config::GraphConfig;
 use crate::error::{ApiError, ApiResult};
+/// Ontology compliance audit over the tenant graph.
 pub mod audit;
+/// Text extraction for `/graph/build-file` uploads (txt/md/csv/pdf/docx).
+pub mod build_file_extract;
+/// Bilingual entity similarity, dedup scan, confirmation and atomic merge.
 pub mod dedup;
 pub mod extract;
+/// Graph governance: neighborhoods, visualization payload, sources, clear, stats.
 pub mod govern;
+/// One-click migration of legacy Graphiti (`group_id` / `RELATES_TO`) data.
 pub mod migrate;
+
+/// Atomic entity merge in a single Neo4j transaction.
+pub mod merge;
 pub mod neo4j;
+/// Ontology-guided graph building (prompt construction, normalization, upsert).
 pub mod ontology_prompt;
+
+/// Built-in Ontology preset literal tables.
+pub mod ontology_presets;
+
+/// Ontology entity & relation validation and normalization.
+pub mod ontology_validate;
 
 use crate::graph::neo4j::{Neo4jClient, Statement};
 use crate::util::validate_tenant_id;
