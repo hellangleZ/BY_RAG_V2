@@ -297,7 +297,10 @@ For **AzureOpenAi**, `base_url` is `AZURE_OPENAI_ENDPOINT` (falling back to `LLM
 | `EMBEDDING_QUERY_PREFIX` | `""` | Prepended to **queries** (not documents), e.g. `"Query: "` for Jina v5. Trailing spaces are preserved; server-side only (client `vectorizer_params` is rejected with HTTP 422 per PR #2). |
 | `EMBEDDING_BATCH_SIZE` | `64` (1..512) | Number of texts per embedding HTTP batch. |
 | `EMBEDDING_TIMEOUT` | `60` | Embedding HTTP timeout in seconds. |
-| `EMBEDDING_MAX_WORKERS` | `4` (1..32) | Maximum concurrent embedding batches. |
+| `EMBEDDING_MAX_WORKERS` | `4` (1..64) | Shared gate on concurrent upstream `/embeddings` HTTP requests across ALL callers (queries, builds, `byrag-mem` vector recall; also accepts `EMBEDDING_MAX_CONCURRENCY` for `byrag-mem` / `byrag-vector`). Overridable in code via `EmbeddingClient::with_max_concurrency` / `MemoryVectorIndex::with_max_concurrency`. |
+| `EMBEDDING_COALESCE_WINDOW_MS` | `8` (0..1000; `byrag-mem` / `byrag-vector`) | Coalescing window that merges concurrent single-query embedding cache misses into ONE batched `/embeddings` request (avoids upstream lock pileup under concurrency). Set `0` to disable coalescing. |
+| `EMBEDDING_COALESCE_MAX_BATCH` | `16` (1..2048; `byrag-mem` / `byrag-vector`) | Maximum number of query texts merged into one coalesced `/embeddings` request. |
+| `EMBEDDING_PRIMING_TIMEOUT_MS` | 60% of request `timeout_ms`, clamped to 500..1200 ms (`byrag-mem` batch retrieve) | Budget allowed for one batched embedding priming step per `/v1/memory/retrieve`, so all lanes share the primed vectors instead of re-embedding individually on timeout. |
 | `RERANK_BASE_URL` | unset | Cross-encoder base URL; Rust posts to `{RERANK_BASE_URL}/rerank` (set `RERANK_BASE_URL=http://host:port/v1` like Python — **not** including `/rerank`). |
 | `RERANK_API_KEY` | `""` | `Authorization: Bearer` for reranker. |
 | `RERANK_MODEL` | `jinaai/jina-reranker-v3.5` | Reranker model name. |

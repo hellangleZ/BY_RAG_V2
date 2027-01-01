@@ -56,6 +56,18 @@ pub const DEFAULT_QUERY_VECTOR_CACHE_CAPACITY: usize = 256;
 pub const DEFAULT_QUERY_VECTOR_CACHE_TTL_SECS: f64 = 60.0;
 /// Default number of texts sent per embedding request.
 pub const DEFAULT_EMBEDDING_BATCH_SIZE: usize = 64;
+/// Default cap on concurrent `/embeddings` requests in flight to the embedding
+/// service (per `MemoryVectorIndex` instance). The upstream Jina service serializes
+/// calls behind one lock, so 4 avoids unbounded queueing; overridable via
+/// `EMBEDDING_MAX_WORKERS` / `EMBEDDING_MAX_CONCURRENCY` or `with_max_concurrency`.
+pub const DEFAULT_EMBEDDING_MAX_CONCURRENCY: usize = 4;
+/// Default coalescing window (ms) that merges concurrent single-query embedding
+/// misses into ONE batched `/embeddings` request (`EMBEDDING_COALESCE_WINDOW_MS`,
+/// `0` disables coalescing).
+pub const DEFAULT_EMBEDDING_COALESCE_WINDOW_MS: u64 = 8;
+/// Default maximum number of query texts merged into one batched request
+/// (`EMBEDDING_COALESCE_MAX_BATCH`). Matches the upstream server's 16-text GPU batch.
+pub const DEFAULT_EMBEDDING_COALESCE_MAX_BATCH: usize = 16;
 /// Required prefix of every memory collection name.
 pub const COLLECTION_PREFIX: &str = "byrag_";
 /// Collections owned by other subsystems; the memory index must never touch them.
@@ -118,6 +130,15 @@ pub struct EmbeddingConfig {
     pub query_prefix: String,
     /// Maximum number of texts per embedding request.
     pub batch_size: usize,
+    /// Maximum concurrent `/embeddings` requests in flight across ALL callers
+    /// of one index instance (default `4`, overridable via `EMBEDDING_MAX_WORKERS`
+    /// or `EMBEDDING_MAX_CONCURRENCY`).
+    pub max_concurrency: usize,
+    /// Window in milliseconds used to merge concurrent query-miss requests into
+    /// one batched `/embeddings` call (default `8` ms; `0` disables batching).
+    pub coalesce_window: std::time::Duration,
+    /// Maximum number of texts merged into one coalesced batch (default `16`).
+    pub coalesce_max_batch: usize,
 }
 
 impl EmbeddingConfig {
@@ -137,6 +158,9 @@ impl fmt::Debug for EmbeddingConfig {
             .field("write_timeout", &self.write_timeout)
             .field("query_prefix", &self.query_prefix)
             .field("batch_size", &self.batch_size)
+            .field("max_concurrency", &self.max_concurrency)
+            .field("coalesce_window", &self.coalesce_window)
+            .field("coalesce_max_batch", &self.coalesce_max_batch)
             .finish()
     }
 }
@@ -309,6 +333,21 @@ impl VectorConfig {
                     1,
                     MAX_BATCH_SIZE,
                 ),
+                max_concurrency: lookup("EMBEDDING_MAX_WORKERS")
+                    .or_else(|| lookup("EMBEDDING_MAX_CONCURRENCY"))
+                    .and_then(|raw| raw.trim().parse::<usize>().ok())
+                    .unwrap_or(DEFAULT_EMBEDDING_MAX_CONCURRENCY)
+                    .clamp(1, 64),
+                coalesce_window: std::time::Duration::from_millis(
+                    lookup("EMBEDDING_COALESCE_WINDOW_MS")
+                        .and_then(|raw| raw.trim().parse::<u64>().ok())
+                        .unwrap_or(DEFAULT_EMBEDDING_COALESCE_WINDOW_MS)
+                        .min(1_000),
+                ),
+                coalesce_max_batch: lookup("EMBEDDING_COALESCE_MAX_BATCH")
+                    .and_then(|raw| raw.trim().parse::<usize>().ok())
+                    .unwrap_or(DEFAULT_EMBEDDING_COALESCE_MAX_BATCH)
+                    .clamp(1, MAX_BATCH_SIZE),
             },
             rerank: RerankConfig {
                 base_url: base_url(&lookup, "RERANK_BASE_URL"),

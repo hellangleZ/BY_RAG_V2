@@ -41,8 +41,9 @@
 //!
 //! Priming runs before the lanes start, so it adds the embedding latency to the
 //! batch instead of overlapping it; with the backend's query-vector cache warm
-//! it costs one cache lookup. When the deadline is short the priming budget
-//! shrinks with it (see `priming_timeout`).
+//! it costs one cache lookup. Prinming is given 60% of the batch budget (min 500 ms, max 1200 ms, or
+//! `EMBEDDING_PRIMING_TIMEOUT_MS`) so remote batch embedding finishes once instead of
+//! timing out early and forcing every lane to re-embed (see `priming_timeout`).
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -59,14 +60,32 @@ use tokio::task::JoinSet;
 use crate::search;
 use crate::service::MemoryService;
 
-/// Bounds of the per-request priming step: a quarter of the batch deadline,
-/// clamped to this range (the default 1500 ms deadline gives 375 ms).
-const PRIMING_TIMEOUT_MIN: Duration = Duration::from_millis(50);
-const PRIMING_TIMEOUT_MAX: Duration = Duration::from_millis(1000);
+/// Bounds of the per-request priming step.
+///
+/// Prinming embeds every distinct query ONCE and lets all lanes (semantic, graph,
+/// ...) reuse the vectors over local Qdrant/FTS calls (which cost ~20-50 ms and do
+/// NOT hit the embedding service). Giving priming only `deadline / 4` (e.g. 225 ms
+/// for a 900 ms budget) times out on real network embedding (~200-350 ms) and then
+/// makes EVERY lane re-embed independently, burning multiple embedding calls and
+/// blowing the whole batch deadline. Giving priming a generous share of the batch
+/// budget (default 60%, min 500 ms, configurable via
+/// `EMBEDDING_PRIMING_TIMEOUT_MS`) lets priming finish once so all lanes finish
+/// well inside the deadline.
+const PRIMING_TIMEOUT_MIN: Duration = Duration::from_millis(500);
+const PRIMING_TIMEOUT_MAX: Duration = Duration::from_millis(1_200);
 
-/// How long priming may take: a quarter of the batch deadline, clamped.
+/// How long priming may take: `EMBEDDING_PRIMING_TIMEOUT_MS` when set, otherwise
+/// 60% of the batch deadline clamped to [500 ms, 1200 ms] (and never exceeding
+/// the remaining batch budget).
 fn priming_timeout(deadline: Duration) -> Duration {
-    (deadline / 4).clamp(PRIMING_TIMEOUT_MIN, PRIMING_TIMEOUT_MAX)
+    if let Some(ms) = std::env::var("EMBEDDING_PRIMING_TIMEOUT_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms.max(50)).min(deadline.max(Duration::from_millis(50)));
+    }
+    let share = deadline.saturating_mul(3) / 5;
+    share.max(PRIMING_TIMEOUT_MIN).min(PRIMING_TIMEOUT_MAX).min(deadline)
 }
 
 /// The distinct query texts of the batch, in first-seen order.
@@ -606,14 +625,21 @@ mod tests {
     }
 
     #[test]
-    fn the_priming_timeout_is_a_quarter_of_the_deadline() {
+    fn the_priming_timeout_gives_enough_budget_for_remote_batch_embedding() {
+        // 60% of 1500 ms = 900 ms (previously 375 ms which timed out on remote embedding).
         assert_eq!(
             priming_timeout(Duration::from_millis(1500)),
-            Duration::from_millis(375)
+            Duration::from_millis(900)
         );
+        // 60% of 900 ms (AMF context default) = 540 ms (> PRIMING_TIMEOUT_MIN).
+        assert_eq!(
+            priming_timeout(Duration::from_millis(900)),
+            Duration::from_millis(540)
+        );
+        // Never exceed the total batch deadline, and never below 50 ms even for tiny deadlines.
         assert_eq!(
             priming_timeout(Duration::from_millis(100)),
-            PRIMING_TIMEOUT_MIN
+            Duration::from_millis(100)
         );
         assert_eq!(
             priming_timeout(Duration::from_millis(5000)),

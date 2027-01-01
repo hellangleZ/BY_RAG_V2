@@ -18,6 +18,10 @@
 //! | `EMBEDDING_QUERY_TIMEOUT` | timeout of embedding a search query in seconds (default 0.8) |
 //! | `EMBEDDING_WRITE_TIMEOUT` | timeout of embedding entries on write in seconds (default 15) |
 //! | `EMBEDDING_TIMEOUT` | legacy: sets both embedding timeouts when the specific ones are unset |
+//! | `EMBEDDING_MAX_WORKERS` | max concurrent upstream `/embeddings` requests (also accepts `EMBEDDING_MAX_CONCURRENCY`, default 4) |
+//! | `EMBEDDING_COALESCE_WINDOW_MS` | window (ms) merging concurrent query misses into one batched request (default 8; 0 disables, faster for high concurrency) |
+//! | `EMBEDDING_COALESCE_MAX_BATCH` | max texts merged into one coalesced batch (default 16) |
+//! | `EMBEDDING_PRIMING_TIMEOUT_MS` | priming budget for batch retrieve (default 60% of request timeout_ms, clamped 500-1200ms) |
 //! | `QUERY_VECTOR_CACHE_CAPACITY` | cached query vectors (default 256; `0` disables) |
 //! | `QUERY_VECTOR_CACHE_TTL_S` | seconds a cached query vector stays valid (default 60; `0` disables) |
 //! | `VECTOR_RERANK_POLICY` | `all`, `semantic_or_large` (default) or `off` |

@@ -5,7 +5,10 @@
 //! Results are re-ordered by the `index` field of each item and validated
 //! (finite numbers, consistent dimension, one vector per input).
 
+use std::sync::Arc;
+
 use futures_util::stream::{self, StreamExt};
+use tokio::sync::Semaphore;
 use serde_json::{json, Value};
 
 use super::{body_snippet, build_client, json_headers};
@@ -21,10 +24,19 @@ struct BatchRequest {
     url: String,
     headers: reqwest::header::HeaderMap,
     model: String,
+    /// Process-wide (per client instance) gate on concurrent upstream requests:
+    /// shared across ALL concurrent queries/writes, not just within one call.
+    semaphore: Arc<Semaphore>,
 }
 
 impl BatchRequest {
     async fn embed(self, batch: Vec<String>) -> ApiResult<Vec<Vec<f32>>> {
+        let _permit = self
+            .semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ApiError::upstream("embedding", "concurrency semaphore closed"))?;
         let expected = batch.len();
         let payload = json!({ "input": batch, "model": self.model });
         let response = self
@@ -52,13 +64,31 @@ impl BatchRequest {
 pub struct EmbeddingClient {
     config: EmbeddingConfig,
     http: reqwest::Client,
+    semaphore: Arc<Semaphore>,
 }
 
 impl EmbeddingClient {
-    /// Build the client from configuration.
+    /// Build the client from configuration. Upstream concurrency across ALL
+    /// concurrent queries and builds is bounded by `config.max_workers`
+    /// (`EMBEDDING_MAX_WORKERS`, default `4`).
     pub fn new(config: EmbeddingConfig) -> ApiResult<Self> {
         let http = build_client(config.timeout)?;
-        Ok(Self { config, http })
+        let semaphore = Arc::new(Semaphore::new(config.max_workers.max(1)));
+        Ok(Self { config, http, semaphore })
+    }
+
+    /// Override the maximum number of concurrent upstream `/embeddings`
+    /// requests (clamped to `1..=64`, default `4`).
+    pub fn with_max_concurrency(mut self, max_concurrency: usize) -> Self {
+        let limit = max_concurrency.clamp(1, 64);
+        self.config.max_workers = limit;
+        self.semaphore = Arc::new(Semaphore::new(limit));
+        self
+    }
+
+    /// Configured upstream concurrency limit.
+    pub fn max_concurrency(&self) -> usize {
+        self.config.max_workers
     }
 
     /// `true` when a base URL is configured.
@@ -116,6 +146,7 @@ impl EmbeddingClient {
             url,
             headers,
             model: self.config.model.clone(),
+            semaphore: Arc::clone(&self.semaphore),
         };
         let batches: Vec<Vec<String>> = unique
             .chunks(self.config.batch_size.max(1))
@@ -295,5 +326,56 @@ mod tests {
             ]
         });
         assert!(parse_embeddings(&oob, 3).is_err());
+    }
+
+    #[tokio::test]
+    async fn shared_semaphore_bounds_inflight_across_concurrent_callers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let inf_srv = Arc::clone(&inflight);
+        let pk_srv = Arc::clone(&peak);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let inf = Arc::clone(&inf_srv);
+                let pk = Arc::clone(&pk_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 { return; }
+                    let now = inf.fetch_add(1, Ordering::SeqCst) + 1;
+                    pk.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    inf.fetch_sub(1, Ordering::SeqCst);
+                    let body = r#"{"data":[{"index":0,"embedding":[0.1,0.2,0.3]}]}"#;
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let mut env = std::collections::HashMap::new();
+        env.insert("EMBEDDING_BASE_URL".to_string(), format!("http://{addr}/v1"));
+        env.insert("EMBEDDING_MODEL".to_string(), "test-model".to_string());
+        env.insert("EMBEDDING_MAX_WORKERS".to_string(), "2".to_string());
+        let cfg = crate::config::Config::from_lookup(|k| env.get(k).cloned()).embedding;
+        assert_eq!(cfg.max_workers, 2);
+        let client = std::sync::Arc::new(EmbeddingClient::new(cfg).unwrap().with_max_concurrency(2));
+        assert_eq!(client.max_concurrency(), 2);
+
+        // Fire 8 concurrent embed_query calls through the SAME client instance.
+        let handles: Vec<_> = (0..8).map(|i| {
+            let c = std::sync::Arc::clone(&client);
+            tokio::spawn(async move { c.embed_query(&format!("query-{i}")).await.unwrap() })
+        }).collect();
+        for h in handles { h.await.unwrap(); }
+        assert_eq!(peak.load(Ordering::SeqCst), 2, "in-flight HTTP requests must never exceed the configured limit of 2");
     }
 }

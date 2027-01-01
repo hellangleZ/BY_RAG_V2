@@ -2,22 +2,23 @@
 
 use std::time::Duration;
 
+use std::sync::Arc;
+
 use futures_util::stream::{self, StreamExt};
+use tokio::sync::Semaphore;
 use serde_json::{json, Value};
 
 use crate::config::EmbeddingConfig;
 use crate::error::VectorError;
 use crate::http::send_json;
 
-/// Upper bound of embedding requests in flight at once.
-const MAX_CONCURRENT_BATCHES: usize = 4;
-
 const SERVICE: &str = "embedding";
 
 /// Embed `texts`, preserving input order.
 ///
-/// Texts are sent in chunks of [`EmbeddingConfig::batch_size`] (at most
-/// [`MAX_CONCURRENT_BATCHES`] chunks in flight). Every returned vector must
+/// Texts are sent in chunks of [`EmbeddingConfig::batch_size`], gated by the
+/// shared `semaphore` (default 4 permits) so concurrent callers never exceed
+/// `EMBEDDING_MAX_WORKERS` upstream requests in flight. Every returned vector must
 /// have `expected_dim` finite components, otherwise the whole call fails.
 pub(crate) async fn embed_texts(
     http: &reqwest::Client,
@@ -25,6 +26,7 @@ pub(crate) async fn embed_texts(
     timeout: Duration,
     expected_dim: usize,
     texts: &[String],
+    semaphore: &Arc<Semaphore>,
 ) -> Result<Vec<Vec<f32>>, VectorError> {
     let base_url = config
         .base_url
@@ -43,10 +45,21 @@ pub(crate) async fn embed_texts(
     let futures: Vec<_> = batches
         .iter()
         .enumerate()
-        .map(|(index, batch)| embed_batch(http, config, timeout, &url, expected_dim, index, batch))
+        .map(|(index, batch)| {
+            let sem = Arc::clone(semaphore);
+            let url = url.clone();
+            async move {
+                let _permit = sem.acquire_owned().await.map_err(|_| VectorError::Response {
+                    service: SERVICE,
+                    reason: "embedding concurrency semaphore closed".into(),
+                })?;
+                embed_batch(http, config, timeout, &url, expected_dim, index, batch).await
+            }
+        })
         .collect();
+    let max_inflight = config.max_concurrency.max(1);
     let mut pending =
-        std::pin::pin!(stream::iter(futures).buffer_unordered(MAX_CONCURRENT_BATCHES));
+        std::pin::pin!(stream::iter(futures).buffer_unordered(max_inflight));
     while let Some(result) = pending.next().await {
         let (index, vectors) = result?;
         slots[index] = Some(vectors);
@@ -158,6 +171,28 @@ fn parse_vector(components: &[Value], dim: usize) -> Result<Vec<f32>, VectorErro
         vector.push(value);
     }
     Ok(vector)
+}
+
+/// One raw batched `/embeddings` request issued by the coalescer (the batcher
+/// itself already holds one shared semaphore permit, so this must not acquire
+/// the semaphore a second time and deadlock).
+pub(crate) async fn embed_query_batch_raw(
+    http: &reqwest::Client,
+    config: &EmbeddingConfig,
+    timeout: Duration,
+    expected_dim: usize,
+    texts: &[String],
+) -> Result<Vec<Vec<f32>>, VectorError> {
+    let base_url = config
+        .base_url
+        .as_deref()
+        .ok_or(VectorError::NotConfigured("EMBEDDING_BASE_URL"))?;
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let url = format!("{base_url}/embeddings");
+    let (_, vectors) = embed_batch(http, config, timeout, &url, expected_dim, 0, texts).await?;
+    Ok(vectors)
 }
 
 #[cfg(test)]

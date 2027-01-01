@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt};
+use tokio::sync::Semaphore;
 use serde_json::{json, Value};
 
 use crate::config::VectorConfig;
@@ -23,10 +24,6 @@ use crate::types::{
 };
 use crate::{embedding, rerank};
 
-/// Upper bound of query embeddings in flight at once when a caller primes
-/// several query texts (one bulk retrieve request).
-const MAX_CONCURRENT_QUERY_EMBEDDINGS: usize = 4;
-
 /// Vector recall index over one Qdrant collection.
 ///
 /// Cheap to clone: clones share one pooled HTTP client and one configuration.
@@ -42,6 +39,8 @@ struct Inner {
     config: VectorConfig,
     http: reqwest::Client,
     query_cache: QueryVectorCache,
+    semaphore: Arc<Semaphore>,
+    batcher: Arc<crate::batcher::QueryBatcher>,
 }
 
 impl MemoryVectorIndex {
@@ -57,13 +56,49 @@ impl MemoryVectorIndex {
     pub fn new(config: VectorConfig) -> Result<Self, VectorError> {
         config.validate()?;
         let query_cache = QueryVectorCache::new(config.query_cache);
+        let http = crate::http::build_client();
+        let semaphore = Arc::new(Semaphore::new(config.embedding.max_concurrency.max(1)));
+        // Share ONE semaphore between the coalescer and bulk write embeddings so total
+        // concurrent /embeddings HTTP requests to upstream never exceed `max_concurrency`.
+        let expected_dim = config.qdrant.vector_dim;
+        let embed_cfg = config.embedding.clone();
+        let embed_http = http.clone();
+        let batch_fn: crate::batcher::BatchFn = Arc::new(move |texts: Vec<String>| {
+            let cfg = embed_cfg.clone();
+            let http = embed_http.clone();
+            Box::pin(async move {
+                embedding::embed_query_batch_raw(&http, &cfg, cfg.query_timeout, expected_dim, &texts).await
+            })
+        });
+        let batcher = crate::batcher::QueryBatcher::new(
+            config.embedding.coalesce_window,
+            config.embedding.coalesce_max_batch,
+            Arc::clone(&semaphore),
+            batch_fn,
+        );
+
         Ok(Self {
             inner: Arc::new(Inner {
                 config,
-                http: crate::http::build_client(),
+                http,
                 query_cache,
+                semaphore,
+                batcher,
             }),
         })
+    }
+
+    /// Override the maximum number of concurrent upstream `/embeddings`
+    /// requests for this index instance (`1..=64`, default 4).
+    pub fn with_max_concurrency(self, max_concurrency: usize) -> Result<Self, VectorError> {
+        let mut cfg = self.inner.config.clone();
+        cfg.embedding.max_concurrency = max_concurrency.clamp(1, 64);
+        Self::new(cfg)
+    }
+
+    /// Configured maximum upstream `/embeddings` concurrency (default 4).
+    pub fn max_concurrency(&self) -> usize {
+        self.inner.config.embedding.max_concurrency
     }
 
     /// Whether both Qdrant and the embedding endpoint are configured.
@@ -141,13 +176,15 @@ impl MemoryVectorIndex {
 
     /// One embedding request for a query, bypassing the cache.
     async fn embed_query_uncached(&self, query: &str) -> Result<Vec<f32>, VectorError> {
-        let mut vectors = self
-            .embed_texts_with_timeout(&[query], self.inner.config.embedding.query_timeout)
-            .await?;
-        vectors.pop().ok_or_else(|| VectorError::Response {
-            service: "embedding",
-            reason: "no embedding returned for the query".into(),
-        })
+        let timeout = self.inner.config.embedding.query_timeout;
+        let fut = self.inner.batcher.embed_one(query.to_string());
+        match tokio::time::timeout(timeout, fut).await {
+            Ok(result) => result,
+            Err(_) => Err(VectorError::Response {
+                service: "embedding",
+                reason: format!("embedding query timed out after {}s", timeout.as_secs_f64()),
+            }),
+        }
     }
 
     /// Embed the distinct query texts of one request, once each, in parallel.
@@ -155,7 +192,7 @@ impl MemoryVectorIndex {
     /// Texts that are blank after normalization are skipped. Results are in
     /// input order: `Ok` holds the vector, `Err` the reason that text could not
     /// be embedded (the caller fails open). At most
-    /// [`MAX_CONCURRENT_QUERY_EMBEDDINGS`] embeddings run at once.
+    /// configured `max_concurrency` embeddings run at once.
     pub async fn embed_queries(
         &self,
         queries: &[String],
@@ -182,7 +219,7 @@ impl MemoryVectorIndex {
             })
             .collect();
         stream::iter(futures)
-            .buffer_unordered(MAX_CONCURRENT_QUERY_EMBEDDINGS)
+            .buffer_unordered(self.inner.config.embedding.max_concurrency.max(1))
             .collect()
             .await
     }
@@ -219,6 +256,7 @@ impl MemoryVectorIndex {
             timeout,
             self.vector_dim(),
             &owned,
+            &self.inner.semaphore,
         )
         .await
     }
