@@ -207,6 +207,7 @@ pub async fn extract_graph(
     }
 
     let options = CompletionOptions {
+            reasoning_effort: None,
         max_tokens: 0,
         temperature: 0.1,
         json_object: true,

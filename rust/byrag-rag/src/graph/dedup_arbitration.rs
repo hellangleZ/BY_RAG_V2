@@ -145,6 +145,7 @@ pub async fn confirm_duplicates_batch(
     for chunk in pairs.chunks(batch_size) {
         let prompt = batch_confirm_prompt(chunk);
         let options = CompletionOptions {
+            reasoning_effort: None,
             max_tokens: 0,
             temperature: 0.05,
             json_object: false,

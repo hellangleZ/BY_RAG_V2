@@ -22,6 +22,7 @@ async fn run_query_once(
     question: &str,
 ) -> byrag_rag::pipeline::QueryResponse {
     let req = QueryRequest {
+        reasoning_effort: None,
         question: question.to_string(),
         use_bm25: Some(true),
         use_graph: Some(false),

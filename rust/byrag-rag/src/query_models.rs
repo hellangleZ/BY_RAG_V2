@@ -110,9 +110,49 @@ pub struct QueryRequest {
     /// Number of chunks (1..=20, default 5).
     #[serde(default)]
     pub top_k: Option<u32>,
+    /// Optional per-request reasoning effort for thinking models
+    /// (`minimal` | `low` | `medium` | `high`). Only affects OpenAI Responses
+    /// providers; never allows endpoint/model override (no SSRF risk).
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 impl QueryRequest {
+    /// Effective reasoning effort for answer generation:
+    /// explicit request value (validated in `minimal|low|medium|high`), otherwise
+    /// `"minimal"` for manual/fast queries and `"low"` for `auto_route` queries on
+    /// Responses providers (avoids 10k-token unbounded thinking latency on Muse).
+    pub fn effective_reasoning_effort(&self, is_responses_provider: bool) -> Option<String> {
+        self.effective_reasoning_effort_for(is_responses_provider, None, None)
+    }
+
+    /// Resolve reasoning effort with precedence: explicit request > server env
+    /// `LLM_REASONING_EFFORT` > thinking-model default (`minimal` for fast/manual,
+    /// `low` for auto-route) only for known reasoning model families (e.g. Muse).
+    pub fn effective_reasoning_effort_for(
+        &self,
+        is_responses_provider: bool,
+        model_name: Option<&str>,
+        server_effort: Option<&str>,
+    ) -> Option<String> {
+        if !is_responses_provider {
+            return None;
+        }
+        if let Some(raw) = self.reasoning_effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let eff = raw.to_ascii_lowercase();
+            return if matches!(eff.as_str(), "off" | "disabled") { None } else { Some(eff) };
+        }
+        if let Some(srv) = server_effort.map(str::trim).filter(|s| !s.is_empty()) {
+            let eff = srv.to_ascii_lowercase();
+            return if matches!(eff.as_str(), "off" | "disabled") { None } else { Some(eff) };
+        }
+        let model_l = model_name.unwrap_or("").to_ascii_lowercase();
+        if model_l.contains("muse") || model_l.contains("glimmer") {
+            Some(if self.auto_route_flag() { "low" } else { "minimal" }.to_string())
+        } else {
+            None
+        }
+    }
     /// Convert to `RetrieveRequest` (with `auto_route` resolved from `Option<bool>`).
     pub fn to_retrieve_request(&self) -> RetrieveRequest {
         RetrieveRequest {
@@ -127,6 +167,13 @@ impl QueryRequest {
 
     /// Validate and return `(trimmed_question, top_k)`.
     pub fn validate(&self) -> ApiResult<(String, u32)> {
+        if let Some(raw) = self.reasoning_effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !matches!(raw.to_ascii_lowercase().as_str(), "minimal" | "low" | "medium" | "high") {
+                return Err(crate::error::ApiError::unprocessable(
+                    "reasoning_effort must be one of minimal, low, medium, high.",
+                ));
+            }
+        }
         self.to_retrieve_request().validate()
     }
 
