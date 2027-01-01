@@ -282,7 +282,8 @@ async fn clear_seeded_corpus_wipes_only_target_tenant_and_resets_stats() {
     assert_eq!(cleared["cleared"], true);
     assert_eq!(cleared["status"], "Corpus cleared successfully.");
     assert_eq!(cleared["tenant_id"], alice_tid);
-    assert!(!alice_dir.exists(), "tenant directory removed entirely");
+    assert!(!alice_dir.join("corpus.sqlite").exists(), "corpus.sqlite removed");
+    assert!(!alice_dir.join("documents").exists(), "documents/ removed");
 
     // Qdrant deletions were scoped to alice, both collections, and never touched bob.
     for key in ["qdrant.documents.delete", "qdrant.questions.delete"] {
@@ -732,11 +733,23 @@ async fn clear_corpus_is_fail_open_on_qdrant_error_and_handles_dir_without_db() 
     );
     let (status, cleared) = delete_corpus(&app, &token).await;
     assert_eq!(status, StatusCode::OK, "{cleared}");
+    // PR #2: a tenant with ONLY ontology.json (no documents/ or index artifacts) has
+    // `cleared: false` ("Corpus was already empty.") and keeps ontology.json.
     assert_eq!(
-        cleared["cleared"], true,
-        "tenant dir existed before clear, matching Python os.path.exists(tenant_dir)"
+        cleared["cleared"], false,
+        "unbuilt tenant with only ontology.json reports cleared=false (PR #2 removed list is empty)"
     );
-    assert!(!tenant_dir.exists());
+    assert_eq!(cleared["status"], "Corpus was already empty.");
+    assert!(tenant_dir.join("ontology.json").exists(), "ontology.json preserved");
+
+    // Qdrant 500 is still best-effort/fail-open when real corpus artifacts exist.
+    std::fs::create_dir_all(tenant_dir.join("documents")).unwrap();
+    std::fs::write(tenant_dir.join("documents/notes.txt"), b"raw").unwrap();
+    let (status, cleared2) = delete_corpus(&app, &token).await;
+    assert_eq!(status, StatusCode::OK, "{cleared2}");
+    assert_eq!(cleared2["cleared"], true, "documents/ existed so removed is non-empty");
+    assert!(!tenant_dir.join("documents").exists());
+    assert!(tenant_dir.join("ontology.json").exists(), "ontology.json still preserved");
 }
 
 #[tokio::test]

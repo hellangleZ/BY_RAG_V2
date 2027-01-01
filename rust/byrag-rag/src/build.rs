@@ -169,7 +169,13 @@ pub fn validate(
             request.documents.len()
         )));
     }
+    crate::ingest_pipeline::enforce_parsed_chunk_sizes(&request.chunk_sizes)?;
     let sizes = parse_chunk_sizes(&request.chunk_sizes)?;
+    let text_bytes: usize = request
+        .documents
+        .iter()
+        .fold(0usize, |acc, d| acc.saturating_add(d.text.len()));
+    crate::ingest_pipeline::enforce_chunk_estimate(text_bytes, &sizes, max_chunks)?;
     let mut documents = Vec::with_capacity(request.documents.len());
     let mut seen = HashSet::new();
     for document in &request.documents {
@@ -424,6 +430,23 @@ pub(crate) async fn run_replace_build(
     use_bm25: bool,
     persist_metadata: bool,
 ) -> ApiResult<BuildOutcome> {
+    // PR #2 exact chunk budget AFTER chunking and BEFORE question generation or embedding.
+    let total_new_chunks: usize = documents
+        .iter()
+        .map(|(_, text)| {
+            sizes
+                .iter()
+                .map(|size| chunk_text(text, *size).len())
+                .sum::<usize>()
+        })
+        .sum();
+    let max_chunks = state.config.build.max_chunks;
+    if total_new_chunks > max_chunks {
+        return Err(ApiError::unprocessable(format!(
+            "Build would create {total_new_chunks} chunks, exceeding the limit of {max_chunks}. \
+             Use larger chunk sizes or upload fewer/smaller files."
+        )));
+    }
     if !state.embedding.is_configured() || !state.qdrant.is_configured() {
         return Err(ApiError::unavailable(
             "Ingestion requires the embedding service and the vector store (set EMBEDDING_BASE_URL and QDRANT_URL).",
@@ -837,11 +860,11 @@ mod tests {
             100
         )
         .is_err());
-        // Chunk budget: 6 chunks of size 100 for a 560-character document, limit 5.
+        // Chunk budget: 3 chunks of size 100 (overlap 10) for a 250-character document, limit 2.
         let error = validate(
-            &request(vec![document("a.md", &"x".repeat(560))], "100"),
+            &request(vec![document("a.md", &"x".repeat(250))], "100"),
             1000,
-            5,
+            2,
         )
         .unwrap_err();
         assert!(error.to_string().contains("exceeding the limit"), "{error}");

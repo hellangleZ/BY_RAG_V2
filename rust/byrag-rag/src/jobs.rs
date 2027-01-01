@@ -11,7 +11,7 @@
 
 #![allow(missing_docs)]
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -25,28 +25,31 @@ use serde_json::{json, Value};
 use tokio::sync::{OnceCell, Semaphore};
 
 use crate::cache_tiered::{redis_string, RedisLink};
-use crate::chunking::{chunk_text, MAX_CHUNK_SIZES};
+use crate::chunking::{chunk_text, parse_chunk_sizes, MAX_CHUNK_SIZES};
 use crate::error::{ApiError, ApiResult};
 use crate::graph::ontology_prompt::{
     build_ontology_graph, OntologyGraphBuildOutcome, MAX_ONTOLOGY_BUILD_TEXT_CHARS,
 };
 use crate::ingest_files::{
     basename_of as basename_or_self, check_extension_and_encoding, check_file_size,
-    extract_logical_documents, extract_plain_text,
+    extract_plain_text,
 };
 use crate::ingest_pipeline::{
-    check_build_rate_limit, check_ingest_services, effective_max_file_bytes, ingest_files,
+    check_build_rate_limit, check_ingest_services, effective_max_file_bytes,
+    enforce_chunk_estimate, enforce_parsed_chunk_sizes, ingest_files, is_plain_text_filename,
     parse_multipart_upload, IngestFile,
 };
 use crate::state::AppState;
-use crate::url_fetch::{parse_python_chunk_sizes, GraphBuildFn};
+use crate::url_fetch::GraphBuildFn;
 use crate::util::now_rfc3339;
 
 const REDIS_QUEUE_KEY: &str = "byrag:jobs:queue";
 const REDIS_JOB_PREFIX: &str = "byrag:jobs:state:";
 const REDIS_TENANT_INDEX_PREFIX: &str = "byrag:jobs:tenant:";
 const REDIS_WORKER_HEARTBEAT_PREFIX: &str = "byrag:workers:hb:";
-const LOCAL_HISTORY_LIMIT: usize = 200;
+const DEFAULT_LOCAL_HISTORY_PER_TENANT: usize = 200;
+const DEFAULT_LOCAL_INFLIGHT_PER_TENANT: usize = 50;
+const ACTIVE_JOB_STATUSES: [&str; 2] = ["queued", "running"];
 const JOB_TTL_SECS: u64 = 86_400;
 const HEARTBEAT_TTL_SECS: u64 = 20;
 const DEFAULT_LOCAL_WORKERS: usize = 4;
@@ -92,28 +95,141 @@ impl Default for JobExecutorHooks {
     }
 }
 
+/// Per-tenant local job store (`tenant_id -> {job_id: (seq, record)}` + seq order index).
+/// Mirrors Python `dict[tenant_id, OrderedDict[job_id, record]]` where every insert or
+/// update moves the record to the end (`move_to_end`), so eviction is least-recently-updated.
 struct LocalStore {
-    map: HashMap<String, Value>,
-    order: VecDeque<String>,
+    tenants: HashMap<String, TenantJobs>,
+    max_history_per_tenant: usize,
+    max_inflight_per_tenant: usize,
+}
+
+struct TenantJobs {
+    next_seq: u64,
+    entries: HashMap<String, (u64, Value)>,
+    by_seq: BTreeMap<u64, String>,
+}
+
+impl Default for LocalStore {
+    fn default() -> Self {
+        Self {
+            tenants: HashMap::new(),
+            max_history_per_tenant: DEFAULT_LOCAL_HISTORY_PER_TENANT,
+            max_inflight_per_tenant: DEFAULT_LOCAL_INFLIGHT_PER_TENANT,
+        }
+    }
 }
 
 impl LocalStore {
-    fn insert(&mut self, job_id: &str, record: Value) {
-        if !self.map.contains_key(job_id) {
-            self.order.push_back(job_id.to_string());
-        }
-        self.map.insert(job_id.to_string(), record);
-        while self.map.len() > LOCAL_HISTORY_LIMIT {
-            if let Some(oldest) = self.order.pop_front() {
-                self.map.remove(&oldest);
-            } else {
-                break;
-            }
+    fn new(max_inflight_per_tenant: usize, max_history_per_tenant: usize) -> Self {
+        Self {
+            tenants: HashMap::new(),
+            max_history_per_tenant: max_history_per_tenant.max(1),
+            max_inflight_per_tenant: max_inflight_per_tenant.max(1),
         }
     }
 
-    fn get(&self, job_id: &str) -> Option<Value> {
-        self.map.get(job_id).cloned()
+    fn set_limits(&mut self, max_inflight: usize, max_history: usize) {
+        self.max_inflight_per_tenant = max_inflight.max(1);
+        self.max_history_per_tenant = max_history.max(1);
+        let tenants: Vec<String> = self.tenants.keys().cloned().collect();
+        for tenant_id in tenants {
+            self.evict_finished_overflow(&tenant_id);
+        }
+    }
+
+    fn insert(&mut self, record: Value) {
+        let tenant_id = record
+            .get("tenant_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let job_id = record
+            .get("job_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if job_id.is_empty() {
+            return;
+        }
+        let jobs = self.tenants.entry(tenant_id.clone()).or_insert_with(|| TenantJobs {
+            next_seq: 0,
+            entries: HashMap::new(),
+            by_seq: BTreeMap::new(),
+        });
+        jobs.next_seq = jobs.next_seq.wrapping_add(1);
+        let seq = jobs.next_seq;
+        if let Some((old_seq, _)) = jobs.entries.insert(job_id.clone(), (seq, record)) {
+            jobs.by_seq.remove(&old_seq);
+        }
+        jobs.by_seq.insert(seq, job_id);
+        self.evict_finished_overflow(&tenant_id);
+    }
+
+    fn evict_finished_overflow(&mut self, tenant_id: &str) {
+        let max_history = self.max_history_per_tenant;
+        let Some(jobs) = self.tenants.get_mut(tenant_id) else {
+            return;
+        };
+        while jobs.entries.len() > max_history {
+            let victim = jobs.by_seq.iter().find_map(|(seq, jid)| {
+                let (_, rec) = jobs.entries.get(jid)?;
+                let status = rec.get("status").and_then(Value::as_str).unwrap_or("");
+                if ACTIVE_JOB_STATUSES.contains(&status) {
+                    None
+                } else {
+                    Some((*seq, jid.clone()))
+                }
+            });
+            let Some((seq, job_id)) = victim else {
+                // Every retained record is active (queued/running): never evict active jobs.
+                break;
+            };
+            jobs.by_seq.remove(&seq);
+            jobs.entries.remove(&job_id);
+        }
+    }
+
+    fn inflight_count(&self, tenant_id: &str) -> usize {
+        self.tenants
+            .get(tenant_id)
+            .map(|jobs| {
+                jobs.entries
+                    .values()
+                    .filter(|(_, rec)| {
+                        rec.get("status")
+                            .and_then(Value::as_str)
+                            .map(|s| ACTIVE_JOB_STATUSES.contains(&s))
+                            .unwrap_or(false)
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    fn ensure_capacity(&self, tenant_id: &str) -> ApiResult<()> {
+        let inflight = self.inflight_count(tenant_id);
+        if inflight >= self.max_inflight_per_tenant {
+            return Err(ApiError::too_many_requests(format!(
+                "Too many in-flight jobs for this tenant ({inflight}); retry once some finish."
+            )));
+        }
+        Ok(())
+    }
+
+    fn get(&self, tenant_id: &str, job_id: &str) -> Option<Value> {
+        self.tenants
+            .get(tenant_id)?
+            .entries
+            .get(job_id)
+            .map(|(_, rec)| rec.clone())
+    }
+
+    fn list_for_tenant(&self, tenant_id: &str) -> Vec<Value> {
+        self.tenants
+            .get(tenant_id)
+            .map(|jobs| jobs.entries.values().map(|(_, rec)| rec.clone()).collect())
+            .unwrap_or_default()
     }
 }
 
@@ -162,11 +278,15 @@ fn default_redis_url() -> String {
     env_non_empty("REDIS_URL").unwrap_or_else(|| "redis://127.0.0.1:6379/0".to_string())
 }
 
-fn local_workers() -> usize {
-    env_non_empty("LOCAL_JOB_WORKERS")
+fn env_limit(key: &str, default: usize) -> usize {
+    env_non_empty(key)
         .and_then(|raw| raw.parse::<usize>().ok())
         .filter(|n| *n >= 1)
-        .unwrap_or(DEFAULT_LOCAL_WORKERS)
+        .unwrap_or(default)
+}
+
+fn local_workers() -> usize {
+    env_limit("LOCAL_JOB_WORKERS", DEFAULT_LOCAL_WORKERS)
 }
 
 impl JobQueue {
@@ -195,10 +315,10 @@ impl JobQueue {
             inner: Arc::new(JobQueueInner {
                 backend,
                 redis_url,
-                local: Mutex::new(LocalStore {
-                    map: HashMap::new(),
-                    order: VecDeque::new(),
-                }),
+                local: Mutex::new(LocalStore::new(
+                    env_limit("LOCAL_JOB_MAX_INFLIGHT_PER_TENANT", DEFAULT_LOCAL_INFLIGHT_PER_TENANT),
+                    env_limit("LOCAL_JOB_HISTORY_PER_TENANT", DEFAULT_LOCAL_HISTORY_PER_TENANT),
+                )),
                 semaphore: Arc::new(Semaphore::new(concurrency)),
                 state_ref: OnceCell::new(),
                 hooks: Mutex::new(JobExecutorHooks::default()),
@@ -285,6 +405,17 @@ impl JobQueue {
         self.inner.redis_url.clone()
     }
 
+    /// Override per-tenant local in-flight and history caps (`LOCAL_JOB_MAX_INFLIGHT_PER_TENANT`,
+    /// `LOCAL_JOB_HISTORY_PER_TENANT`). Exposed for tests and custom wiring.
+    pub fn set_limits(&self, max_inflight: usize, max_history: usize) {
+        let mut store = self
+            .inner
+            .local
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        store.set_limits(max_inflight, max_history);
+    }
+
     async fn redis_link_ready(&self) -> Option<&RedisLink> {
         match &self.inner.backend {
             Backend::Redis { link } if !self.inner.forced_local => {
@@ -311,20 +442,20 @@ impl JobQueue {
     }
 
     fn save_local(&self, record: &Value) {
-        let job_id = record
-            .get("job_id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
         let mut store = self
             .inner
             .local
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        store.insert(&job_id, record.clone());
+        store.insert(record.clone());
     }
 
     async fn save_record(&self, record: &Value) {
+        // Mirror Python `_save_job`: also persist in the local store when not local-only so
+        // local fallback / outage cooldown can read recently saved records.
+        if !self.is_local_only_record(record) {
+            self.save_local(record);
+        }
         if let Some(link) = self.redis_link_ready().await {
             let job_id = record
                 .get("job_id")
@@ -365,9 +496,9 @@ impl JobQueue {
         self.save_local(record);
     }
 
-    async fn get_record_by_id(&self, job_id: &str) -> Option<Value> {
+    async fn get_record_by_id(&self, job_id: &str, tenant_id: &str) -> Option<Value> {
         if self.is_local_only(job_id) {
-            return self.get_local(job_id);
+            return self.get_local(tenant_id, job_id);
         }
         if let Some(link) = self.redis_link_ready().await {
             let key = format!("{REDIS_JOB_PREFIX}{job_id}");
@@ -379,15 +510,23 @@ impl JobQueue {
                 }
             }
         }
-        self.get_local(job_id)
+        self.get_local(tenant_id, job_id)
     }
 
-    fn get_local(&self, job_id: &str) -> Option<Value> {
+    fn get_local(&self, tenant_id: &str, job_id: &str) -> Option<Value> {
         self.inner
             .local
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(job_id)
+            .get(tenant_id, job_id)
+    }
+
+    fn is_local_only_record(&self, record: &Value) -> bool {
+        record
+            .get("job_id")
+            .and_then(Value::as_str)
+            .map(|id| self.is_local_only(id))
+            .unwrap_or(false)
     }
 
     fn is_local_only(&self, job_id: &str) -> bool {
@@ -428,6 +567,9 @@ impl JobQueue {
     }
 
     /// Enqueue a job (`build_corpus` or `build_graph`), returning the initial job record.
+    ///
+    /// Enforces per-tenant in-flight capacity (`JobQueueFullError` -> HTTP 429) when
+    /// running on the local pool (including Redis outage fallback).
     pub async fn submit(
         &self,
         job_type: &str,
@@ -451,7 +593,8 @@ impl JobQueue {
             "error": Value::Null,
         });
 
-        // Try Redis if configured and reachable right now.
+        // Try Redis if configured and reachable right now. When Redis is unavailable (local
+        // mode or outage cooldown), enforce per-tenant local in-flight capacity like Python.
         let mut used_redis = false;
         if let Some(link) = self.redis_link_ready().await {
             self.save_record(&record).await;
@@ -483,6 +626,7 @@ impl JobQueue {
         }
 
         if !used_redis {
+            self.ensure_local_capacity(tenant_id)?;
             self.save_local(&record);
             let queue = self.clone();
             let initial = record.clone();
@@ -497,6 +641,20 @@ impl JobQueue {
         }
 
         Ok(record)
+    }
+
+    /// Insert or update a record in the local store directly (test helper mirroring Python `_save_job_local`).
+    pub fn put_local_record_for_test(&self, record: Value) {
+        self.save_local(&record);
+    }
+
+    fn ensure_local_capacity(&self, tenant_id: &str) -> ApiResult<()> {
+        let store = self
+            .inner
+            .local
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        store.ensure_capacity(tenant_id)
     }
 
     async fn run_local_job(
@@ -662,6 +820,9 @@ impl JobQueue {
             }
         }
         self.save_local(snapshot);
+        self.mark_local_only(
+            snapshot.get("job_id").and_then(Value::as_str).unwrap_or_default(),
+        );
     }
 
     async fn persist_progress(&self, record: &Value, link: Option<&RedisLink>) {
@@ -694,7 +855,7 @@ impl JobQueue {
         {
             return None;
         }
-        let rec = self.get_record_by_id(job_id).await?;
+        let rec = self.get_record_by_id(job_id, tenant_id).await?;
         if rec.get("tenant_id").and_then(Value::as_str) != Some(tenant_id) {
             return None;
         }
@@ -706,6 +867,7 @@ impl JobQueue {
         let limit = limit.clamp(1, 100);
         let mut merged: Vec<Value> = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut redis_healthy_list: Option<Vec<String>> = None;
 
         if let Some(link) = self.redis_link_ready().await {
             let tenant_key = format!("{REDIS_TENANT_INDEX_PREFIX}{tenant_id}");
@@ -718,52 +880,68 @@ impl JobQueue {
                 )
                 .await;
             if let Ok(redis::Value::Array(items)) = ids_raw {
-                for item in items {
-                    if let Some(id) = redis_string(&item) {
-                        if seen_ids.contains(&id) {
-                            continue;
-                        }
-                        // `get_record_by_id` already returns local state first for local-only jobs.
-                        if let Some(rec) = self.get_record_by_id(&id).await {
-                            if rec.get("tenant_id").and_then(Value::as_str) == Some(tenant_id) {
-                                seen_ids.insert(id);
-                                merged.push(rec);
-                            }
+                let ids: Vec<String> = items.iter().filter_map(redis_string).collect();
+                for id in &ids {
+                    if seen_ids.contains(id) {
+                        continue;
+                    }
+                    // `get_record_by_id` already returns local state first for local-only jobs.
+                    if let Some(rec) = self.get_record_by_id(id, tenant_id).await {
+                        if rec.get("tenant_id").and_then(Value::as_str) == Some(tenant_id) {
+                            seen_ids.insert(id.clone());
+                            merged.push(rec);
                         }
                     }
                 }
+                redis_healthy_list = Some(ids);
             }
         }
 
-        // Merge local-only records (and records not present in Redis) from local memory.
-        let mut local_extra: Vec<Value> = {
+        let local_all: Vec<Value> = {
             let store = self
                 .inner
                 .local
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            store
-                .map
-                .iter()
-                .filter(|(id, rec)| {
-                    !seen_ids.contains(*id)
-                        && rec.get("tenant_id").and_then(Value::as_str) == Some(tenant_id)
-                })
-                .map(|(_, rec)| rec.clone())
-                .collect()
+            store.list_for_tenant(tenant_id)
         };
-        local_extra.sort_by(|a, b| {
-            let ta = a.get("created_at").and_then(Value::as_str).unwrap_or("");
-            let tb = b.get("created_at").and_then(Value::as_str).unwrap_or("");
-            tb.cmp(ta)
-        });
-        merged.extend(local_extra);
 
-        merged.sort_by(|a, b| {
+        // Python `list_jobs`: when Redis is healthy and has entries for this tenant, list from
+        // Redis's tenant index (augmented only by local-only jobs that never reached Redis).
+        // When Redis is healthy and its tenant list is empty (`Some(empty)` with nothing merged),
+        // Python returns `[]` unless local-only fallback jobs exist on this node.
+        let mut local_extra: Vec<Value> = local_all
+            .into_iter()
+            .filter(|rec| {
+                let id = rec.get("job_id").and_then(Value::as_str).unwrap_or("");
+                if seen_ids.contains(id) {
+                    return false;
+                }
+                match &redis_healthy_list {
+                    None => true,
+                    Some(_) => self.is_local_only(id),
+                }
+            })
+            .collect();
+
+        let sort_newest_first = |a: &Value, b: &Value| {
             let ta = a.get("created_at").and_then(Value::as_str).unwrap_or("");
             let tb = b.get("created_at").and_then(Value::as_str).unwrap_or("");
-            tb.cmp(ta)
-        });
+            tb.cmp(ta).then_with(|| {
+                let ia = a.get("job_id").and_then(Value::as_str).unwrap_or("");
+                let ib = b.get("job_id").and_then(Value::as_str).unwrap_or("");
+                ib.cmp(ia)
+            })
+        };
+
+        local_extra.sort_by(sort_newest_first);
+        if redis_healthy_list.as_ref().map(|ids| ids.is_empty()).unwrap_or(false) {
+            // Healthy Redis with an empty tenant list: only local-only fallback jobs belong here.
+            merged.extend(local_extra);
+        } else {
+            merged.extend(local_extra);
+            merged.sort_by(sort_newest_first);
+        }
         merged.truncate(limit);
         merged
     }
@@ -941,16 +1119,21 @@ pub async fn execute_job_payload(
                 .get("tmp_dir")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let chunk_sizes: Vec<usize> = payload
-                .get("chunk_sizes")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_u64().map(|n| n as usize))
-                        .collect()
-                })
-                .filter(|v: &Vec<usize>| !v.is_empty())
-                .unwrap_or_else(|| vec![1000]);
+            let chunk_sizes: Vec<usize> = match payload.get("chunk_sizes").and_then(Value::as_array) {
+                Some(arr) => {
+                    let parts: Option<Vec<String>> = arr
+                        .iter()
+                        .map(|v| v.as_u64().map(|n| n.to_string()))
+                        .collect();
+                    let Some(raw_parts) = parts else {
+                        return Err(ApiError::unprocessable(
+                            "Invalid chunk size: must be a positive integer.",
+                        ));
+                    };
+                    parse_chunk_sizes(&raw_parts.join(","))?
+                }
+                None => vec![1000],
+            };
             let use_bm25 = payload
                 .get("use_bm25")
                 .and_then(Value::as_bool)
@@ -1139,8 +1322,10 @@ pub async fn submit_build_endpoint(
         if form.files.is_empty() {
             return Err(ApiError::unprocessable("At least one file is required."));
         }
-        let chunk_sizes =
-            parse_python_chunk_sizes(form.chunk_sizes_raw.as_deref().unwrap_or("1000"))?;
+        // PR #2 strict chunk_sizes validation BEFORE creating staging dirs or writing files.
+        let raw_chunk_sizes = form.chunk_sizes_raw.as_deref().unwrap_or("1000");
+        enforce_parsed_chunk_sizes(raw_chunk_sizes)?;
+        let chunk_sizes = parse_chunk_sizes(raw_chunk_sizes)?;
         if chunk_sizes.len() > MAX_CHUNK_SIZES {
             return Err(ApiError::unprocessable(format!(
                 "At most {MAX_CHUNK_SIZES} chunk sizes are allowed (got {}).",
@@ -1149,31 +1334,17 @@ pub async fn submit_build_endpoint(
         }
         let max_file_bytes = effective_max_file_bytes(&s);
         let max_mb = max_file_bytes.div_ceil(1024 * 1024).max(1);
-        let mut all_texts: Vec<String> = Vec::new();
+        let mut plain_text_bytes = 0usize;
         for file in &form.files {
             check_file_size(&file.name, file.bytes.len(), max_file_bytes, max_mb)
                 .map_err(ApiError::payload_too_large)?;
             check_extension_and_encoding(&file.name, &file.bytes)?;
-            for doc in extract_logical_documents(&file.name, &file.bytes)? {
-                all_texts.push(doc.text);
+            if is_plain_text_filename(&file.name) {
+                plain_text_bytes = plain_text_bytes.saturating_add(file.bytes.len());
             }
         }
-        let max_chunks = s.config.build.max_chunks;
-        let total_chunks: usize = all_texts
-            .iter()
-            .map(|text| {
-                chunk_sizes
-                    .iter()
-                    .map(|size| chunk_text(text, *size).len())
-                    .sum::<usize>()
-            })
-            .sum();
-        if total_chunks > max_chunks {
-            return Err(ApiError::unprocessable(format!(
-                "Upload would create {total_chunks} chunks, exceeding the limit of {max_chunks}. \
-                 Use larger chunk sizes or upload fewer/smaller documents."
-            )));
-        }
+        // PR #2 pre-upload fan-out estimate over plain-text bytes only (compressed PDF/DOCX never counted).
+        enforce_chunk_estimate(plain_text_bytes, &chunk_sizes, s.config.build.max_chunks)?;
 
         let use_bm25 = form.use_bm25.unwrap_or(true);
         let also_build_graph = form.also_build_graph.unwrap_or(false);
@@ -1204,7 +1375,18 @@ pub async fn submit_build_endpoint(
             "generate_questions": generate_questions,
             "also_build_graph": also_build_graph,
         });
-        s.jobs.submit("build_corpus", &tenant_id, payload).await
+        match s.jobs.submit("build_corpus", &tenant_id, payload).await {
+            Ok(record) => Ok(record),
+            Err(err) => {
+                // Python `submit_async_build_job`: clean staged uploads on submit failure (e.g. 429 queue full).
+                if let Err(clean_err) = tokio::fs::remove_dir_all(&staging_dir).await {
+                    if clean_err.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!(error = %clean_err, "failed to clean staged uploads after job submit failure");
+                    }
+                }
+                Err(err)
+            }
+        }
     }
     .await;
     match result {
@@ -1581,10 +1763,10 @@ pub async fn run_worker_from_env() -> anyhow::Result<()> {
         inner: Arc::new(JobQueueInner {
             backend: Backend::Redis { link },
             redis_url: Some(url),
-            local: Mutex::new(LocalStore {
-                map: HashMap::new(),
-                order: VecDeque::new(),
-            }),
+            local: Mutex::new(LocalStore::new(
+                env_limit("LOCAL_JOB_MAX_INFLIGHT_PER_TENANT", DEFAULT_LOCAL_INFLIGHT_PER_TENANT),
+                env_limit("LOCAL_JOB_HISTORY_PER_TENANT", DEFAULT_LOCAL_HISTORY_PER_TENANT),
+            )),
             semaphore: Arc::new(Semaphore::new(local_workers())),
             state_ref: OnceCell::new(),
             hooks: Mutex::new(JobExecutorHooks::default()),
@@ -1694,19 +1876,126 @@ mod tests {
 
     #[test]
     fn local_store_evicts_oldest_beyond_history_cap() {
-        let mut store = LocalStore {
-            map: HashMap::new(),
-            order: VecDeque::new(),
-        };
-        for i in 0..(LOCAL_HISTORY_LIMIT + 25) {
-            let id = format!("j{i}");
-            store.insert(&id, json!({"job_id": id}));
+        let mut store = LocalStore::new(50, 200);
+        for i in 0..225 {
+            store.insert(json!({"job_id": format!("j{i}"), "tenant_id": "t", "status": "completed"}));
         }
-        assert_eq!(store.map.len(), LOCAL_HISTORY_LIMIT);
-        assert!(store.get("j0").is_none());
-        assert!(store
-            .get(&format!("j{}", LOCAL_HISTORY_LIMIT + 24))
-            .is_some());
+        assert_eq!(store.list_for_tenant("t").len(), 200);
+        assert!(store.get("t", "j0").is_none());
+        assert!(store.get("t", "j224").is_some());
+    }
+
+    fn job_record(tenant_id: &str, index: u32, status: &str) -> Value {
+        json!({
+            "job_id": format!("{tenant_id}{index:04}"),
+            "job_type": "build_corpus",
+            "tenant_id": tenant_id,
+            "status": status,
+            "progress": if status == "completed" { 100 } else { 10 },
+            "created_at": format!("2024-01-01T00:00:{:02}.{:06}", index % 60, index),
+        })
+    }
+
+    #[test]
+    fn local_job_store_is_per_tenant_and_never_evicts_running() {
+        let mut store = LocalStore::new(3, 10);
+
+        store.insert(job_record("B", 0, "running"));
+        for i in 0..205 {
+            store.insert(job_record("A", i, "completed"));
+        }
+
+        // Tenant A flooding cannot erase tenant B's job.
+        assert_eq!(
+            store.get("B", "B0000").map(|r| r["status"].clone()),
+            Some(json!("running"))
+        );
+        assert_eq!(store.list_for_tenant("B").len(), 1);
+
+        // A is capped at its own limit; only finished jobs were evicted (oldest first).
+        let a_jobs = store.list_for_tenant("A");
+        assert_eq!(a_jobs.len(), 10);
+        let mut ids: Vec<String> = a_jobs
+            .iter()
+            .map(|j| j["job_id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            (195..205).map(|i| format!("A{i:04}")).collect::<Vec<_>>()
+        );
+        assert!(store.get("A", "A0000").is_none());
+        assert!(store.get("A", "A0204").is_some());
+        // Cross-tenant reads are refused.
+        assert!(store.get("B", "A0204").is_none());
+
+        // A long-running job survives a flood of finished jobs from the same tenant.
+        store.insert(json!({
+            "job_id": "running_a",
+            "tenant_id": "A",
+            "status": "running",
+            "created_at": "2024-01-01T01:00:00Z",
+        }));
+        for i in 300..330 {
+            store.insert(job_record("A", i, "completed"));
+        }
+        assert!(store.get("A", "running_a").is_some());
+        assert!(store.get("A", "A0000").is_none());
+
+        // Updating a job moves it to the end (least-recently-updated order):
+        // touch the oldest finished record; subsequent inserts must evict other older
+        // finished records before the one just touched.
+        let mut finished: Vec<Value> = store
+            .list_for_tenant("A")
+            .into_iter()
+            .filter(|j| j["status"] != "running")
+            .collect();
+        finished.sort_by_key(|j| j["created_at"].as_str().unwrap_or("").to_string());
+        let oldest_id = finished[0]["job_id"].as_str().unwrap().to_string();
+        let next_oldest_id = finished[1]["job_id"].as_str().unwrap().to_string();
+        let mut touched = store.get("A", &oldest_id).unwrap();
+        touched["progress"] = json!(99);
+        store.insert(touched);
+        for i in 330..338 {
+            store.insert(job_record("A", i, "completed"));
+        }
+        assert!(
+            store.get("A", &oldest_id).is_some(),
+            "recently updated record must survive LRU eviction"
+        );
+        assert!(store.get("A", &next_oldest_id).is_none());
+        assert!(store.get("A", "running_a").is_some());
+
+        // Queued/running records are never evicted: the cap may be exceeded instead.
+        for i in 0..4 {
+            store.insert(job_record("C", i, "queued"));
+        }
+        assert_eq!(store.list_for_tenant("C").len(), 4);
+
+        // A tenant with a full in-flight queue is refused new submissions.
+        assert_eq!(
+            store.ensure_capacity("C").unwrap_err().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        store.ensure_capacity("A").unwrap();
+    }
+
+    #[test]
+    fn local_inflight_cap_enforced_for_capacity_2() {
+        let mut store = LocalStore::new(2, 10);
+        store.insert(job_record("t1", 1, "queued"));
+        assert!(store.ensure_capacity("t1").is_ok());
+        store.insert(job_record("t1", 2, "running"));
+        let err = store.ensure_capacity("t1").unwrap_err();
+        assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(err
+            .to_string()
+            .contains("Too many in-flight jobs for this tenant (2)"));
+        // Other tenants are unaffected.
+        assert!(store.ensure_capacity("t2").is_ok());
+        // Finished jobs do not count toward in-flight capacity.
+        store.insert(json!({"job_id": "t1".to_string() + "0001", "tenant_id": "t1", "status": "completed"}));
+        assert!(store.ensure_capacity("t1").is_ok());
     }
 
     #[test]
