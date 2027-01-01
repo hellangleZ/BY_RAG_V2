@@ -278,6 +278,8 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/jobs/<job_id>
 
 ### 全栈 Compose：企业租户投影、AMF 文档扇出与 `context_pack` MCP
 
+> **从 PR #14（PR #16 之前）升级现有部署请注意**：请务必使用包含本热修复代码重新构建/拉取的 `byrag-api` 与 `byrag-worker` 镜像。PR #16 存在启动迁移缺陷（在 `ALTER TABLE` 添加 `binding_kind` 列之前就执行 `CREATE INDEX`），会导致旧版 `auth.db` 启动时报 `no such column: binding_kind` 而崩溃重启。本修复在原库上原地完成迁移，完整保留已有数据与映射记录。
+
 `Dockerfile.rust` 现已在 `byrag-rag-server`、`byrag-worker`、`byrag-mem` 之外同时打包 `byrag-mcp` 和 `byrag-mcp-http`。在 `docker-compose.full-stack.yml` 中，所有投影/扇出变量默认关闭或不改变现有行为，且 `byrag-mcp` 归属于**独立的 `mcp` profile（仅此一个 profile）**——默认的 `infra`/`byrag`/`amf` 启动绝不会拉起它。
 
 1. **租户投影密钥（`BYRAG_TENANT_PROJECTION_KEY`）**
@@ -292,6 +294,10 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/jobs/<job_id>
 3. **开启 AMF 文档扇出（`AGENT_MEMORY_BYRAG_DOCS_FANOUT_ENABLED`）**
    - 默认 `0`（关闭 —— 100% 向后兼容，AMF 只查 `byrag-mem`）。在 `.env.full-stack` 中改为 `AGENT_MEMORY_BYRAG_DOCS_FANOUT_ENABLED=1` 后，AMF 会在处理记忆/上下文请求时额外并发调用 BY_RAG `POST /api/retrieve`（纯检索，绝不调用 `/api/query` 或 LLM），并透传调用方的 `tenant_id` / `workspace_id` / `actor_user_id` 身份头。
    - Compose 默认值开箱即用：`AGENT_MEMORY_BYRAG_DOCS_URL` 默认 `http://byrag-api:8000`（容器内网端口 `8000`），`AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY` 默认回退到 `BYRAG_TENANT_PROJECTION_KEY`（只需在 `.env` 配一个密钥）。另有 `AGENT_MEMORY_BYRAG_DOCS_TIMEOUT_MS`（默认 `2000`）和 `AGENT_MEMORY_BYRAG_DOCS_TOP_K`（默认 `5`）可调。
+
+3b. **AMF → BY_RAG 用户同步桥接（`AGENT_MEMORY_BYRAG_USER_SYNC_ENABLED`）**
+   - 默认 `0`（关闭 —— 对旧版 AMF 网关镜像 100% 向后兼容）。在 `.env.full-stack` 中设置 `AGENT_MEMORY_BYRAG_USER_SYNC_ENABLED=1` 可启用 AMF `POST /portal/v1/admin/users/disable` → BY_RAG 用户停用同步，以及 AMF `POST /portal/v1/admin/byrag/sync-users` 批量用户同步。
+   - 需要 **包含 AMF PR #8（用户同步桥接）的 AMF 网关镜像**；旧版 AMF 镜像会自动忽略这些变量。Compose 已透传 `AGENT_MEMORY_BYRAG_USER_SYNC_ENABLED`、`AGENT_MEMORY_BYRAG_RAG_URL`（留空/不设置时自动回退到 `AGENT_MEMORY_BYRAG_DOCS_URL`，即 `http://byrag-api:8000`）与 `AGENT_MEMORY_BYRAG_USER_SYNC_TIMEOUT_MS`（默认 `2000`），并复用 `AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY`（默认继承 `BYRAG_TENANT_PROJECTION_KEY`）。
 
 4. **以 HTTP 启动 `byrag-mcp` 并调用 `context_pack`（`--profile mcp`）**
    - `byrag-mcp` 容器内监听 `8099`，宿主机发布为 `${BIND_ADDR:-127.0.0.1}:${BYRAG_MCP_HOST_PORT:-18090}`，即 `POST http://127.0.0.1:18090/mcp`（存活检查 `GET /mcp/health`）。`deploy-full-stack.sh` 只管理 `infra,byrag,amf` 三种角色；要额外启用 MCP，请直接用 Compose 指定 profile：
