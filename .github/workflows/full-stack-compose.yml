@@ -1,0 +1,79 @@
+name: full-stack-compose
+
+on:
+  pull_request:
+    paths:
+      - 'docker-compose.full-stack.yml'
+      - 'Dockerfile.rust'
+      - '.env.full-stack.example'
+      - 'scripts/init-full-stack-env.sh'
+      - 'scripts/deploy-full-stack.sh'
+      - 'rust/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  push:
+    branches: [main]
+    paths:
+      - 'docker-compose.full-stack.yml'
+      - 'Dockerfile.rust'
+      - '.env.full-stack.example'
+      - 'scripts/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compose-config-and-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: BY_RAG_V2
+
+      # AMF repo is public; check out default branch (override ref via workflow_dispatch input if needed).
+      - name: Checkout Agent-MemoryForge (sibling dir)
+        uses: actions/checkout@v4
+        with:
+          repository: hellangleZ/Agent-MemoryForge
+          path: Agent-MemoryForge
+
+      - name: Validate scripts and compose config (single-node and split roles)
+        working-directory: BY_RAG_V2
+        run: |
+          bash -n scripts/init-full-stack-env.sh scripts/deploy-full-stack.sh
+          ./scripts/init-full-stack-env.sh /tmp/fs.env
+          ! grep -q 'RANDOM_SECRET_' /tmp/fs.env
+          # Hermetic CI: leave LLM/embedding endpoints empty so smoke tests run pure FTS
+          # without calling external model services.
+          sed -i -E 's|^EMBEDDING_BASE_URL=.*|EMBEDDING_BASE_URL=|; s|^RERANK_BASE_URL=.*|RERANK_BASE_URL=|; s|^LLM_BASE_URL=.*|LLM_BASE_URL=|' /tmp/fs.env
+          # Single-node all roles
+          AMF_BUILD_DIR="$GITHUB_WORKSPACE/Agent-MemoryForge" \
+            docker compose --env-file /tmp/fs.env -f docker-compose.full-stack.yml \
+            --profile infra --profile byrag --profile amf config --quiet
+          # Cross-machine BY_RAG node and AMF-only node
+          docker compose --env-file /tmp/fs.env -f docker-compose.full-stack.yml --profile byrag --profile infra config --quiet
+          docker compose --env-file /tmp/fs.env -f docker-compose.full-stack.yml --profile amf config --quiet
+
+      - name: Build Docker images (Dockerfile.rust for BY_RAG and AMF)
+        working-directory: BY_RAG_V2
+        run: |
+          AMF_BUILD_DIR="$GITHUB_WORKSPACE/Agent-MemoryForge" \
+            docker compose --env-file /tmp/fs.env -f docker-compose.full-stack.yml \
+            --profile infra --profile byrag --profile amf build
+
+      - name: Bring up stack and verify health + cross-service roundtrip
+        working-directory: BY_RAG_V2
+        run: |
+          AMF_BUILD_DIR="$GITHUB_WORKSPACE/Agent-MemoryForge" \
+            ./scripts/deploy-full-stack.sh up --no-build --env-file /tmp/fs.env
+        timeout-minutes: 10
+
+      - name: Dump logs on failure and tear down
+        if: always()
+        working-directory: BY_RAG_V2
+        run: |
+          ./scripts/deploy-full-stack.sh status --env-file /tmp/fs.env || true
+          ./scripts/deploy-full-stack.sh logs --env-file /tmp/fs.env || true
+          docker compose --env-file /tmp/fs.env -f docker-compose.full-stack.yml -p byrag-amf-stack down -v --remove-orphans || true

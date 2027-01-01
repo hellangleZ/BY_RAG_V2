@@ -1,8 +1,9 @@
 # Multi-stage Rust build for BY_RAG_V2 document/graph RAG server and worker.
 #
-# Produces one runtime image containing both binaries and the zero-build Web Console:
+# Produces one runtime image containing all three binaries and the zero-build Web Console:
 #   - /usr/local/bin/byrag-rag-server  (default CMD — stateless API node)
 #   - /usr/local/bin/byrag-worker      (override with `command: ["/usr/local/bin/byrag-worker"]`)
+#   - /usr/local/bin/byrag-mem         (memory service; `command: ["/usr/local/bin/byrag-mem"]`)
 #   - /app/static                      (web console served at `/` and `/static/*`)
 #
 # Examples:
@@ -44,6 +45,7 @@ COPY rust/byrag-rag/Cargo.toml ./rust/byrag-rag/Cargo.toml
 COPY rust/byrag-mcp/Cargo.toml ./rust/byrag-mcp/Cargo.toml
 
 # Prime dependency cache with stub sources matching every declared target path.
+# Touch every non-lib target path declared in each crate's Cargo.toml so cargo never fails on a missing target.
 RUN mkdir -p \
         rust/byrag-types/src \
         rust/byrag-memory/src \
@@ -65,11 +67,16 @@ RUN mkdir -p \
         printf 'fn main() {}\n' > "$f"; \
     done \
     && cargo build --release --locked -p byrag-rag --bins \
+    && cargo build --release --locked -p byrag-memory --bin byrag-mem \
     && rm -rf /build/target/release/.fingerprint/byrag-rag-* \
               /build/target/release/deps/libbyrag_rag* \
               /build/target/release/deps/byrag_rag-* \
               /build/target/release/byrag-rag-server \
               /build/target/release/byrag-worker \
+    && rm -rf /build/target/release/.fingerprint/byrag-memory-* \
+              /build/target/release/deps/libbyrag_memory* \
+              /build/target/release/deps/byrag_mem-* \
+              /build/target/release/byrag-mem \
     && rm -rf rust
 
 # Copy real crate sources and compile both release binaries.
@@ -77,8 +84,10 @@ RUN mkdir -p \
 COPY rust ./rust
 RUN find rust -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -exec touch {} + \
     && cargo build --release --locked -p byrag-rag --bins \
+    && cargo build --release --locked -p byrag-memory --bin byrag-mem \
     && test -x /build/target/release/byrag-rag-server \
-    && test -x /build/target/release/byrag-worker
+    && test -x /build/target/release/byrag-worker \
+    && test -x /build/target/release/byrag-mem
 
 # ---------------------------------------------------------------------------
 # Stage 2: runtime
@@ -91,6 +100,7 @@ RUN apt-get update \
 
 COPY --from=builder /build/target/release/byrag-rag-server /usr/local/bin/byrag-rag-server
 COPY --from=builder /build/target/release/byrag-worker /usr/local/bin/byrag-worker
+COPY --from=builder /build/target/release/byrag-mem /usr/local/bin/byrag-mem
 
 WORKDIR /app
 COPY static /app/static
@@ -99,8 +109,8 @@ COPY static /app/static
 # `byrag` so fresh Docker named volumes inherit writable ownership.
 RUN groupadd --gid 10001 byrag \
     && useradd --uid 10001 --gid byrag --no-create-home --shell /usr/sbin/nologin byrag \
-    && mkdir -p /shared/tenant_data /shared/auth /app/tenant_data \
-    && chown -R byrag:byrag /app /shared
+    && mkdir -p /shared/tenant_data /shared/auth /app/tenant_data /data/mem_workspaces \
+    && chown -R byrag:byrag /app /shared /data
 
 ENV BYRAG_STATIC_DIR=/app/static \
     PORT=8000 \

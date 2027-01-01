@@ -1,0 +1,406 @@
+# Full-stack Docker Compose: BY_RAG (RAG + worker + memory) + AMF (gateway + distill worker) + infra.
+#
+# Supports BOTH single-host one-command deployment and multi-machine split deployment via profiles.
+#
+# Single machine (all services together, default):
+#   ./scripts/init-full-stack-env.sh        # generates .env.full-stack with random strong secrets
+#   # edit .env.full-stack: set LLM_BASE_URL / LLM_API_KEY / EMBEDDING_BASE_URL / EMBEDDING_API_KEY (and RERANK/DECISION if used)
+#   ./scripts/deploy-full-stack.sh up       # builds images and starts everything, runs smoke checks
+#
+# Multi-machine (3 nodes example):
+#   Node A (infra + BY_RAG RAG/worker + byrag-mem):
+#     docker compose --env-file .env.full-stack -f docker-compose.full-stack.yml --profile infra --profile byrag up -d --build
+#     (set BIND_ADDR / INFRA_BIND_ADDR to the private LAN interface IP so Node B can reach published ports,
+#      and open firewall ONLY for that private IP. Never expose Redis/Qdrant/Neo4j to the public internet.)
+#   Node B (AMF gateway + distill worker):
+#     In .env.full-stack set:
+#       BYRAG_MEM_URL=http://<NODE_A_PRIVATE_IP>:8010
+#       BYRAG_REDIS_URL=redis://:${REDIS_PASSWORD}@<NODE_A_PRIVATE_IP>:6379/3
+#     docker compose --env-file .env.full-stack -f docker-compose.full-stack.yml --profile amf up -d --build
+#
+# Notes:
+# - All SQLite WAL files live on LOCAL named Docker volumes on the host that owns them (never NFS/EFS).
+# - `byrag-mem` and `byrag-rag` use SEPARATE data volumes so clearing a RAG corpus never touches memories.
+# - Default timeouts are sized for cross-machine deployment (LLM 1200s, non-LLM x3).
+
+name: ${COMPOSE_PROJECT_NAME:-byrag-amf-stack}
+
+x-byrag-build: &byrag-build
+  context: ${BYRAG_BUILD_DIR:-.}
+  dockerfile: Dockerfile.rust
+
+x-amf-build: &amf-build
+  context: ${AMF_BUILD_DIR:-../Agent-MemoryForge}
+  dockerfile: Dockerfile.rust
+
+x-byrag-image: &byrag-image ${BYRAG_IMAGE:-byrag-rust:full-stack}
+x-amf-image: &amf-image ${AMF_IMAGE:-amf-rust:full-stack}
+
+x-common-logging: &common-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "3"
+
+services:
+  # -------------------------------------------------------------------------
+  # Infra (profile: infra) — stateless data plane shared by BY_RAG and AMF distill
+  # -------------------------------------------------------------------------
+  redis:
+    profiles: ["infra"]
+    image: redis:7-alpine
+    restart: unless-stopped
+    logging: *common-logging
+    command:
+      - redis-server
+      - "--appendonly"
+      - "yes"
+      - "--requirepass"
+      - "${REDIS_PASSWORD:?Set REDIS_PASSWORD (run ./scripts/init-full-stack-env.sh)}"
+      - "--maxmemory"
+      - "${REDIS_MAXMEMORY:-2gb}"
+      - "--maxmemory-policy"
+      - "volatile-lru"
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD}
+    ports:
+      - "${INFRA_BIND_ADDR:-127.0.0.1}:${REDIS_HOST_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  qdrant:
+    profiles: ["infra"]
+    image: qdrant/qdrant:v1.15.5
+    restart: unless-stopped
+    logging: *common-logging
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?Set QDRANT_API_KEY}
+    ports:
+      - "${INFRA_BIND_ADDR:-127.0.0.1}:${QDRANT_HTTP_HOST_PORT:-6333}:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ': > /dev/tcp/127.0.0.1/6333'"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  neo4j:
+    profiles: ["infra"]
+    image: neo4j:5.26-community
+    restart: unless-stopped
+    logging: *common-logging
+    environment:
+      NEO4J_AUTH: ${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:?Set NEO4J_PASSWORD}
+      NEO4J_server_memory_heap_initial__size: ${NEO4J_HEAP_INITIAL:-1G}
+      NEO4J_server_memory_heap_max__size: ${NEO4J_HEAP_MAX:-4G}
+      NEO4J_server_memory_pagecache_size: ${NEO4J_PAGECACHE:-2G}
+    ports:
+      - "${INFRA_BIND_ADDR:-127.0.0.1}:${NEO4J_HTTP_HOST_PORT:-7474}:7474"
+      - "${INFRA_BIND_ADDR:-127.0.0.1}:${NEO4J_BOLT_HOST_PORT:-7687}:7687"
+    volumes:
+      - neo4j_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:7474 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  # -------------------------------------------------------------------------
+  # BY_RAG (profile: byrag) — document RAG API, background worker, byrag-mem
+  # -------------------------------------------------------------------------
+  byrag-api:
+    profiles: ["byrag"]
+    build: *byrag-build
+    image: *byrag-image
+    restart: unless-stopped
+    logging: *common-logging
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -z "$${NEO4J_HTTP_AUTH:-}" ] && [ -n "$${NEO4J_PASSWORD:-}" ]; then
+          NEO4J_HTTP_AUTH="Basic $$(printf '%s:%s' "$${NEO4J_USER:-neo4j}" "$${NEO4J_PASSWORD}" | base64 | tr -d '\r\n')"
+          export NEO4J_HTTP_AUTH
+        fi
+        exec "$$@"
+      - --
+    command: ["/usr/local/bin/byrag-rag-server"]
+    environment:
+      NODE_ROLE: api
+      BYRAG_BIND: 0.0.0.0:8000
+      PORT: "8000"
+      BYRAG_STATIC_DIR: /app/static
+      AUTH_SECRET_KEY: ${AUTH_SECRET_KEY:?Set AUTH_SECRET_KEY}
+      REDIS_URL: ${BYRAG_REDIS_URL:-redis://:${REDIS_PASSWORD}@redis:6379/0}
+      JOB_BACKEND: ${JOB_BACKEND:-redis}
+      QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
+      QDRANT_API_KEY: ${QDRANT_API_KEY:?Set QDRANT_API_KEY}
+      QDRANT_DOCUMENTS_COLLECTION: ${QDRANT_DOCUMENTS_COLLECTION:-byrag_documents}
+      QDRANT_QUESTIONS_COLLECTION: ${QDRANT_QUESTIONS_COLLECTION:-byrag_questions}
+      QDRANT_VECTOR_SIZE: ${QDRANT_VECTOR_SIZE:-1024}
+      NEO4J_USER: ${NEO4J_USER:-neo4j}
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-}
+      NEO4J_URI: ${NEO4J_URI:-bolt://neo4j:7687}
+      NEO4J_HTTP_URL: ${NEO4J_HTTP_URL:-http://neo4j:7474/db/neo4j/tx/commit}
+      NEO4J_HTTP_AUTH: ${NEO4J_HTTP_AUTH:-}
+      TENANT_DATA_ROOT: /shared/tenant_data
+      AUTH_DB_PATH: /shared/auth/auth.db
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      DISABLE_RATE_LIMIT: ${DISABLE_RATE_LIMIT:-0}
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai_responses}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_TIMEOUT: ${LLM_TIMEOUT:-1200}
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+      EMBEDDING_TIMEOUT: ${EMBEDDING_TIMEOUT:-180}
+      EMBEDDING_MAX_WORKERS: ${EMBEDDING_MAX_WORKERS:-4}
+      RERANK_BASE_URL: ${RERANK_BASE_URL:-}
+      RERANK_API_KEY: ${RERANK_API_KEY:-}
+      RERANK_MODEL: ${RERANK_MODEL:-}
+      RERANK_TIMEOUT: ${RERANK_TIMEOUT:-45}
+      DECISION_API_URL: ${DECISION_API_URL:-}
+      DECISION_API_KEY: ${DECISION_API_KEY:-}
+      DECISION_TIMEOUT: ${DECISION_TIMEOUT:-13.5}
+      QDRANT_TIMEOUT: ${QDRANT_TIMEOUT:-9}
+      NEO4J_TIMEOUT: ${NEO4J_TIMEOUT:-15}
+    volumes:
+      - byrag_shared_data:/shared
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${BYRAG_API_HOST_PORT:-8000}:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+        required: false
+      qdrant:
+        condition: service_healthy
+        required: false
+      neo4j:
+        condition: service_healthy
+        required: false
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+  byrag-worker:
+    profiles: ["byrag"]
+    build: *byrag-build
+    image: *byrag-image
+    restart: unless-stopped
+    logging: *common-logging
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -z "$${NEO4J_HTTP_AUTH:-}" ] && [ -n "$${NEO4J_PASSWORD:-}" ]; then
+          NEO4J_HTTP_AUTH="Basic $$(printf '%s:%s' "$${NEO4J_USER:-neo4j}" "$${NEO4J_PASSWORD}" | base64 | tr -d '\r\n')"
+          export NEO4J_HTTP_AUTH
+        fi
+        exec "$$@"
+      - --
+    command: ["/usr/local/bin/byrag-worker"]
+    environment:
+      NODE_ROLE: worker
+      JOB_BACKEND: ${JOB_BACKEND:-redis}
+      AUTH_SECRET_KEY: ${AUTH_SECRET_KEY:?Set AUTH_SECRET_KEY}
+      REDIS_URL: ${BYRAG_REDIS_URL:-redis://:${REDIS_PASSWORD}@redis:6379/0}
+      QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
+      QDRANT_API_KEY: ${QDRANT_API_KEY:?Set QDRANT_API_KEY}
+      QDRANT_DOCUMENTS_COLLECTION: ${QDRANT_DOCUMENTS_COLLECTION:-byrag_documents}
+      QDRANT_QUESTIONS_COLLECTION: ${QDRANT_QUESTIONS_COLLECTION:-byrag_questions}
+      QDRANT_VECTOR_SIZE: ${QDRANT_VECTOR_SIZE:-1024}
+      NEO4J_USER: ${NEO4J_USER:-neo4j}
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-}
+      NEO4J_URI: ${NEO4J_URI:-bolt://neo4j:7687}
+      NEO4J_HTTP_URL: ${NEO4J_HTTP_URL:-http://neo4j:7474/db/neo4j/tx/commit}
+      NEO4J_HTTP_AUTH: ${NEO4J_HTTP_AUTH:-}
+      TENANT_DATA_ROOT: /shared/tenant_data
+      AUTH_DB_PATH: /shared/auth/auth.db
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai_responses}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_TIMEOUT: ${LLM_TIMEOUT:-1200}
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+      EMBEDDING_TIMEOUT: ${EMBEDDING_TIMEOUT:-180}
+      EMBEDDING_MAX_WORKERS: ${EMBEDDING_MAX_WORKERS:-4}
+      RERANK_BASE_URL: ${RERANK_BASE_URL:-}
+      RERANK_API_KEY: ${RERANK_API_KEY:-}
+      RERANK_MODEL: ${RERANK_MODEL:-}
+    volumes:
+      - byrag_shared_data:/shared
+    healthcheck:
+      disable: true
+    depends_on:
+      byrag-api:
+        condition: service_started
+
+  byrag-mem:
+    profiles: ["byrag"]
+    build: *byrag-build
+    image: *byrag-image
+    restart: unless-stopped
+    logging: *common-logging
+    command: ["/usr/local/bin/byrag-mem"]
+    environment:
+      BYRAG_MEMORY_BIND: 0.0.0.0:8010
+      BYRAG_MEMORY_SERVICE_API_KEY: ${MEMORY_SERVICE_API_KEY:?Set MEMORY_SERVICE_API_KEY (shared with AMF)}
+      BYRAG_MEMORY_ALLOWED_TENANTS: ${BYRAG_MEMORY_ALLOWED_TENANTS:-*}
+      TENANT_DATA_ROOT: /data/mem_workspaces
+      QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
+      QDRANT_API_KEY: ${QDRANT_API_KEY:-}
+      QDRANT_COLLECTION: ${QDRANT_MEM_COLLECTION:-byrag_amf_memory}
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+      RERANK_BASE_URL: ${RERANK_BASE_URL:-}
+      RERANK_API_KEY: ${RERANK_API_KEY:-}
+      RERANK_MODEL: ${RERANK_MODEL:-}
+      VECTOR_DIM: ${QDRANT_VECTOR_SIZE:-1024}
+      VECTOR_RERANK_POLICY: ${VECTOR_RERANK_POLICY:-all}
+      EMBEDDING_MAX_WORKERS: ${EMBEDDING_MAX_WORKERS:-4}
+      EMBEDDING_COALESCE_WINDOW_MS: ${EMBEDDING_COALESCE_WINDOW_MS:-8}
+      EMBEDDING_COALESCE_MAX_BATCH: ${EMBEDDING_COALESCE_MAX_BATCH:-16}
+      EMBEDDING_PRIMING_TIMEOUT_MS: ${EMBEDDING_PRIMING_TIMEOUT_MS:-}
+      QDRANT_TIMEOUT: ${BYRAG_MEM_QDRANT_TIMEOUT:-2.4}
+      QDRANT_WRITE_TIMEOUT: ${BYRAG_MEM_QDRANT_WRITE_TIMEOUT:-30}
+      EMBEDDING_QUERY_TIMEOUT: ${BYRAG_MEM_EMBEDDING_QUERY_TIMEOUT:-2.4}
+      EMBEDDING_WRITE_TIMEOUT: ${BYRAG_MEM_EMBEDDING_WRITE_TIMEOUT:-45}
+      RERANK_TIMEOUT: ${BYRAG_MEM_RERANK_TIMEOUT:-15}
+    volumes:
+      - byrag_mem_data:/data/mem_workspaces
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${BYRAG_MEM_HOST_PORT:-8010}:8010"
+    depends_on:
+      qdrant:
+        condition: service_healthy
+        required: false
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8010/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  # -------------------------------------------------------------------------
+  # AMF (profile: amf) — unified gateway (profile=byrag -> byrag-mem) + distill worker
+  # -------------------------------------------------------------------------
+  amf-gateway:
+    profiles: ["amf"]
+    build: *amf-build
+    image: *amf-image
+    restart: unless-stopped
+    logging: *common-logging
+    command: ["serve", "--host", "0.0.0.0", "--port", "8080", "--profile", "byrag"]
+    environment:
+      AMF_HOST: 0.0.0.0
+      AMF_PORT: "8080"
+      AMF_PROFILE: byrag
+      AGENT_MEMORY_BACKEND: byrag_http
+      AGENT_MEMORY_BYRAG_BASE_URL: ${BYRAG_MEM_URL:-http://byrag-mem:8010}
+      AGENT_MEMORY_BYRAG_SERVICE_KEY: ${MEMORY_SERVICE_API_KEY:?Set MEMORY_SERVICE_API_KEY}
+      AGENT_MEMORY_BYRAG_TIMEOUT_MS: ${AGENT_MEMORY_BYRAG_TIMEOUT_MS:-7500}
+      AGENT_MEMORY_BYRAG_RETRIEVE_TIMEOUT_MS: ${AGENT_MEMORY_BYRAG_RETRIEVE_TIMEOUT_MS:-2700}
+      AGENT_MEMORY_BYRAG_FAIL_OPEN_SEARCH: ${AGENT_MEMORY_BYRAG_FAIL_OPEN_SEARCH:-false}
+      AGENT_MEMORY_BYRAG_FAIL_OPEN_READ: ${AGENT_MEMORY_BYRAG_FAIL_OPEN_READ:-false}
+      AGENT_MEMORY_VECTOR_ENABLED: "0"
+      AGENT_MEMORY_GRAPH_ENABLED: "0"
+      CONTEXT_PLANNER_ENABLED: ${CONTEXT_PLANNER_ENABLED:-0}
+      MEMORY_SERVICE_API_KEY: ${MEMORY_SERVICE_API_KEY:?Set MEMORY_SERVICE_API_KEY}
+      AGENT_MEMORY_SERVICE_API_KEY: ${MEMORY_SERVICE_API_KEY}
+      AMF_AUTH_MODE: ${AMF_AUTH_MODE:-unified}
+      APP_ENV: ${APP_ENV:-production}
+      AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:?Set AUTH_JWT_SECRET}
+      AUTH_JWT_ALG: HS256
+      AUTH_JWT_AUDIENCE: portal
+      AUTH_REFRESH_TOKEN_HASH_SECRET: ${AUTH_REFRESH_TOKEN_HASH_SECRET:?Set AUTH_REFRESH_TOKEN_HASH_SECRET}
+      PORTAL_SECRETS_KEY: ${PORTAL_SECRETS_KEY:?Set PORTAL_SECRETS_KEY}
+      AMF_BOOTSTRAP_ADMIN_USERNAME: ${AMF_BOOTSTRAP_ADMIN_USERNAME:-admin}
+      AMF_BOOTSTRAP_ADMIN_PASSWORD: ${AMF_BOOTSTRAP_ADMIN_PASSWORD:-AdminPass123!}
+      AMF_BOOTSTRAP_ADMIN_TENANT: ${AMF_BOOTSTRAP_ADMIN_TENANT:-admin}
+      AMF_RUNTIME_DIR: /app/.runtime
+      PORTAL_AUTH_DB: /app/.runtime/portal_auth.db
+      PORTAL_CONFIG_PATH: /app/.runtime/portal_config.json
+      USAGE_DB: /app/.runtime/usage.db
+      AMF_GATEWAY_UPSTREAM: ${AMF_GATEWAY_UPSTREAM:-}
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_DB: ${DISTILL_REDIS_DB:-3}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      MEMORY_DISTILL_ENABLED: "1"
+      MEMORY_DISTILL_QUEUE_KEY: ${MEMORY_DISTILL_QUEUE_KEY:-am:distill:queue}
+      LLM_PROVIDER: ${AGENT_LLM_PROVIDER:-openai-like}
+      OPENAI_BASE_URL: ${LLM_BASE_URL:-}
+      OPENAI_API_KEY: ${LLM_API_KEY:-}
+      OPENAI_MODEL: ${LLM_MODEL:-}
+      AGENT_LLM_TIMEOUT_S: ${AGENT_LLM_TIMEOUT_S:-1200}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - amf_gateway_runtime:/app/.runtime
+      - amf_gateway_logs:/app/logs
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${AMF_GATEWAY_HOST_PORT:-8080}:8080"
+    # `/health` (NOT `/healthz`, which in AMF checks redis/neo4j/embedding deps and returns 503 if infra absent).
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 20s
+
+  amf-distill-worker:
+    profiles: ["amf"]
+    build: *amf-build
+    image: *amf-image
+    restart: unless-stopped
+    logging: *common-logging
+    command: ["distill_worker"]
+    environment:
+      AMF_CONTAINER_ROLE: distill_worker
+      MEMORY_DISTILL_ENABLED: "1"
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_DB: ${DISTILL_REDIS_DB:-3}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      MEMORY_DISTILL_QUEUE_KEY: ${MEMORY_DISTILL_QUEUE_KEY:-am:distill:queue}
+      MEMORY_SERVICE_URL: ${AMF_INTERNAL_URL:-http://amf-gateway:8080}
+      MEMORY_DISTILL_SERVICE_URL: ${AMF_INTERNAL_URL:-http://amf-gateway:8080}
+      MEMORY_SERVICE_API_KEY: ${MEMORY_SERVICE_API_KEY:?Set MEMORY_SERVICE_API_KEY}
+      AGENT_MEMORY_SERVICE_API_KEY: ${MEMORY_SERVICE_API_KEY}
+      MEMORY_DISTILL_PROVIDER: ${MEMORY_DISTILL_PROVIDER:-openai-like}
+      MEMORY_DISTILL_OPENAI_API_STYLE: ${MEMORY_DISTILL_OPENAI_API_STYLE:-chat}
+      MEMORY_DISTILL_OPENAI_BASE_URL: ${LLM_BASE_URL:-}
+      MEMORY_DISTILL_OPENAI_API_KEY: ${LLM_API_KEY:-}
+      MEMORY_DISTILL_MODEL: ${LLM_MODEL:-}
+      MEMORY_DISTILL_TIMEOUT_S: ${MEMORY_DISTILL_TIMEOUT_S:-120}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      disable: true
+    depends_on:
+      amf-gateway:
+        condition: service_healthy
+        required: false
+
+volumes:
+  redis_data:
+  qdrant_data:
+  neo4j_data:
+  byrag_shared_data:
+  byrag_mem_data:
+  amf_gateway_runtime:
+  amf_gateway_logs:
