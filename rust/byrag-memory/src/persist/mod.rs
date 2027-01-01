@@ -7,8 +7,10 @@
 //!   **not** re-read: the new entry's row is built from the plan and the cached
 //!   line/byte counts are advanced. Only when the cache is unknown or stale
 //!   (external edit, first append) is the file read once and fully re-indexed.
-//! * `ReplaceInFile` — the superseded entry is dropped from the index (by id, from
-//!   the index, not by re-parsing), the file is compacted, and the new row inserted.
+//! * `ReplaceInFile` — for a new key, the new row is inserted after a plain
+//!   append. For an existing key the file is compacted (removing the old entry)
+//!   and the new entry appended; because compaction shifts the line numbers of
+//!   every remaining entry, the path's index rows are rebuilt from disk.
 //! * `OverwriteFile` — the file is replaced atomically and its index rows replaced.
 //!
 //! Compaction (`delete_by_path`) and full rebuilds re-read the affected file(s).
@@ -180,8 +182,9 @@ pub fn persist_entry(
                 .map_err(ApiError::from)?;
 
             // A new key has nothing to compact: a plain append that keeps the
-            // cached line count and adds one row. Only a replaced key rewrites
-            // the file, and then the cached line count is not reused.
+            // cached line count and adds one row. A replaced key rewrites the
+            // file, shifting every remaining entry's line numbers, so the whole
+            // path must be re-indexed from disk afterwards.
             let (resync, appended) = if superseded.is_empty() {
                 let cached = state
                     .index
@@ -196,16 +199,23 @@ pub fn persist_entry(
             } else {
                 storage::compact_entries(&absolute, &superseded)?;
                 let appended = storage::append_entry(&absolute, &entry_text, None)?;
-                (false, appended.appended().clone())
+                (true, appended.appended().clone())
             };
-            let line_start = appended.line_start;
+            let mut line_start = appended.line_start;
             if resync {
-                // Cache miss (first write to this file, or an external edit):
-                // rebuild this file's rows from disk.
-                let rows = resync_rows(&plan.path, &absolute)?;
+                // Compaction or cache miss (first write, or an external edit):
+                // rebuild this file's rows from disk so every line number
+                // matches the rewritten file.
+                let synced = resync_rows(&plan.path, &absolute)?;
+                if let Some(new_row) = synced
+                    .iter()
+                    .find(|existing| existing.entry_id == prepared.entry_id)
+                {
+                    line_start = new_row.line;
+                }
                 state
                     .index
-                    .replace_path(&plan.path, &rows)
+                    .replace_path(&plan.path, &synced)
                     .map_err(ApiError::from)?;
             } else {
                 state

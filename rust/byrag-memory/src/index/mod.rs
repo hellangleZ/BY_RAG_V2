@@ -191,6 +191,7 @@ pub struct WorkspaceIndex {
     db_path: PathBuf,
     writer: Mutex<Connection>,
     readers: Mutex<Vec<Connection>>,
+    max_readers: usize,
     reader_permits: Arc<tokio::sync::Semaphore>,
 }
 
@@ -220,6 +221,7 @@ impl WorkspaceIndex {
             db_path,
             writer: Mutex::new(writer),
             readers: Mutex::new(Vec::with_capacity(pool_size)),
+            max_readers: pool_size,
             reader_permits: Arc::new(tokio::sync::Semaphore::new(pool_size)),
         })
     }
@@ -254,10 +256,15 @@ impl WorkspaceIndex {
             None => open_connection(&self.db_path)?,
         };
         let result = f(&connection);
-        self.readers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(connection);
+        {
+            let mut pool = self
+                .readers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if pool.len() < self.max_readers {
+                pool.push(connection);
+            }
+        }
         result
     }
 

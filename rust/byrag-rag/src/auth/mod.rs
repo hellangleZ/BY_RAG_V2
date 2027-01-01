@@ -139,6 +139,21 @@ fn open_connection(path: &Path, create: bool) -> rusqlite::Result<Connection> {
     Ok(connection)
 }
 
+/// Open a read-only pooled connection: WAL snapshot reads never block the writer,
+/// `query_only` prevents accidental writes, and `busy_timeout` absorbs brief
+/// checkpoint locks.
+fn open_reader_connection(path: &Path) -> rusqlite::Result<Connection> {
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    connection.pragma_update(None, "journal_mode", "WAL")?;
+    connection.pragma_update(None, "busy_timeout", 5_000)?;
+    connection.pragma_update(None, "foreign_keys", "ON")?;
+    connection.pragma_update(None, "query_only", "ON")?;
+    Ok(connection)
+}
+
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS tenants (
   id         TEXT PRIMARY KEY,
@@ -157,10 +172,15 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE INDEX IF NOT EXISTS idx_users_tenant_id ON users(tenant_id);
 "#;
 
+/// Maximum idle reader connections kept for read-only auth lookups.
+const MAX_READER_CONNECTIONS: usize = 8;
+
 /// The tenant/user store and token authority.
 pub struct AuthStore {
     config: AuthConfig,
     connection: Mutex<Connection>,
+    readers: Mutex<Vec<Connection>>,
+    max_readers: usize,
     encoding_key: EncodingKey,
     decoding_key: DecodingKey,
 }
@@ -193,6 +213,8 @@ impl AuthStore {
         Ok(Self {
             config,
             connection: Mutex::new(connection),
+            readers: Mutex::new(Vec::new()),
+            max_readers: MAX_READER_CONNECTIONS,
             encoding_key,
             decoding_key,
         })
@@ -217,6 +239,38 @@ impl AuthStore {
             .lock()
             .map_err(|_| ApiError::internal("auth database", "poisoned"))?;
         f(&guard)
+    }
+
+    /// Run a read-only query on a pooled reader connection.
+    ///
+    /// The pool mutex is held only for `pop()` / `push()`, never across SQL, so
+    /// concurrent `authenticate` / `user_public` calls execute in parallel on
+    /// separate SQLite connections in WAL mode.
+    pub(crate) fn with_reader<T, F>(&self, f: F) -> ApiResult<T>
+    where
+        F: FnOnce(&Connection) -> ApiResult<T>,
+    {
+        let pooled = self
+            .readers
+            .lock()
+            .map_err(|_| ApiError::internal("auth database", "reader pool poisoned"))?
+            .pop();
+        let connection = match pooled {
+            Some(connection) => connection,
+            None => open_reader_connection(&self.config.db_path)
+                .map_err(|err| ApiError::internal("open auth reader", err))?,
+        };
+        let result = f(&connection);
+        {
+            let mut pool = self
+                .readers
+                .lock()
+                .map_err(|_| ApiError::internal("auth database", "reader pool poisoned"))?;
+            if pool.len() < self.max_readers {
+                pool.push(connection);
+            }
+        }
+        result
     }
 
     /// Create a tenant. Returns its id.
@@ -379,7 +433,7 @@ impl AuthStore {
     }
 
     fn find_user(&self, username: &str) -> ApiResult<Option<UserRow>> {
-        self.with_connection(|connection| {
+        self.with_reader(|connection| {
             connection
                 .query_row(
                     "SELECT id, username, hashed_password, tenant_id, is_active FROM users WHERE username = ?1",
@@ -417,7 +471,7 @@ impl AuthStore {
 
     /// Number of tenants (used for diagnostics).
     pub fn tenant_count(&self) -> ApiResult<i64> {
-        self.with_connection(|connection| {
+        self.with_reader(|connection| {
             connection
                 .query_row("SELECT COUNT(*) FROM tenants", [], |row| row.get(0))
                 .map_err(|err| ApiError::internal("count tenants", err))
@@ -602,5 +656,91 @@ mod tests {
         assert_eq!(bearer_token("Bearer"), None);
         assert_eq!(bearer_token("Bearer  "), None);
         assert_eq!(bearer_token(""), None);
+    }
+
+    #[test]
+    fn concurrent_authenticate_uses_pool_and_sees_deactivation_immediately() {
+        let (dir, store) = store();
+        let db_path = dir.path().join("auth.db");
+        store.register("alice", "Passw0rd", Some("Acme")).unwrap();
+        let token = store.issue_token("alice", "ignored-claim-tenant").unwrap();
+
+        // Populate the reader pool deterministically: hold 8 reader connections
+        // checked out simultaneously until all 8 threads reach a barrier, which
+        // forces 8 distinct connections out of the pool regardless of core count.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let barrier = std::sync::Arc::clone(&barrier);
+                let store = &store;
+                scope.spawn(move || {
+                    store
+                        .with_reader(|conn| {
+                            let count: i64 = conn
+                                .query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))
+                                .map_err(|err| ApiError::internal("count", err))?;
+                            assert_eq!(count, 1);
+                            barrier.wait();
+                            Ok(())
+                        })
+                        .unwrap();
+                });
+            }
+        });
+        {
+            let pooled = store.readers.lock().unwrap().len();
+            assert_eq!(pooled, 8, "all 8 concurrent readers retained distinct pooled connections");
+        }
+
+        // Now hammer `authenticate` from 8 threads sharing those pooled readers.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let barrier = std::sync::Arc::clone(&barrier);
+                let token = &token;
+                let store = &store;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..50 {
+                        let principal = store.authenticate(token).expect("authenticate");
+                        assert_eq!(principal.username, "alice");
+                    }
+                });
+            }
+        });
+        assert!(store.readers.lock().unwrap().len() <= MAX_READER_CONNECTIONS);
+
+        // Deactivate from a separate connection (as an external admin would) and
+        // verify the next authenticate on a reused pooled reader sees it immediately.
+        let external = Connection::open(&db_path).unwrap();
+        external
+            .execute("UPDATE users SET is_active = 0 WHERE username = 'alice'", [])
+            .unwrap();
+        assert!(matches!(
+            store.authenticate(&token),
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(
+            !store.user_public("alice").unwrap().is_active,
+            "user_public must also bypass any stale cache"
+        );
+
+        // Concurrent write lock acquisition while readers run never deadlocks.
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let token = &token;
+                scope.spawn(|| {
+                    for _ in 0..20 {
+                        let _ = store.authenticate(token);
+                    }
+                });
+            }
+            scope.spawn(|| {
+                for _ in 0..10 {
+                    store.tenant_count().unwrap();
+                }
+            });
+        });
+        assert_eq!(store.tenant_count().unwrap(), 1);
     }
 }

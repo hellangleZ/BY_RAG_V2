@@ -8,7 +8,7 @@
 //!   lazily with short connect/response timeouts and a failure cooldown so a Redis
 //!   outage never hangs or fails a query (fail-open to L1).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -82,9 +82,20 @@ pub(crate) struct RedisLink {
     inner: std::sync::Arc<RedisLinkInner>,
 }
 
+/// Maximum idle multiplexed connections retained in a [`RedisLink`] pool.
+const REDIS_MAX_IDLE_CONNECTIONS: usize = 8;
+
 struct RedisLinkInner {
     client: Client,
-    connection: tokio::sync::Mutex<Option<MultiplexedConnection>>,
+    /// Idle multiplexed connections available for exclusive checkout.
+    ///
+    /// The `Mutex` is held ONLY for `Vec::pop()` / `Vec::push()` (pure memory
+    /// ops, microseconds) and NEVER across `.query_async().await` or TCP
+    /// connect. Exclusive checkout means concurrent commands use distinct
+    /// sockets (so a slow command never head-of-line blocks other commands),
+    /// and dropping a timed-out handle closes its socket cleanly instead of
+    /// leaving a late reply to be matched to an unrelated future command.
+    idle: Mutex<Vec<MultiplexedConnection>>,
     last_failure: Mutex<Option<Instant>>,
     failures: Mutex<u32>,
     cooldown_base: f64,
@@ -118,7 +129,7 @@ impl RedisLink {
         Some(Self {
             inner: std::sync::Arc::new(RedisLinkInner {
                 client,
-                connection: tokio::sync::Mutex::new(None),
+                idle: Mutex::new(Vec::with_capacity(REDIS_MAX_IDLE_CONNECTIONS)),
                 last_failure: Mutex::new(None),
                 failures: Mutex::new(0),
                 cooldown_base,
@@ -210,7 +221,24 @@ impl RedisLink {
         }
     }
 
-    /// Run a command on the shared multiplexed connection with an overall timeout.
+    /// Check out an idle multiplexed connection (or open a fresh one outside any
+    /// lock when none are idle).
+    async fn checkout(&self) -> Result<MultiplexedConnection, redis::RedisError> {
+        if let Some(conn) = lock(&self.inner.idle).pop() {
+            return Ok(conn);
+        }
+        self.new_connection(self.inner.response_timeout).await
+    }
+
+    /// Return a healthy connection to the bounded idle pool.
+    fn checkin(&self, conn: MultiplexedConnection) {
+        let mut idle = lock(&self.inner.idle);
+        if idle.len() < REDIS_MAX_IDLE_CONNECTIONS {
+            idle.push(conn);
+        }
+    }
+
+    /// Run a command on a pooled multiplexed connection with an overall timeout.
     pub(crate) async fn query_timeout(
         &self,
         cmd: &redis::Cmd,
@@ -222,19 +250,17 @@ impl RedisLink {
                 "Redis temporarily unavailable (cooldown)",
             ));
         }
-        let mut guard = self.inner.connection.lock().await;
-        if guard.is_none() {
-            let conn = self.new_connection(self.inner.response_timeout).await?;
-            *guard = Some(conn);
-        }
-        let mut conn = guard.as_mut().expect("just inserted").clone();
+        let mut conn = self.checkout().await?;
         match tokio::time::timeout(wait, cmd.query_async::<redis::Value>(&mut conn)).await {
             Ok(Ok(value)) => {
                 self.clear_failure();
+                self.checkin(conn);
                 Ok(value)
             }
             Err(_) => {
-                *guard = None;
+                // Drop our exclusive handle so the driver task and socket close,
+                // guaranteeing a late reply can never desync another caller.
+                drop(conn);
                 self.record_failure();
                 Err(io_err(
                     std::io::ErrorKind::TimedOut,
@@ -243,7 +269,9 @@ impl RedisLink {
             }
             Ok(Err(err)) => {
                 if err.is_connection_dropped() || (err.is_io_error() && !err.is_timeout()) {
-                    *guard = None;
+                    drop(conn);
+                } else {
+                    self.checkin(conn);
                 }
                 if err.is_connection_refusal() {
                     self.record_failure();
@@ -280,13 +308,18 @@ pub(crate) fn redis_string(value: &redis::Value) -> Option<String> {
 struct LruEntry {
     expires_at: Option<Instant>,
     value: Value,
+    seq: u64,
 }
 
 /// Bounded LRU map with per-entry TTL and hit/miss counters (port of `_L1Cache`).
+///
+/// Recency order is indexed by a monotonic sequence number in a `BTreeMap`, so
+/// touch and eviction are `O(log N)` (never `VecDeque::retain` `O(N)` scans).
 struct L1Store {
     max_size: usize,
     store: HashMap<String, LruEntry>,
-    order: VecDeque<String>,
+    order: BTreeMap<u64, String>,
+    next_seq: u64,
     hits: u64,
     misses: u64,
 }
@@ -296,15 +329,24 @@ impl L1Store {
         Self {
             max_size: max_size.max(1),
             store: HashMap::new(),
-            order: VecDeque::new(),
+            order: BTreeMap::new(),
+            next_seq: 0,
             hits: 0,
             misses: 0,
         }
     }
 
     fn touch(&mut self, key: &str) {
-        self.order.retain(|existing| existing != key);
-        self.order.push_back(key.to_string());
+        let Some(old_seq) = self.store.get(key).map(|entry| entry.seq) else {
+            return;
+        };
+        self.order.remove(&old_seq);
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        if let Some(entry) = self.store.get_mut(key) {
+            entry.seq = seq;
+        }
+        self.order.insert(seq, key.to_string());
     }
 
     fn get(&mut self, key: &str) -> Option<Value> {
@@ -313,7 +355,6 @@ impl L1Store {
             .get(key)
             .is_some_and(|entry| entry.expires_at.is_some_and(|at| Instant::now() > at));
         if expired {
-            self.store.remove(key);
             self.touch_remove(key);
         }
         match self.store.get(key) {
@@ -331,7 +372,9 @@ impl L1Store {
     }
 
     fn touch_remove(&mut self, key: &str) {
-        self.order.retain(|existing| existing != key);
+        if let Some(removed) = self.store.remove(key) {
+            self.order.remove(&removed.seq);
+        }
     }
 
     fn set(&mut self, key: &str, value: Value, ttl: Duration) {
@@ -340,11 +383,18 @@ impl L1Store {
         } else {
             Some(Instant::now() + ttl)
         };
-        self.store
-            .insert(key.to_string(), LruEntry { expires_at, value });
+        let seq = self.store.get(key).map_or(0, |entry| entry.seq);
+        self.store.insert(
+            key.to_string(),
+            LruEntry {
+                expires_at,
+                value,
+                seq,
+            },
+        );
         self.touch(key);
         while self.store.len() > self.max_size {
-            if let Some(oldest) = self.order.pop_front() {
+            if let Some((_, oldest)) = self.order.pop_first() {
                 self.store.remove(&oldest);
             } else {
                 break;
@@ -355,7 +405,7 @@ impl L1Store {
     fn invalidate_where(&mut self, keep: impl Fn(&str) -> bool) {
         self.store.retain(|key, _| keep(key));
         let live = &self.store;
-        self.order.retain(|key| live.contains_key(key));
+        self.order.retain(|_, key| live.contains_key(key));
     }
 
     fn stats(&self) -> Value {
@@ -853,5 +903,192 @@ mod tests {
         assert_eq!(versions.bump_async("t1").await, 2);
         assert_eq!(versions.get_async("t1").await, 2);
         assert_eq!(versions.get("t2"), 0);
+    }
+
+    #[test]
+    fn lru_overwrite_invalidate_and_expiry_keep_order_consistent() {
+        let mut lru = L1Store::new(3);
+        lru.set("a", json!(1), Duration::from_secs(60));
+        lru.set("b", json!(2), Duration::from_secs(60));
+        lru.set("c", json!(3), Duration::from_secs(60));
+        // Overwriting an existing key must not leave a stale entry in `order`
+        // that could evict it prematurely.
+        lru.set("a", json!(10), Duration::from_secs(60));
+        lru.set("d", json!(4), Duration::from_secs(60));
+        assert_eq!(lru.get("b"), None, "b is oldest after a was overwritten");
+        assert_eq!(lru.get("a"), Some(json!(10)));
+        assert_eq!(lru.store.len(), lru.order.len());
+
+        lru.invalidate_where(|k| k != "a");
+        assert!(!lru.store.contains_key("a"));
+        assert!(lru.order.values().all(|k| lru.store.contains_key(k)));
+
+        // Zero TTL means non-expiring.
+        lru.set("persist", json!(99), Duration::ZERO);
+        assert_eq!(lru.get("persist"), Some(json!(99)));
+    }
+
+    async fn read_resp_command(
+        reader: &mut tokio::io::BufReader<tokio::net::TcpStream>,
+    ) -> Option<Vec<String>> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+        let mut header = String::new();
+        if reader.read_line(&mut header).await.ok()? == 0 {
+            return None;
+        }
+        let count: usize = header.trim().strip_prefix('*')?.parse().ok()?;
+        let mut parts = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut len_line = String::new();
+            reader.read_line(&mut len_line).await.ok()?;
+            let len: usize = len_line.trim().strip_prefix('$')?.parse().ok()?;
+            let mut buf = vec![0u8; len + 2];
+            reader.read_exact(&mut buf).await.ok()?;
+            parts.push(String::from_utf8_lossy(&buf[..len]).into_owned());
+        }
+        Some(parts)
+    }
+
+    async fn spawn_delay_redis() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncWriteExt, BufReader};
+                    let mut reader = BufReader::new(stream);
+                    while let Some(parts) = read_resp_command(&mut reader).await {
+                        let cmd = parts.first().map(|s| s.to_ascii_uppercase()).unwrap_or_default();
+                        let reply = match cmd.as_str() {
+                            "PING" => b"+PONG\r\n".to_vec(),
+                            "SETEX" => b"+OK\r\n".to_vec(),
+                            "GET" => {
+                                let key = parts.get(1).cloned().unwrap_or_default();
+                                if key == "slow" {
+                                    tokio::time::sleep(Duration::from_millis(550)).await;
+                                }
+                                let payload = format!("value-of-{key}");
+                                format!("${}\r\n{payload}\r\n", payload.len()).into_bytes()
+                            }
+                            _ => b"$-1\r\n".to_vec(),
+                        };
+                        if reader.get_mut().write_all(&reply).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (format!("redis://{addr}/0"), handle)
+    }
+
+    #[tokio::test]
+    async fn redis_link_query_timeout_runs_concurrently_without_global_mutex() {
+        let (url, server) = spawn_delay_redis().await;
+        let link = RedisLink::new(
+            &url,
+            Duration::from_millis(50),
+            Duration::from_millis(800),
+            Duration::from_millis(1500),
+        )
+        .unwrap();
+
+        // Command A delays 550ms on the server. Commands B and C start once A is
+        // already in flight on the shared RedisLink via `query_timeout`.
+        let slow_link = link.clone();
+        let slow = tokio::spawn(async move {
+            let start = Instant::now();
+            let out = slow_link
+                .query_timeout(redis::cmd("GET").arg("slow"), Duration::from_millis(1500))
+                .await;
+            (start.elapsed(), out)
+        });
+
+        // Give A enough time to establish its connection and be dispatched.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let bc_start = Instant::now();
+        let b_link = link.clone();
+        let c_link = link.clone();
+        let cmd_b = redis::cmd("GET").arg("fastB").clone();
+        let cmd_c = redis::cmd("GET").arg("fastC").clone();
+        let (b, c) = tokio::join!(
+            b_link.query_timeout(&cmd_b, Duration::from_millis(1500)),
+            c_link.query_timeout(&cmd_c, Duration::from_millis(1500)),
+        );
+        let bc_elapsed = bc_start.elapsed();
+
+        assert_eq!(redis_string(&b.unwrap()).as_deref(), Some("value-of-fastB"));
+        assert_eq!(redis_string(&c.unwrap()).as_deref(), Some("value-of-fastC"));
+        assert!(
+            bc_elapsed < Duration::from_millis(200),
+            "B and C must not queue behind A on a global mutex: took {bc_elapsed:?}"
+        );
+
+        let (slow_elapsed, slow_res) = slow.await.unwrap();
+        assert!(slow_res.is_ok());
+        assert!(slow_elapsed >= Duration::from_millis(500));
+
+        // Pooled connections remain reusable after concurrent pipelining.
+        assert!(link.ping().await);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn redis_link_timeout_drops_socket_without_desyncing_later_queries() {
+        let (url, server) = spawn_delay_redis().await;
+        let link = RedisLink::new(
+            &url,
+            Duration::from_millis(50),
+            Duration::from_millis(800),
+            Duration::from_millis(1500),
+        )
+        .unwrap();
+
+        // Trigger a 100ms timeout on the 550ms slow key.
+        let err = link
+            .query_timeout(redis::cmd("GET").arg("slow"), Duration::from_millis(100))
+            .await
+            .expect_err("slow command must time out");
+        assert!(err.is_timeout() || err.is_io_error(), "{err}");
+        // Timeout records a failure (cooldown active until cleared or expiry).
+        assert!(link.in_cooldown());
+
+        // Once the failure window is cleared (e.g. another worker succeeded), the
+        // next command gets its OWN fresh socket and the exact reply — never the
+        // stale `"value-of-slow"` reply from the timed-out command.
+        link.clear_failure();
+        assert!(!link.in_cooldown());
+        let fresh = link
+            .query_timeout(redis::cmd("GET").arg("fresh"), Duration::from_millis(1500))
+            .await
+            .expect("fresh query succeeds");
+        assert_eq!(redis_string(&fresh).as_deref(), Some("value-of-fresh"));
+
+        // Also leave the timed-out slow command running concurrently while
+        // issuing new commands on other pooled connections: replies never cross.
+        link.clear_failure();
+        let slow_link = link.clone();
+        let bg = tokio::spawn(async move {
+            let _ = slow_link
+                .query_timeout(redis::cmd("GET").arg("slow"), Duration::from_millis(800))
+                .await;
+        });
+        for i in 0..5 {
+            let key = format!("after-{i}");
+            let v = link
+                .query_timeout(redis::cmd("GET").arg(&key), Duration::from_millis(1500))
+                .await
+                .unwrap();
+            assert_eq!(
+                redis_string(&v).as_deref(),
+                Some(format!("value-of-{key}").as_str())
+            );
+        }
+        bg.await.unwrap();
+        server.abort();
     }
 }
