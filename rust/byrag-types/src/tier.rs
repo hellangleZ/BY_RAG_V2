@@ -91,7 +91,9 @@ wire_enum! {
         Wm => "wm",
         /// Semantic facts (shared, append to the daily file).
         Semantic => "semantic",
-        /// Knowledge-graph relations (shared, append to the daily relations file).
+        /// Relation triples — shared text memory appended to the daily relations
+        /// file (`subject -[relation]-> obj`); lexical/vector recall only, not a
+        /// graph database (no traversal).
         Graph => "graph",
     }
 }
