@@ -11,7 +11,8 @@ and `byrag-worker`).
 > - **`byrag-mem` / `byrag-mcp`** (in `rust/byrag-memory` and `rust/byrag-mcp`) are a
 >   **separate memory service** (AMF-compatible agent memory + MCP adapter). They are not
 >   part of `api.py`, do not replace it, and their service API key is **never** accepted as a
->   user JWT by `byrag-rag-server`.
+>   user JWT by `byrag-rag-server`. Their knowledge graph / triples are also separate from
+>   `byrag-rag`'s document knowledge graph in Neo4j.
 > - **Python files are retained in the repository** for reference and black-box parity tests.
 
 ---
@@ -20,14 +21,15 @@ and `byrag-worker`).
 
 | Python original | Rust binary | Default mode | Override / notes |
 | --- | --- | --- | --- |
-| `uvicorn api:app --host 0.0.0.0 --port 8000` | `byrag-rag-server` (`rust/byrag-rag/src/main.rs`) | Listens on `BYRAG_BIND` (fallback `0.0.0.0:{PORT}`, default `0.0.0.0:8000`). Local job pool (`JOB_BACKEND=local`), L1 in-memory cache unless `REDIS_URL` is set. | Also runs background bootstrap (`http_compat::bootstrap_background`) and best-effort Qdrant collection creation (`QDRANT_ENSURE_COLLECTIONS`, default enabled). Handles `SIGINT`/`SIGTERM` gracefully. |
-| `python worker.py` (requires `JOB_BACKEND=redis`, `REDIS_URL`) | `byrag-worker` (`rust/byrag-rag/src/bin/byrag-worker.rs` → `jobs::run_worker_from_env`) | Standalone Redis-queue worker loop (`BRPOP byrag:jobs:queue`, heartbeats at `byrag:workers:hb:<NODE_ID>`). | Requires `REDIS_URL`; pass `JOB_BACKEND=redis` explicitly (same as compose). Shares `TENANT_DATA_ROOT`, `AUTH_DB_PATH`, Qdrant and Neo4j settings with API nodes. |
+| `uvicorn api:app --host 0.0.0.0 --port 8000` | `byrag-rag-server` (`rust/byrag-rag/src/main.rs`) | Listens on `BYRAG_BIND` (fallback `0.0.0.0:{PORT}`, default `0.0.0.0:8000`). Local job pool (`JOB_BACKEND=local`), L1 in-memory cache unless `REDIS_URL` is set. | Runs best-effort Qdrant collection creation at startup (`QDRANT_ENSURE_COLLECTIONS`, default enabled) and background bootstrap (`http_compat::bootstrap_background`). Handles `SIGINT`/`SIGTERM` with graceful shutdown. |
+| `python worker.py` (requires `JOB_BACKEND=redis` or `REDIS_URL`) | `byrag-worker` (`rust/byrag-rag/src/bin/byrag-worker.rs` → `jobs::run_worker_from_env`) | Standalone Redis-queue worker loop (`BRPOP byrag:jobs:queue` with 3s timeout, heartbeats `SETEX byrag:workers:hb:<NODE_ID> 20` refreshed each loop). | Requires `JOB_BACKEND=redis` or non-empty `REDIS_URL` (and a reachable Redis, checked via `PING` at startup — otherwise exits non-zero immediately). Honors `SIGINT`/`SIGTERM` and exits cleanly with code 0. Shares `TENANT_DATA_ROOT`, `AUTH_DB_PATH`, Qdrant and Neo4j settings with API nodes. |
 
 Both binaries are built with:
 
 ```bash
-cargo build --release --locked -p byrag-rag --bins
-# Output paths (from .cargo/config.toml target-dir = "rust/target"):
+cargo build --release -p byrag-rag --bins
+# (or --locked for CI; .cargo/config.toml sets target-dir = "rust/target")
+# Output paths:
 #   rust/target/release/byrag-rag-server
 #   rust/target/release/byrag-worker
 ```
@@ -35,7 +37,8 @@ cargo build --release --locked -p byrag-rag --bins
 The Docker image (`Dockerfile.rust`) installs both into `/usr/local/bin/` and sets
 `CMD ["/usr/local/bin/byrag-rag-server"]` (no hard `ENTRYPOINT`), so:
 - default container start → API node (`byrag-rag-server`);
-- `command: ["/usr/local/bin/byrag-worker"]` (as in `docker-compose.rust.yml` `worker`) → worker node.
+- `command: ["/usr/local/bin/byrag-worker"]` (as in `docker-compose.rust.yml` `worker`) or
+  `docker run ... byrag-rust:latest /usr/local/bin/byrag-worker` → worker node.
 
 ---
 
@@ -52,85 +55,96 @@ Static assets are additionally served at `GET /static/{*path}` (matching FastAPI
   `BYRAG_ALLOW_ANON=1` (`true` also accepted), missing `Authorization` header maps to the
   `anonymous` principal (`tenant_id = "anonymous"`); a present-but-invalid token is still rejected (401).
 
-| # | Method | Path | Auth | Purpose (Python behavior) | Rust handler status | Rust handler / module |
+| # | Method | Path | Auth | Purpose (Python behavior & parity notes) | Rust handler status | Rust handler / module |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | GET | `/` | Public | Serve integrated Web Console (`static/index.html`); fallback plain text when missing | native Rust | `http_compat::public_compat_routes` → `static_web::serve_index` |
-| 2 | POST | `/api/auth/register` | Public (20/min) | Self-registration; always creates a **new** tenant (`tenant_id` in body ignored); returns `UserPublic` (201). Password ≥8 chars with upper, lower, digit. | native Rust | `http_compat::register_handler` |
-| 3 | POST | `/api/tenant/users` | JWT | Add a new user into the **caller's** tenant; returns `UserPublic` (201) | native Rust | `http_compat::add_tenant_user_handler` |
+| 1 | GET | `/` | Public | Serve Web Console `index.html` from `BYRAG_STATIC_DIR` (fallback plain text if missing); `/static/{*path}` serves `app.js`/`styles.css` with path-traversal & symlink-escape protection | native Rust | `static_web::serve_index` |
+| 2 | POST | `/api/auth/register` | Public (20/min per client IP) | Self-registration; always creates a **new** tenant (`tenant_name` optional, body `tenant_id` not used); returns `UserPublic` (**201**). Username 3..64 chars `[A-Za-z0-9_.@+-]`; password ≥8 chars with upper, lower, digit. Duplicate username returns **400** `"Username already exists."` checked **before** password strength. Non-JSON Content-Type → 415. | native Rust | `http_compat::register_handler` |
+| 3 | POST | `/api/tenant/users` | JWT | Add a new user into the **caller's** tenant; returns `UserPublic` (**201**); duplicate username → 400 `"Username already exists."` | native Rust | `http_compat::add_tenant_user_handler` |
 | 4 | GET | `/api/tenant/users` | JWT | List users of caller's tenant: `{tenant_id, tenant_name, users: [...]}` | native Rust | `http_compat::list_tenant_users_handler` |
-| 5 | POST | `/api/auth/token` | Public (30/min) | OAuth2 password login. Python: `application/x-www-form-urlencoded` (`username`, `password`); returns `{access_token, token_type: "bearer"}` | native Rust | `http_compat::token_handler` |
+| 5 | POST | `/api/auth/token` | Public (30/min per client IP) | OAuth2 password login (`application/x-www-form-urlencoded`: `username`, `password`); also accepts `application/json` `{"username", "password"}` (and no-Content-Type fallback). Returns `{access_token, token_type: "bearer"}`. Bad credentials → **401** `"Incorrect username or password"`. | native Rust | `http_compat::token_handler` |
 | 6 | GET | `/api/me` | JWT | Current user profile `{id, username, tenant_id, is_active}` | native Rust | `http::me` |
 | 7 | GET | `/api/health` | Public | Liveness check `{status: "ok", message, services: {...}}` | native Rust | `http::health` |
 | 8 | GET | `/metrics` | Public | Prometheus text exposition (`text/plain; version=0.0.4`) | native Rust | `http::prometheus_metrics` |
 | 9 | GET | `/api/metrics` | Public | JSON metrics snapshot | native Rust | `http::json_metrics` |
 | 10 | GET | `/api/consistency` | JWT | Per-tenant corpus/Qdrant consistency report (`HealthResponse` shape with `core_logic_report`) | native Rust | `http_compat::consistency_handler` (`consistency` module) |
 | 11 | GET | `/api/corpus/stats` | JWT | `{tenant_id, ready, files, file_count, total_chunks, total_questions, bm25_available, sample_questions}` | native Rust | `http::corpus_stats` |
-| 12 | GET | `/api/questions` | JWT | Suggested generated questions `?limit=` (default 20, range 1..200) → `{questions, total}` | native Rust | `http::questions` |
-| 13 | DELETE | `/api/corpus` | JWT | Clear caller tenant's vectors, lexical index, uploaded files & cached artifacts; bump corpus version | native Rust | `http_compat::clear_corpus_handler` |
-| 14 | POST | `/api/query` | JWT (60/min) | Hybrid Q&A JSON. Body `QueryRequest`: `question` (1..4000 chars), `use_bm25`, `use_graph`, `use_rerank`, `auto_route`, `check_groundedness`, `top_k` (1..20). Returns `answer`, `source_documents`, `related_questions`, `graph_context`, `graph_enhanced`, `routing_decision`, `groundedness`, `cache_hit`, `latency_ms` | native Rust | `http::query` → `pipeline::run_query` |
-| 15 | POST | `/api/query/stream` | JWT (60/min) | SSE streaming Q&A (`Content-Type: text/event-stream`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`). Events: `meta` (sources, graph/routing info) → `delta` (`{"content": ...}`) → `done` (`answer`, `latency_ms`, optional `groundedness`) or `error` (`detail`) | native Rust | `http::query_stream` → `stream::stream_query` |
-| 16 | POST | `/api/build` | JWT (15/min) | Synchronous document ingest. Python: multipart `files` (`.txt/.md/.pdf/.docx/.csv`), form `chunk_sizes` (default `"500"`), `use_bm25` (default `false`). Rust also accepts JSON `{documents: [{name, text}], chunk_sizes, generate_questions}` | native Rust | `ingest_pipeline::build_endpoint` |
-| 17 | POST | `/api/build-url` | JWT | SSRF-protected URL fetch & ingest. Body `{url, chunk_sizes: "1000", use_bm25: true, also_build_graph: false}` → `{status, detail}` | native Rust | `url_fetch::build_url_endpoint` |
-| 18 | POST | `/api/jobs/build` | JWT | Submit async corpus build (+ optional graph) job; multipart `files`, `chunk_sizes` (`"1000"`), `use_bm25` (`true`), `also_build_graph` (`false`). Returns **202** job record JSON | native Rust | `jobs::submit_build_endpoint` |
-| 19 | POST | `/api/jobs/graph-build` | JWT | Submit async ontology-guided graph extraction job (`{text, source, chunk_size}`). Returns **202** job record JSON | native Rust | `jobs::submit_graph_build_endpoint` |
-| 20 | GET | `/api/jobs` | JWT | List recent jobs for caller's tenant (`?limit=25`, 1..100) → `{jobs: [...]}` | native Rust | `jobs::list_jobs_endpoint` |
+| 12 | GET | `/api/questions` | JWT | Suggested generated questions `?limit=` (default 20, clamped 1..200) → `{questions, total}`; non-numeric `limit` → 422 | native Rust | `http::questions` |
+| 13 | DELETE | `/api/corpus` | JWT | Deletes caller tenant's data dir (SQLite `corpus.sqlite`, staged/uploads, `ontology.json`), best-effort tenant-scoped Qdrant point deletion, invalidates caches, bumps `corpus_version`. Returns `{status: "Corpus cleared successfully." \| "Corpus was already empty.", tenant_id, ...}`. Subsequent `/api/query` returns **400** missing files. | native Rust | `http_compat::clear_corpus_handler` → `consistency::clear_tenant_corpus` |
+| 14 | POST | `/api/query` | JWT (`RATE_LIMIT_QUERY_PER_MINUTE`, default 60/min per tenant) | Hybrid Q&A JSON. Body `QueryRequest` (`deny_unknown_fields`): `question` (1..4000 chars, non-blank), `use_bm25` (default false unless routed), `use_graph`, `use_rerank`, `auto_route` (default false), `check_groundedness`, `top_k` (1..20), `vectorizer_params` (supports `query_prefix`). Validation errors (`question` blank/too long, `top_k` out of range, unknown fields) → **422**. **Unbuilt tenant** (no `<TENANT_DATA_ROOT>/<tenant_id>/corpus.sqlite`, including after `DELETE /api/corpus`) → **400** `"Missing required files: corpus index. Please rebuild the database."`. **Built tenant with no matching documents** (and no graph context) → **200** `answer: "No relevant documents found for your query."`. Otherwise returns `answer`, `source_documents`, `related_questions`, `graph_context`, `graph_enhanced`, `routing_decision`, `groundedness`, `cache_hit`, `latency_ms`. | native Rust | `http::query` → `pipeline::run_query` |
+| 15 | POST | `/api/query/stream` | JWT (same query limiter) | SSE streaming Q&A (`Content-Type: text/event-stream`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`). Runs the same validation, rate limit and `ensure_corpus_ready` check **before** opening the SSE stream — invalid body/params → **422 JSON**, unbuilt tenant → **400 JSON** (not an SSE error frame). Stream events: `meta` (sources, graph/routing info) → `delta` (`{"content": ...}`) → `done` (`answer`, `latency_ms`, optional `groundedness`) or `error` (`detail`) for mid-stream LLM failures. | native Rust | `http::query_stream` → `stream::stream_query` |
+| 16 | POST | `/api/build` (alias `/api/build/upload`) | JWT (`RATE_LIMIT_BUILD_PER_MINUTE`, default 15/min per tenant) | Synchronous ingest. Requires `EMBEDDING_BASE_URL` and `QDRANT_URL` (else **503** `"Ingestion requires the embedding service and the vector store..."`). **Multipart** `files` (`.txt/.md/.pdf/.docx/.csv`, plus valid UTF-8 text files; `.exe/.zip/.png/...` → 422): form defaults `chunk_sizes="500"`, `use_bm25=false`, `generate_questions=true` (Python parity). Per-file limit `MAX_FILE_SIZE_MB` (default 30 MiB → **413**); duplicate filename within one multipart request → **422**; SHA-256 hash already in processed manifest (or repeated in same batch) → skipped, and if nothing new remains returns **200** `{"status": "No new documents to process.", "detail": {...}}`. Same filename with **different** content in a later upload → stored disambiguated as `<stem>_<hash8><ext>` and appended incrementally. Normal success → **200** `status: "Vector database built/updated successfully."` (partial errors → `"partial_success"`) and `detail` stats. **JSON `{documents: [{name, text}], chunk_sizes="1000", use_bm25=true, generate_questions=false}`** is the Rust-native extension (`/api/build` only, body cap 64 MiB): replace-by-name for changed content, skips identical re-uploads by hash. | native Rust | `ingest_pipeline::build_endpoint` |
+| 17 | POST | `/api/build-url` | JWT (build limiter) | SSRF-protected URL fetch & ingest. Body `{url, chunk_sizes: "1000", use_bm25: true, also_build_graph: false}`. Only `http`/`https` public IPs allowed; private, loopback, link-local (`169.254.169.254`), multicast, unspecified addresses and non-http(s) schemes are rejected (**400**), redirects are manually validated hop-by-hop (max redirects enforced) and re-checked after redirect. Requires `EMBEDDING_BASE_URL` and `QDRANT_URL` (**503** if missing). Fetch failure → 400 `"Failed to fetch or parse URL"`; parse/validation errors sanitized. | native Rust | `url_fetch::build_url_endpoint` |
+| 18 | POST | `/api/jobs/build` | JWT | Submit async corpus build (+ optional graph) job; `multipart/form-data` `files` required (other Content-Type → 415), form `chunk_sizes` (`"1000"`), `use_bm25` (`true`), `generate_questions` (`true`), `also_build_graph` (`false`). Bad `chunk_sizes` or unsupported file → **422**; missing embedding/Qdrant → **503**. Stages files under `<TENANT_DATA_ROOT>/<tenant_id>/.job_staging/job_<id>/`. Returns **202** job record JSON. | native Rust | `jobs::submit_build_endpoint` |
+| 19 | POST | `/api/jobs/graph-build` | JWT | Submit async ontology-guided graph extraction job (JSON `{text, source, chunk_size}`); returns **202** job record JSON. Requires LLM for execution (unconfigured graph → 503 at execution or fail status). | native Rust | `jobs::submit_graph_build_endpoint` |
+| 20 | GET | `/api/jobs` | JWT | List recent jobs for caller's tenant (`?limit=25`, integer 1..100 else **422**) → `{jobs: [...]}` | native Rust | `jobs::list_jobs_endpoint` |
 | 21 | GET | `/api/jobs/{job_id}` | JWT | Job detail/status/progress/result scoped to caller's tenant; **404** if not found or belongs to another tenant | native Rust | `jobs::get_job_endpoint` |
-| 22 | GET | `/api/cluster/status` | JWT | Runtime node info: `node_id`, `node_role`, `models` (llm/embedding/reranker/decision), `cache` stats, `corpus_version`, `job_queue_backend`, active `workers`, vector engine settings, `neo4j` reachability | native Rust | `http_compat::cluster_status_handler` |
-| 23 | GET | `/graph/ontology` | JWT | Active tenant Ontology schema JSON (`load_tenant_ontology`) | native Rust | `http_graph_extra::graph_routes` (Worker A) |
-| 24 | PUT | `/graph/ontology` | JWT | Validate & persist custom Ontology JSON (`422` on schema/constraint error) | native Rust | `http_graph_extra::graph_routes` (Worker A) |
-| 25 | GET | `/graph/ontology/presets` | JWT | List built-in presets → `{presets: [...]}` (`general`, `enterprise`, `literature`, `legal_finance`) | native Rust | `http_graph_extra::graph_routes` (Worker A) |
-| 26 | POST | `/graph/ontology/presets/{preset_name}` | JWT | Apply preset by name to caller's tenant (`400` on unknown preset) | native Rust | `http_graph_extra::graph_routes` (Worker A) |
-| 27 | POST | `/graph/ontology/suggest` | JWT | LLM proposes Ontology from `sample_text` (20..20000 chars) + `domain_hint` (preview, not saved) | native Rust | `http_graph_extra::graph_routes` (Worker A) |
-| 28 | GET | `/graph/ontology/audit` | JWT | Audit tenant's Neo4j graph against its active Ontology (`503` if Neo4j unavailable) | native Rust | `http_graph_extra::graph_routes` (Worker A) |
-| 29 | GET | `/graph/health` | JWT | TCP reachability probe of Neo4j (`{neo4j_available, uri, error}`) | native Rust | `http_graph_extra::graph_routes` (Worker A) |
-| 30 | POST | `/graph/build` | JWT | Build ontology-validated graph from JSON `{text, source: "unknown", chunk_size: 4000}` → `GraphBuildResponse` | native Rust | `http_graph_extra::graph_routes` (Worker A) |
-| 31 | POST | `/graph/build-file` | JWT | Upload `file` (txt/md/pdf/docx) + form `chunk_size` (100..50000, default 4000) to build graph | native Rust | `http_graph_extra::graph_routes` (Worker A) |
-| 32 | GET | `/graph/data` | JWT | Graph visualization payload (`?limit=120`, `source`, `entity_type`) + `color_map` from Ontology; graceful `neo4j_available: false` when offline | native Rust | `http_graph_extra::graph_routes` (Worker A) |
-| 33 | GET | `/graph/documents` | JWT | Distinct source documents ingested into caller's graph → `{neo4j_available, sources}` | native Rust | `http_graph_extra::graph_routes` (Worker A) |
-| 34 | DELETE | `/graph/documents/{source:path}` | JWT | Delete relations and orphan entities for `source` within caller's tenant (catch-all path segment) | native Rust | `http_graph_extra::graph_routes` (Worker A) |
-| 35 | DELETE | `/graph` | JWT | Clear all graph entities and relations for caller's `tenant_id` | native Rust | `http_graph_extra::graph_routes` (Worker A) |
-| 36 | GET | `/graph/dedup/candidates` | JWT | Duplicate entity candidate scan (`min_similarity` default 0.78 in 0.5..1.0, `max_results` default 50 in 1..200) | native Rust | `http_graph_extra::graph_routes` (Worker A) |
-| 37 | POST | `/graph/dedup/confirm` | JWT | LLM confirmation whether `entity1` and `entity2` (`DedupConfirmRequest`) are duplicates | native Rust | `http_graph_extra::graph_routes` (Worker A) |
-| 38 | POST | `/graph/dedup/merge` | JWT | Atomic tenant-scoped merge (`surviving_name`, `merged_name`, `merge_description`, `new_name`) → 404 on failure, 422 on invalid input | native Rust | `http_graph_extra::graph_routes` (Worker A) |
-| 39 | POST | `/graph/migrate-legacy` | JWT | Import legacy Graphiti `group_id` + `RELATES_TO` data (`{from_group_id}`) into tenant's Ontology | native Rust | `http_graph_extra::graph_routes` (Worker A) |
-| 40 | GET | `/graph/search` | JWT | Entity keyword search (`keyword` 1..200 chars required, `limit` default 20 in 1..200) → `{entities: [...]}` | native Rust | `http_graph_extra::graph_routes` (Worker A) |
-| 41 | GET | `/graph/entity/{name}/relations` | JWT | All relations of entity `name` within tenant → `{relations: [...]}` | native Rust | `http_graph_extra::graph_routes` (Worker A) |
-| 42 | GET | `/graph/path` | JWT | Shortest path (`from_entity`, `to_entity` required, `max_depth` default 4 in 1..6) → `{found, path}` | native Rust | `http_graph_extra::graph_routes` (Worker A) |
-| 43 | GET | `/graph/entity/{name}/neighbors` | JWT | Entity neighborhood (`depth` default 1 in 1..4) → `{entities, relations}` | native Rust | `http_graph_extra::graph_routes` (Worker A) |
-| 44 | GET | `/graph/stats` | JWT | Tenant graph counts `{total_entities, total_relations, entity_types, neo4j_available}` | native Rust | `http_graph_extra::graph_routes` (Worker A) |
+| 22 | GET | `/api/cluster/status` | JWT | Runtime node info: `node_id`, `node_role`, `models` (`llm` includes `provider` e.g. `azure_openai`/`openai_compatible`/`openai_responses`, `model`, `configured`; plus `embedding`/`reranker`/`decision`), `cache` (`backend` = `"l1+redis"` or `"l1_memory"`, L1 stats), `corpus_version` (reads Redis `byrag:ver:<tenant>` when configured), `job_queue_backend`, active `workers` from `byrag:workers:hb:*`, vector engine settings, `neo4j` `{configured, reachable, available}`. Never leaks secrets or internal URIs. | native Rust | `http_compat::cluster_status_handler` |
+| 23 | GET | `/graph/ontology` | JWT | Active tenant Ontology JSON (`load_tenant_ontology`; defaults to `general` preset when no `ontology.json`) | native Rust | `http_graph_extra::get_ontology_endpoint` |
+| 24 | PUT | `/graph/ontology` | JWT | Validate & persist custom Ontology JSON to `<TENANT_DATA_ROOT>/<tenant_id>/ontology.json` (atomic tmp replace). Schema/constraint error (e.g. empty `entity_types` or `relation_types`) → **422**. | native Rust | `http_graph_extra::put_ontology_endpoint` |
+| 25 | GET | `/graph/ontology/presets` | JWT | List built-in preset summaries → `{presets: [...]}` (`general`, `enterprise`, `literature`, `legal_finance`, each with `name`, `version`, `description`, `entity_type_count`, `relation_type_count`, `entity_types`, `relation_types`) | native Rust | `http_graph_extra::list_ontology_presets_endpoint` |
+| 26 | POST | `/graph/ontology/presets/{preset_name}` | JWT | Apply preset by name to caller's tenant (`400` on unknown preset) | native Rust | `http_graph_extra::apply_ontology_preset_endpoint` |
+| 27 | POST | `/graph/ontology/suggest` | JWT | LLM proposes Ontology from `sample_text` (20..20000 chars → **422** outside range) + `domain_hint`. Preview only (not saved). Missing LLM → **400**; upstream LLM failure → **500** sanitized with `(Reference: ...)`; invalid JSON/schema from LLM → **400**. | native Rust | `http_graph_extra::suggest_ontology_endpoint` |
+| 28 | GET | `/graph/ontology/audit` | JWT | Audit tenant's Neo4j graph against its active Ontology; returns **503** when Neo4j is not configured or fails TCP reachability probe | native Rust | `http_graph_extra::audit_ontology_endpoint` |
+| 29 | GET | `/graph/health` | JWT | Returns **`{"configured": bool, "neo4j_available": bool}`** (`configured` = `NEO4J_HTTP_URL` set; `neo4j_available` = `configured` + cached Bolt TCP reachability probe). **Does NOT include `uri` or `error`** — never leaks internal URIs. | native Rust | `http_graph_extra::graph_health_endpoint` |
+| 30 | POST | `/graph/build` | JWT (build limiter) | Build ontology-validated graph from JSON `{text, source: "unknown", chunk_size: 4000}` (text length & chunk_size validated → 422; missing `NEO4J_HTTP_URL` → **503**). Source stored scoped as `<tenant_id>:<source>`. Returns `GraphBuildResult` (`status`, `total_entities`, `total_relations`, `chunks_processed`, `errors`, ...). Upstream LLM/Neo4j hard errors → 500 `(Reference: ...)`. | native Rust | `http_graph_extra::graph_build_endpoint` |
+| 31 | POST | `/graph/build-file` | JWT | Upload multipart `file` (txt/md/pdf/docx and text formats via `loader`) + form `chunk_size` (100..50000, default 4000) to build graph. Per-file limit `MAX_FILE_SIZE_MB` (**413** above limit). | native Rust | `http_graph_extra::graph_build_file_endpoint` → `graph::build_file_extract` |
+| 32 | GET | `/graph/data` | JWT | Graph visualization payload (`?limit=120` clamped 1..max, `source`, `entity_type`) + `color_map` from Ontology. When Neo4j is unconfigured/offline returns **200** graceful `{neo4j_available: false, error: null, entities: [], relations: [], node_count: 0, edge_count: 0, color_map}`. | native Rust | `http_graph_extra::graph_data_endpoint` → `govern::get_graph_data` |
+| 33 | GET | `/graph/documents` | JWT | Distinct source documents ingested into caller's graph → `{neo4j_available, sources}`; offline/unconfigured Neo4j returns 200 `{neo4j_available: false, sources: []}` | native Rust | `http_graph_extra::graph_documents_endpoint` |
+| 34 | DELETE | `/graph/documents/{source:path}` (also `/graph/documents/`) | JWT | Delete relations and orphan entities for `source` within caller's tenant (catch-all path segment); unconfigured Neo4j → 503 | native Rust | `http_graph_extra::delete_graph_document_endpoint` |
+| 35 | DELETE | `/graph` | JWT | Clear all graph entities and relations for caller's `tenant_id` (tenant-scoped Cypher); unconfigured Neo4j → 503 | native Rust | `http_graph_extra::clear_graph_endpoint` |
+| 36 | GET | `/graph/dedup/candidates` | JWT | Duplicate entity candidate scan (`min_similarity` default 0.78 in 0.5..1.0, `max_results` default 50 in 1..200); Neo4j offline → 200 `{neo4j_available: false, error: null, candidates: [], count: 0}` | native Rust | `http_graph_extra::dedup_candidates_endpoint` |
+| 37 | POST | `/graph/dedup/confirm` | JWT | LLM confirmation whether `entity1` and `entity2` (`DedupConfirmRequest`) are duplicates | native Rust | `http_graph_extra::dedup_confirm_endpoint` |
+| 38 | POST | `/graph/dedup/merge` | JWT | Atomic tenant-scoped merge (`surviving_name`, `merged_name`, `merge_description`, `new_name`) → 404 on failure, 422 on invalid input (e.g. self-merge) | native Rust | `http_graph_extra::dedup_merge_endpoint` |
+| 39 | POST | `/graph/migrate-legacy` | JWT | Import legacy Graphiti `group_id` + `RELATES_TO` data (`{from_group_id}`) into tenant's Ontology | native Rust | `http_graph_extra::migrate_legacy_endpoint` |
+| 40 | GET | `/graph/search` | JWT | Entity keyword search: Python `keyword` (1..200 chars) **and** `q` alias both accepted (`keyword` or `q`; missing both → **422**, empty → **422**, >200 chars → **422**; `limit` default 20 in 1..200) → `{entities: [...]}` | native Rust | `http_graph_extra::graph_search_endpoint` |
+| 41 | GET | `/graph/entity/{name}/relations` | JWT | All relations of entity `name` within tenant → `{relations: [...]}` | native Rust | `http_graph_extra::graph_relations_endpoint` |
+| 42 | GET | `/graph/path` | JWT | Shortest path: Python `from_entity`/`to_entity` **and** `from`/`to` aliases both accepted (preferred names `from_entity`/`to_entity`; missing → **422**), `max_depth` default 4 in 1..6 → `{found, path}` | native Rust | `http_graph_extra::graph_path_endpoint` |
+| 43 | GET | `/graph/entity/{name}/neighbors` | JWT | Entity neighborhood (`depth` default 1 in 1..4) → `{entities, relations}` | native Rust | `http_graph_extra::graph_neighbors_endpoint` |
+| 44 | GET | `/graph/stats` | JWT | Tenant graph counts `{total_entities, total_relations, entity_types, neo4j_available}`; offline/unconfigured Neo4j returns 200 with zeros and `neo4j_available: false` | native Rust | `http_graph_extra::graph_stats_endpoint` |
 
 ### Extra Rust-only routes (additive, do not break Python contract)
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/static/{*path}` | Serve static console assets (`app.js`, `styles.css`, etc.) from `BYRAG_STATIC_DIR` (same as Python `StaticFiles` mount). |
-| POST | `/api/build/upload` | Alias of `/api/build` for clients that prefer an explicit upload path. |
+| POST | `/api/build/upload` | Same `build_endpoint` as `/api/build`, but requires `multipart/form-data` and returns the short status shape `{status: "success" \| "partial_success" \| "No new documents to process.", detail: {...}}` for Rust-native clients. |
 
-### Non-parity / intentional HTTP differences
-1. **`/docs` and `/openapi.json`**: FastAPI auto-generates Swagger UI and OpenAPI JSON. Rust
+### Error contract & intentional HTTP differences
+1. **Sanitized upstream vs. missing-dependency vs. validation errors** (matches Python `_safe_error_response` / `HTTPException`):
+   - **Upstream service failures** (LLM, embedding, Neo4j query failure, Qdrant failure — not configuration)
+     return **HTTP 500** with `{"detail": "The <service> service failed (Reference: <32-hex-id>)"}`
+     (internal errors use `"An internal error occurred (Reference: <id>)"`). Raw upstream response bodies,
+     stack traces, internal URLs and secrets are **logged only under that reference id** and **never sent to the client**.
+   - **Missing / unconfigured dependencies** return **HTTP 503** (`ServiceUnavailable`): e.g. `NEO4J_HTTP_URL` unset
+     on graph write/read endpoints, `EMBEDDING_BASE_URL` or `QDRANT_URL` unset on `/api/build` / `/api/jobs/build`,
+     `LLM_BASE_URL` (or `AZURE_OPENAI_ENDPOINT`) missing on completion calls, Neo4j unreachable on
+     `/graph/ontology/audit`. Retrieval channels inside `/api/query` are fail-open (a failed vector or rerank
+     channel is skipped and recorded in `channel_errors`/logs rather than failing the whole query).
+   - **Validation errors** return **422** (schema/unknown fields, bounds, unsupported file extensions, invalid `chunk_sizes`, invalid query params). Non-JSON `Content-Type` on JSON endpoints → **415**; oversized upload (`MAX_FILE_SIZE_MB`) → **413**; bad JSON syntax → **400**.
+   - **Auth errors**: bad credentials or missing/invalid JWT → **401** (with `WWW-Authenticate: Bearer` where applicable); cross-tenant job or missing resource → **404**.
+   - **Rate limits**: register/login are **per client key** (20/min and 30/min, matching Python's per-IP dimension; note `main.rs` uses `into_make_service()` without `ConnectInfo`, so `client_rate_key` resolves to `X-Forwarded-For` when present, else `"unknown"` — behind a reverse proxy pass `X-Forwarded-For` or set `DISABLE_RATE_LIMIT=1`); query (`/api/query`, `/api/query/stream`) is **per `tenant_id`** (`RATE_LIMIT_QUERY_PER_MINUTE`, default 60/min); build (`/api/build`, `/api/build/upload`, `/api/build-url`, `/graph/build`) is **per `tenant_id`** (`RATE_LIMIT_BUILD_PER_MINUTE`, default 15/min). All limits return **429** `"Rate limit exceeded (.../minute). Retry in Ns."`. `DISABLE_RATE_LIMIT=1` (or `true`) disables all of them. In-memory buckets are per-process, matching Python's in-memory `slowapi`.
+2. **`/docs` and `/openapi.json`**: FastAPI auto-generates Swagger UI and OpenAPI JSON. Rust
    `byrag-rag-server` does **not** serve `/docs` or `/openapi.json`; use this document or the
    Web Console at `/`.
-2. **Rate-limit dimensions**:
-   - Python `slowapi` rate limits by **client IP** (20/min register, 30/min login, 60/min query,
-     15/min build), enabled unless `slowapi` is missing or `DISABLE_RATE_LIMIT=1`.
-   - Rust's built-in `RateLimiter` limits by **route class + tenant_id** (`Query` default
-     60/min via `RATE_LIMIT_QUERY_PER_MINUTE`, `Build` default 15/min via `RATE_LIMIT_BUILD_PER_MINUTE`),
-     returns `429` with a retry hint. `DISABLE_RATE_LIMIT=1` disables it (in `CompatConfig`;
-     verify integration in `http` middleware after parity workers merge). In-memory buckets
-     are per-process, matching Python's in-memory `slowapi` behavior across multiple workers.
 3. **Request body size**: Ordinary JSON routes cap bodies at 2 MiB (`413` when exceeded);
-   multipart uploads and ingestion endpoints control their own limits (`MAX_UPLOAD_BYTES` /
-   `MAX_FILE_SIZE_MB`).
+   `/api/build` JSON bodies cap at 64 MiB; multipart uploads and `/graph/build-file` enforce
+   `MAX_FILE_SIZE_MB` (default 30 MB) per file.
 
 ---
 
 ## 3. `worker.py` → `byrag-worker` and Async Job Semantics
 
-Python `worker.py` calls `job_queue.run_redis_worker_loop(stop_event)`. It requires
-`JOB_BACKEND=redis` and `REDIS_URL` and handles two job types:
+Python `worker.py` calls `job_queue.run_redis_worker_loop(stop_event)`. Rust `byrag-worker`
+(`jobs::run_worker_from_env`) starts when `JOB_BACKEND=redis` **or** non-empty `REDIS_URL` is set
+(defaults Redis URL to `redis://127.0.0.1:6379/0` if `JOB_BACKEND=redis` without `REDIS_URL`),
+verifies Redis with `PING`, then loops:
+1. `SETEX byrag:workers:hb:<NODE_ID> 20 <json>` heartbeat;
+2. `BRPOP byrag:jobs:queue 3` — processes claimed envelopes and writes state to `byrag:jobs:state:<job_id>`.
+
+It handles two job types:
 
 | `job_type` | Payload | Execution |
 | --- | --- | --- |
-| `build_corpus` | `{saved_paths, tmp_dir, chunk_sizes, vectorizer_params, use_bm25, also_build_graph}` | Reads staged files from `saved_paths` (under `<TENANT_DATA_ROOT>/<tenant_id>/.job_staging/job_*`, on the shared volume), runs chunking + Q2Q question generation + embeddings + corpus write, optionally extracts Neo4j graph, deletes `tmp_dir` on completion/failure. Updates `progress` (15 → 70 → 100) and `message`. |
+| `build_corpus` | `{saved_paths, tmp_dir, chunk_sizes, vectorizer_params, use_bm25, also_build_graph}` | Reads staged files from `saved_paths` (under `<TENANT_DATA_ROOT>/<tenant_id>/.job_staging/job_*`, on the shared volume), runs chunking + Q2Q question generation + embeddings + SQLite/Qdrant write, optionally extracts Neo4j graph, deletes `tmp_dir` on completion/failure. Updates `progress` (15 → 70 → 100) and `message`. |
 | `build_graph` | `{text, source, chunk_size}` | Runs ontology-guided extraction into Neo4j with `tenant_id`, reporting chunk progress (10 → 95 → 100). |
 
 Job record JSON fields (returned by submit/get and stored in `byrag:jobs:state:<job_id>`):
@@ -140,10 +154,10 @@ Job record JSON fields (returned by submit/get and stored in `byrag:jobs:state:<
 
 - **Tenant isolation**: `GET /api/jobs/{job_id}` and `GET /api/jobs` only return jobs where
   `record.tenant_id == caller.tenant_id` (cross-tenant lookup returns `404`).
-- **Local mode (`JOB_BACKEND=local`, default)**: runs inside `byrag-rag-server`'s own bounded
-  worker pool (`LOCAL_JOB_WORKERS`, default 4), keeps the last 200 jobs in memory, and
-  `/api/cluster/status` reports one `local_thread_pool` worker. Standalone `byrag-worker` is
-  meant for `JOB_BACKEND=redis` distributed mode.
+- **Local mode (`JOB_BACKEND=local` and no Redis requirement, default for `byrag-rag-server`)**:
+  runs inside `byrag-rag-server`'s own bounded worker pool (`LOCAL_JOB_WORKERS`, default 4),
+  keeps the last 200 jobs in memory, and `/api/cluster/status` reports `job_queue_backend: "local"`.
+  Standalone `byrag-worker` runs against Redis.
 
 ---
 
@@ -151,27 +165,30 @@ Job record JSON fields (returned by submit/get and stored in `byrag:jobs:state:<
 
 When `REDIS_URL` is set (e.g. `redis://redis:6379/0` in compose):
 
-### Cache & versioning (`runtime_cache.py` → `cache_tiered.rs`)
+### Cache & versioning (`runtime_cache.py` → `cache_tiered.rs` + `pipeline.rs`)
 | Key pattern | Type | TTL | Content & semantics |
 | --- | --- | --- | --- |
-| `byrag:ver:<tenant_id>` | string (counter) | persistent | Monotonic per-tenant corpus version. Bumped via `INCR` on corpus/graph build or clear; read via `GET`. Included in query-cache keys so any API node invalidates all other nodes' cached answers immediately. |
-| `byrag:q:<tenant_id>:v<corpus_version>:<digest32>` | string (JSON) | `QUERY_CACHE_TTL_SECS` / `QUERY_CACHE_TTL_SECONDS` (default 300s; Python L1 on Redis hit = 120s) | Cached `QueryResponse` JSON. Python digest is `sha256(json([tenant_id, corpus_version, question.strip(), use_bm25, use_graph, top_k, model_tag]))[:32]`. Rust `TieredCache::make_query_key` formats `byrag:q:{tenant}:{ver}:{question}:{flags}`; **L2 cache keys are internal to Rust** — do not mix Python and Rust writers on the same query-cache DB expecting cache hits across implementations. |
-| `byrag:emb:<digest32>` | string (JSON array of floats) | default 3600s (L1 on Redis hit 1800s) | Cached embedding vector. Python digest `sha256(f"{model_tag}\x00{text}")[:32]`. |
+| `byrag:ver:<tenant_id>` | string (counter) | persistent | Monotonic per-tenant corpus version. Bumped via `INCR` on corpus build or `DELETE /api/corpus`; read via `GET` by `CorpusVersions::get_async` (and reported in `/api/cluster/status` `corpus_version`). Included in the query-cache key `flags` so a build/clear on one node changes the cache key for every node (immediate cross-node invalidation). |
+| `<tenant_id>\x1f<flags>\x1f<question>` (written by `pipeline::run_query` via `AnswerCache::key` into `TieredCache` `SETEX`) | string (JSON) | `QUERY_CACHE_TTL_SECS` / `QUERY_CACHE_TTL_SECONDS` (default 300s) | Cached answer JSON. `<flags>` includes `v<corpus_version>` and query flags (`use_bm25`/`use_graph`/`use_rerank`/`check_groundedness`/`top_k`), so entries are shared across all Rust API nodes pointing at the same Redis and volume — verified end-to-end: a second fresh API container with an empty L1 serves an identical query with `cache_hit: true` from Redis L2. (Note: `TieredCache::make_query_key` `byrag:q:<tenant>:v<ver>:<sha256[:32]>` exists as a helper and is also matched by L1 prefix invalidation, but `run_query` keys L1 and L2 with the `AnswerCache::key` format above. `invalidate_tenant` clears matching in-process L1 entries; cross-node staleness is prevented by the `corpus_version` embedded in `<flags>`.) **Do not mix Python and Rust writers expecting cross-language L2 cache hits** — Python's key format is `byrag:q:...` SHA-256. |
+| `byrag:emb:<digest32>` | string (JSON array of floats) | default 3600s | `TieredCache` embedding L2 helper key format (`sha256(model\0text)[:32]`); note the main query path currently embeds queries directly via `EmbeddingClient` without consulting the embedding cache. |
 
 Redis cache failures are **fail-open**: if Redis is unreachable, nodes continue serving with
-in-process L1 cache. Setting `DISABLE_QUERY_CACHE=1` or `QUERY_CACHE_TTL_SECS=0` disables query-result caching.
+in-process L1 cache (`backend` in `/api/cluster/status` switches to `"l1_memory"` during cooldown).
+Setting `DISABLE_QUERY_CACHE=1` or `QUERY_CACHE_TTL_SECS=0` disables query-result caching.
 
 ### Distributed job queue & worker heartbeats (`job_queue.py` → `jobs.rs`)
 | Key pattern | Type | TTL | Content & semantics |
 | --- | --- | --- | --- |
-| `byrag:jobs:queue` | list (FIFO via `LPUSH` + `BRPOP`) | persistent | Job envelopes `{job_id, job_type, tenant_id, payload}`. API nodes `LPUSH`; `byrag-worker` `BRPOP` with timeout (Python 3s). |
+| `byrag:jobs:queue` | list (FIFO via `LPUSH` + `BRPOP`) | persistent | Job envelopes `{job_id, job_type, tenant_id, payload}`. API nodes `LPUSH`; `byrag-worker` `BRPOP` with 3s timeout. |
 | `byrag:jobs:state:<job_id>` | string (JSON) | 86400s (24h) | Full job status record JSON (fields listed in §3), refreshed on status/progress/result changes. |
 | `byrag:jobs:tenant:<tenant_id>` | list | persistent (trimmed to 100 entries) | Tenant's recent `job_id` list, newest first (`LREM` + `LPUSH` + `LTRIM 0 99`). Powers `GET /api/jobs` (`LRANGE`). |
 | `byrag:workers:hb:<node_id>` | string (JSON) | **20s** (refreshed each loop iteration) | Worker heartbeat `{worker_id, mode: "redis_distributed_worker", status: "online", last_seen}`. Read by `/api/cluster/status` via `SCAN byrag:workers:hb:*` to list live remote workers. |
 
-> `REDIS_URL` controls the **L2 cache** (enabled whenever non-empty) whereas **`JOB_BACKEND=redis`**
-> controls the **distributed job queue** (also requires `REDIS_URL`). You can run API nodes with
-> `REDIS_URL` set for shared cache/versions and still use `JOB_BACKEND=local` for in-process jobs.
+> `REDIS_URL` controls the **L2 cache** and **shared `corpus_version`** (enabled whenever non-empty)
+> whereas **`JOB_BACKEND=redis`** controls the **distributed job queue** (`jobs::JobQueue::from_env`
+> only selects `Backend::Redis` when `JOB_BACKEND` equals `redis` case-insensitively, and requires
+> a valid `REDIS_URL`, falling back to local otherwise). You can run API nodes with `REDIS_URL` set
+> for shared cache/versions and still use `JOB_BACKEND=local` for in-process jobs.
 
 ---
 
@@ -183,14 +200,15 @@ tenant isolation, SSE event framing, status codes) is preserved by `byrag-rag-se
 
 | Data | Python original | Rust (`byrag-rag`) | Notes for operators / migration |
 | --- | --- | --- | --- |
-| **Chunk vectors (document semantic channel)** | Per-tenant local file `vector_index_documents.faiss` (FAISS Flat or HNSW when count ≥ `FAISS_HNSW_THRESHOLD`=5000) under `TENANT_DATA_ROOT/<tenant_id>/` | **Qdrant collection `QDRANT_DOCUMENTS_COLLECTION`** (default `byrag_documents`), size `QDRANT_VECTOR_SIZE` (default `1024`), distance `Cosine`. Payload: `tenant_id`, `doc_id` (chunk id `<doc_id>_size_<n>_chunk_<i>`), `source`, `text`. Point id = deterministic UUID v5 of `(tenant_id, chunk_id)`. | All queries filter by `tenant_id`. Collections are created at server start (`QDRANT_ENSURE_COLLECTIONS`, default on) if missing. **FAISS files cannot be read by Rust** — re-ingest documents through `/api/build` after switching. |
-| **Question vectors (Q2Q channel)** | Per-tenant `vector_index_questions.faiss` + `question_to_doc_mapping.pkl` | **Qdrant collection `QDRANT_QUESTIONS_COLLECTION`** (default `byrag_questions`). Payload: `tenant_id`, `question`, `doc_ids` (chunk ids this question maps to). Question hits resolve back to chunk text via SQLite corpus first, then Qdrant payloads/scroll. | Q2Q questions are only indexed when question generation runs (`generate_questions` / ingestion question generation with LLM configured). |
-| **Chunk text, lexical BM25 index & generated question text** | `documents.pkl`, `questions.pkl`, `previous_questions.pkl`, `bm25_model.pkl` (`rank_bm25` BM25Plus with Chinese jieba tokenization); HMAC-signed pickle via `PICKLE_HMAC_SECRET` (`secure_pickle.py`) | **Per-tenant SQLite database `<TENANT_DATA_ROOT>/<tenant_id>/corpus.sqlite`** (`rusqlite` bundled SQLite, WAL mode):<br>• `documents` table (`id`, `doc_id`, `source`, `chunk_size`, `chunk_index`, `text`, `tokens`, `created_at`)<br>• `documents_fts` **FTS5 virtual table** over `tokens` with `INSERT/UPDATE/DELETE` triggers, BM25 ranking (`unicode61` tokenizer over pre-tokenized text)<br>• `questions` table (`question`, `doc_id`, `chunk_id`, `created_at`) | No pickle files, no `PICKLE_HMAC_SECRET` needed, no pickle deserialization attack surface. Lexical retrieval uses SQLite FTS5 BM25 when `use_bm25=true` (or enabled by decision routing). Cross-node consistency requires `TENANT_DATA_ROOT` on a shared POSIX filesystem supporting SQLite locking (NFSv4/EFS). |
-| **Source files & dedup manifests** | `documents/` directory under tenant dir (`processed_files.txt`, `processed_hashes.txt`) | Tracked per tenant under `<TENANT_DATA_ROOT>/<tenant_id>/` via `TenantDataRegistry` (file hash manifest + persisted `use_bm25` flag + per-tenant write locks) plus staged job files in `<tenant_dir>/.job_staging/`. | Re-ingesting the same document replaces its chunks, vectors and questions rather than duplicating them. |
+| **Chunk vectors (document semantic channel)** | Per-tenant local file `vector_index_documents.faiss` (FAISS Flat or HNSW when count ≥ `FAISS_HNSW_THRESHOLD`=5000) under `TENANT_DATA_ROOT/<tenant_id>/` | **Qdrant collection `QDRANT_DOCUMENTS_COLLECTION`** (default `byrag_documents`), size `QDRANT_VECTOR_SIZE` (default `1024`), distance `Cosine`. Payload: `tenant_id`, `doc_id` (chunk id `<source>_size_<n>_chunk_<i>`), `source`, `text`. Point id = deterministic UUID v5 of `(tenant_id, chunk_id)`; upserted via `PUT {QDRANT_URL}/collections/<coll>/points?wait=true`. | All queries filter by `tenant_id`. Collections are created at server start (`QDRANT_ENSURE_COLLECTIONS`, default on) if missing. **FAISS files cannot be read by Rust** — re-ingest documents through `/api/build` after switching. |
+| **Question vectors (Q2Q channel)** | Per-tenant `vector_index_questions.faiss` + `question_to_doc_mapping.pkl` | **Qdrant collection `QDRANT_QUESTIONS_COLLECTION`** (default `byrag_questions`). Payload: `tenant_id`, `question`, `doc_ids` (chunk ids this question maps to). Question hits resolve back to chunk text via SQLite corpus first, then Qdrant payloads/scroll. | Q2Q questions are indexed when question generation runs (`generate_questions` true — default on for multipart — with LLM configured). |
+| **Chunk text, lexical BM25 index & generated question text** | `documents.pkl`, `questions.pkl`, `previous_questions.pkl`, `bm25_model.pkl` (`rank_bm25` BM25Plus with Chinese jieba tokenization); HMAC-signed pickle via `PICKLE_HMAC_SECRET` (`secure_pickle.py`) | **Per-tenant SQLite database `<TENANT_DATA_ROOT>/<tenant_id>/corpus.sqlite`** (`rusqlite` bundled SQLite, WAL mode):<br>• `documents` table (`id`, `doc_id`, `source`, `chunk_size`, `chunk_index`, `text`, `tokens`, `created_at`)<br>• `documents_fts` **FTS5 virtual table** over `tokens` with `INSERT/UPDATE/DELETE` triggers, BM25 ranking (`unicode61` tokenizer over pre-tokenized text)<br>• `questions` table (`question`, `doc_id`, `chunk_id`, `created_at`) | No pickle files, no `PICKLE_HMAC_SECRET` needed, no pickle deserialization attack surface. Lexical retrieval uses SQLite FTS5 BM25 when `use_bm25=true` (or enabled by decision routing). **Presence of `corpus.sqlite` is the marker of a built tenant** for query validation. Cross-node consistency requires `TENANT_DATA_ROOT` on a shared POSIX filesystem supporting SQLite locking (NFSv4/EFS or local Docker volume). |
+| **Source files & dedup manifests** | `documents/` directory under tenant dir (`processed_files.txt`, `processed_hashes.txt`) | Tracked per tenant under `<TENANT_DATA_ROOT>/<tenant_id>/` via `TenantDataRegistry` (file SHA-256 hash manifest + persisted `.bm25_enabled` flag + per-tenant write locks, source files in `documents/`) plus staged job files in `.job_staging/`. | Multipart ingest is **incremental append by content hash** (`ingest_files`): new hashes are appended, duplicate hashes skipped, changed same-name files stored as `<stem>_<hash8><ext>` (matching Python `build_or_update_database`). JSON `/api/build` (`build_json_documents`) is replace-by-name. |
+| **Document loaders** | `data_loader.py` (`.txt`, `.md`, `.pdf`, `.docx` paragraphs+tables, `.csv`, UTF-8 / GBK / GB18030 / Latin-1 fallback) | `loader.rs` (`lopdf` for PDF, `quick-xml` for DOCX XML text/tables, native CSV row expansion, `encoding_rs` for UTF-8+BOM → GB18030 → GBK → Latin-1 byte fallback) | Extensions `.txt`/`.md`/`.pdf`/`.docx`/`.csv` accepted case-insensitively; forbidden binary extensions (`.exe`, `.zip`, `.gz`, `.png`, `.jpg`, `.jpeg`, `.dll`, `.msi`, `.tar`) rejected with 422. Verified in black-box suite #06 (`txt/md/GBK/BOM-CSV/DOCX/PDF`). |
 | **Ontology schema** | `<TENANT_DATA_ROOT>/<tenant_id>/ontology.json` (atomic tmp-file replace) | **Same path & JSON format**: `<TENANT_DATA_ROOT>/<tenant_id>/ontology.json` (`ontology.rs`) | Ontology files are portable between Python and Rust when `TENANT_DATA_ROOT` matches. |
-| **Tenant & user accounts** | SQLite `auth.db` (`tenants`, `users` tables; `AUTH_DB_PATH`, default `./auth.db`), bcrypt password hashes, PyJWT HS256 tokens | **SQLite `AUTH_DB_PATH`** (default `./auth.db`, compose `/shared/auth/auth.db` or `/app/tenant_data/auth.db`) with `tenants(id, name, created_at)` and `users(id, username UNIQUE, hashed_password, tenant_id, is_active, created_at)`; bcrypt hashes; `jsonwebtoken` HS256 JWT with `sub`, `tenant_id`, `exp` | Compatible schema, bcrypt hashes and HS256 claims (`AUTH_SECRET_KEY` / `BYRAG_AUTH_SECRET_KEY`), so existing `auth.db` files and tokens work as long as the secret and `AUTH_DB_PATH` match. |
-| **Knowledge graph entities & relations** | Neo4j over Bolt (`NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD`); `(:Entity {tenant_id, name, type, description, aliases, ...})` nodes and `[:RELATES {tenant_id, type, ...}]` edges; composite indexes on `(tenant_id, name)` and `(tenant_id, type)`; source stored as `<tenant_id>:<source>` in graph build | **Same Neo4j graph model** (`:Entity`, `:RELATES`, `tenant_id` property, same properties/Cypher patterns in `graph/mod.rs`), accessed over Neo4j **HTTP Transaction API** (`POST {NEO4J_HTTP_URL}` with header `Authorization: {NEO4J_HTTP_AUTH}`). Bolt `NEO4J_URI` is used for the TCP reachability probe. | **Neo4j data is shared and compatible** between Python and Rust pointing at the same Neo4j instance. Neo4j 5.26+ is recommended (compose uses `neo4j:5.26-community`). |
-| **Per-tenant cache & corpus versions** | `TENANT_DATA_ROOT` files + in-memory dict + optional Redis (`runtime_cache.py`) | `TieredCache` (L1 in-memory LRU + optional Redis L2) and `CorpusVersions` (`byrag:ver:<tenant>` in Redis or local fallback); cache working dir `<TENANT_DATA_ROOT>/cache` | Configure `REDIS_URL` on every node for cross-node cache invalidation. |
+| **Tenant & user accounts** | SQLite `auth.db` (`tenants`, `users` tables; `AUTH_DB_PATH`, default `./auth.db`), bcrypt password hashes, PyJWT HS256 tokens | **SQLite `AUTH_DB_PATH`** (default `./auth.db`, compose `/shared/auth/auth.db` or `/app/tenant_data/auth.db`) with `tenants` and `users` tables; bcrypt hashes (password bytes truncated to 72 chars on char boundary like Python); `jsonwebtoken` HS256 JWT with `sub`, `tenant_id`, `exp` | Compatible schema, bcrypt hashes and HS256 claims (`AUTH_SECRET_KEY` / `BYRAG_AUTH_SECRET_KEY`), so existing `auth.db` files and tokens work as long as the secret and `AUTH_DB_PATH` match. |
+| **Knowledge graph entities & relations** | Neo4j over Bolt (`NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD`); `(:Entity {tenant_id, name, type, description, aliases, ...})` nodes and `[:RELATES {tenant_id, type, ...}]` edges; composite indexes on `(tenant_id, name)` and `(tenant_id, type)`; source stored as `<tenant_id>:<source>` in graph build | **Same Neo4j graph model** (`:Entity`, `:RELATES`, `tenant_id` property, same properties/Cypher patterns in `graph/mod.rs`), accessed over Neo4j **HTTP Transaction API** (`POST {NEO4J_HTTP_URL}` with header `Authorization: {NEO4J_HTTP_AUTH}` verbatim). Bolt `NEO4J_URI` (optional in `config.rs`; set to `bolt://neo4j:7687` in cluster compose) is used for the fast TCP reachability probe (`probe_tcp` on host:port, cached 10s). | **Neo4j data is shared and compatible** between Python and Rust pointing at the same Neo4j instance (verified against real `neo4j:5.26-community`). Neo4j 5.26+ is recommended. |
+| **Per-tenant cache & corpus versions** | `TENANT_DATA_ROOT` files + in-memory dict + optional Redis (`runtime_cache.py`) | `TieredCache` (L1 in-memory + optional Redis L2 via `SETEX`/`GET`) and `CorpusVersions` (`byrag:ver:<tenant>` in Redis or local fallback); cache working dir `<TENANT_DATA_ROOT>/cache` | Configure `REDIS_URL` on every node for cross-node L2 cache hits and `corpus_version` reads. |
 
 ---
 
@@ -200,34 +218,54 @@ tenant isolation, SSE event framing, status codes) is preserved by `byrag-rag-se
 | Variable | Default (Python → Rust) | Description / parity notes |
 | --- | --- | --- |
 | `AUTH_SECRET_KEY` | unset (ephemeral random) → same | JWT HS256 signing secret. **Rust reads `BYRAG_AUTH_SECRET_KEY` first, then `AUTH_SECRET_KEY`** (`config.rs`). Set on every node; without it a random per-process secret is generated and tokens fail across nodes/restarts. |
-| `BYRAG_AUTH_SECRET_KEY` | — | Rust alias for `AUTH_SECRET_KEY` (higher precedence if both are set and non-empty). |
-| `AUTH_DB_PATH` | `<cwd>/auth.db` → `./auth.db` | SQLite file for tenants and users. Compose cluster sets `/shared/auth/auth.db`; single compose sets `/app/tenant_data/auth.db`. |
-| `ACCESS_TOKEN_EXPIRE_MINUTES` | `60` | Access-token lifetime in minutes (JWT `exp`). |
+| `BYRAG_AUTH_SECRET_KEY` | — | Alias for `AUTH_SECRET_KEY` (higher precedence if both are set and non-empty). |
+| `AUTH_DB_PATH` | `<cwd>/auth.db` → `./auth.db` | SQLite file for tenants and users. Cluster compose sets `/shared/auth/auth.db`; single compose sets `/app/tenant_data/auth.db`. |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | `60` (min 1) | Access-token lifetime in minutes (JWT `exp`). |
 | `BYRAG_ALLOW_ANON` | off (`0`) → `0` (off) | When `1` or `true`, requests without `Authorization` header are treated as the `anonymous` tenant. Keep `0` in production. |
 | `BYRAG_BCRYPT_COST` | — (Rust extra) | bcrypt cost factor (default `12`, clamped 4..15). |
 | `PICKLE_HMAC_SECRET` | — (Python only) | HMAC key for `secure_pickle.py` loading `.pkl` corpus files. **Unused by Rust** (no pickle files are written or read). |
 
-### 6.2 LLM
-| Variable | Default (Python → Rust) | Description / parity notes |
+### 6.2 LLM (native `openai_responses`, `openai_compatible` and `azure_openai` — all supported)
+`config.rs` resolves `LlmProvider` exactly like Python `azure_client._resolve_provider`:
+
+1. **Explicit `LLM_PROVIDER`** (case-insensitive, trimmed):
+   - `azure_openai` or `azure` → **AzureOpenAi** (native Azure Chat Completions).
+   - `openai_compatible`, `openai`, `chat`, `chat_completions` → **OpenAiCompatible**.
+   - Anything else (`openai_responses`, `responses`, unknown strings) → **OpenAiResponses** (Responses API).
+2. **`LLM_PROVIDER` unset**:
+   - If `LLM_BASE_URL` is non-empty: selects **OpenAiCompatible** when `LLM_USE_RESPONSES_API=0` (exact string `"0"`), otherwise **OpenAiResponses**.
+   - Else if `AZURE_OPENAI_ENDPOINT` is non-empty: auto-detects **AzureOpenAi**.
+   - Else: defaults to **OpenAiResponses**.
+
+For **AzureOpenAi**, `base_url` is `AZURE_OPENAI_ENDPOINT` (falling back to `LLM_BASE_URL`),
+`api_key` is read from **`AZURE_OPENAI_API_KEY`** (not `LLM_API_KEY`), and `model` is `LLM_MODEL` or `DEPLOYMENT_NAME`.
+`LlmConfig::is_configured()` for `azure_openai` requires `base_url` + `model` + non-empty `AZURE_OPENAI_API_KEY`
+(so `/graph/ontology/suggest` etc. report not-configured if the Azure key is missing).
+
+| Variable | Default | Description / parity notes |
 | --- | --- | --- |
-| `LLM_PROVIDER` | `openai_responses` (also `openai_compatible`, `azure_openai`) | **Rust supports `openai_responses` (native Responses API `POST {LLM_BASE_URL}/responses`) and `openai_compatible` (`POST {LLM_BASE_URL}/chat/completions`)**. Any other string (including `azure_openai` and `LLM_USE_RESPONSES_API=0` auto-switch) falls back to `openai_responses` in `LlmProvider::parse` — so for Chat Completions endpoints set `LLM_PROVIDER=openai_compatible` explicitly. |
-| `LLM_BASE_URL` | — | Base URL of the OpenAI(-compatible) service, typically ending in `/v1` (or a reverse-proxy prefix ending in `/openai/v1` etc.). |
-| `LLM_API_KEY` | `""` | Sent as `Authorization: Bearer <key>` when non-empty. |
-| `LLM_MODEL` | `LLM_MODEL` or `DEPLOYMENT_NAME` (Python) → `LLM_MODEL` only (Rust) | Model name / deployment name. **Rust currently reads `LLM_MODEL` (does not fall back to `DEPLOYMENT_NAME`)**, so set `LLM_MODEL` explicitly. |
-| `LLM_REASONING_EFFORT` | `low` | Sent as `reasoning: {effort}` for Responses API (`minimal`/`low`/`medium`/`high`). Reasoning model names (`gpt-5*`, `o1*`, `o3*`, `o4*`, names containing `muse`) also receive a minimum output-token budget. |
-| `LLM_TIMEOUT` | `120` | Per-request LLM HTTP timeout in seconds. |
-| `LLM_MAX_RETRIES` | `2` (clamped 0..5) | Additional retry attempts on 429 / 5xx with backoff+jitter. |
+| `LLM_PROVIDER` | auto (see above; fallback `openai_responses`) | `openai_responses` (`POST {LLM_BASE_URL}/responses`, SSE `response.output_text.delta`), `openai_compatible` (`POST {LLM_BASE_URL}/chat/completions`, SSE `choices[0].delta.content`), or **`azure_openai` / `azure`** (`POST {endpoint}/openai/deployments/<model>/chat/completions?api-version=<ver>`, header `api-key`). |
+| `LLM_BASE_URL` | unset | Base URL of OpenAI(-compatible) service (typically ending in `/v1`). Used for `openai_responses` and `openai_compatible`. With `azure_openai` it is only a fallback if `AZURE_OPENAI_ENDPOINT` is unset. |
+| `LLM_USE_RESPONSES_API` | `1` behavior | When `LLM_PROVIDER` is unset and `LLM_BASE_URL` is set, `LLM_USE_RESPONSES_API=0` selects `openai_compatible` (Chat Completions), matching Python. |
+| `LLM_API_KEY` | `""` | Sent as `Authorization: Bearer <key>` for `openai_responses` / `openai_compatible` when non-empty. **Ignored for `azure_openai`** (Azure uses `AZURE_OPENAI_API_KEY` in `api-key` header). |
+| `LLM_MODEL` / `DEPLOYMENT_NAME` | `LLM_MODEL` first, else `DEPLOYMENT_NAME` | Model name / deployment name. Both are read by `config.rs` (`LLM_MODEL` takes precedence when both set). For `azure_openai` this is the `<deployment>` path segment in `/openai/deployments/<model>/chat/completions` (when `AZURE_OPENAI_ENDPOINT` is already deployment-scoped containing `/openai/deployments/`, that base path is used directly and `/chat/completions?api-version=...` is appended). |
+| `AZURE_OPENAI_ENDPOINT` | unset | Native Azure endpoint, e.g. `https://<resource>.openai.azure.com` (trailing slashes stripped). Also triggers auto-detection of `azure_openai` when `LLM_PROVIDER` and `LLM_BASE_URL` are unset. |
+| `AZURE_OPENAI_API_KEY` | unset | Sent as **`api-key: <key>`** header (no `Authorization: Bearer` header is sent for `azure_openai`). Required for `azure_openai` `is_configured()`. |
+| `AZURE_OPENAI_API_VERSION` | `2024-10-21` | Query parameter `api-version` appended to Azure Chat Completions URLs. |
+| `AZURE_OPENAI_TIMEOUT` / `AZURE_OPENAI_MAX_RETRIES` | — | Python-only; Rust uses `LLM_TIMEOUT` and `LLM_MAX_RETRIES` for all LLM providers. |
+| `LLM_REASONING_EFFORT` | `low` | Sent as `reasoning: {effort}` for Responses API (`minimal`/`low`/`medium`/`high`). Reasoning model names (`gpt-5*`, `o1*`, `o3*`, `o4*`, names containing `muse`) receive `max_completion_tokens` (chat) / `max_output_tokens` floor of 1024 and omit `temperature`. |
+| `LLM_TIMEOUT` | `120` | Per-request LLM HTTP timeout in seconds (also used by streaming). |
+| `LLM_MAX_RETRIES` | `2` (clamped 0..5) | Additional retry attempts on 429 / 5xx / transport errors with backoff+jitter. |
 | `ANSWER_MAX_TOKENS` | `1024` (64..32768) | Maximum output tokens for final answers. |
-| `AZURE_OPENAI_ENDPOINT` / `AZURE_OPENAI_API_KEY` / `AZURE_OPENAI_API_VERSION` / `DEPLOYMENT_NAME` / `AZURE_OPENAI_TIMEOUT` / `AZURE_OPENAI_MAX_RETRIES` | Python native `azure_openai` provider | **Not read natively by Rust `config.rs`.** Rust speaks `openai_responses` or `openai_compatible` wire protocols. Azure options: (a) use an OpenAI-compatible Azure endpoint/gateway URL as `LLM_BASE_URL` + `LLM_API_KEY` + `LLM_MODEL` (or `LLM_MODEL` set to the deployment name); (b) note native Azure endpoints require header `api-key` and query `?api-version=...`, whereas Rust `json_headers` sends `Authorization: Bearer` — place an OpenAI-compatible proxy (e.g. LiteLLM / APIM / vLLM-compatible gateway) in front of Azure for direct native Azure endpoints. |
-| `AZURE_OPENAI_EMBEDDING_MODEL` | Python local/azure embedding fallback | Not read by Rust; use remote `EMBEDDING_*` (see 6.3). |
+| `AZURE_OPENAI_EMBEDDING_MODEL` | Python embedding fallback | Not read by Rust; use remote `EMBEDDING_*` (see 6.3). |
 
 ### 6.3 Embedding, Rerank, Decision & Local Model Defaults
 | Variable | Default (Python → Rust) | Description / parity notes |
 | --- | --- | --- |
-| `EMBEDDING_BASE_URL` | unset → unset | OpenAI-compatible embedding base URL; Rust calls `POST {EMBEDDING_BASE_URL}/embeddings`. Unset = vector channels skip gracefully. |
-| `EMBEDDING_API_KEY` | `""` | `Authorization: Bearer` for embedding service. |
+| `EMBEDDING_BASE_URL` | unset → unset | OpenAI-compatible embedding base URL; Rust calls `POST {EMBEDDING_BASE_URL}/embeddings` (joins `embeddings` cleanly). **Required for `/api/build` and `/api/jobs/build`** (503 when unset). Unset at query time → vector channels skipped, BM25 still works if corpus is built. |
+| `EMBEDDING_API_KEY` | `""` | `Authorization: Bearer` for embedding service when non-empty. |
 | `EMBEDDING_MODEL` | `jinaai/jina-embeddings-v5-omni-small` | Embedding model name. Vector dimension must match `QDRANT_VECTOR_SIZE` (default 1024 for Jina v5 small). |
-| `EMBEDDING_QUERY_PREFIX` | `""` | Prepended to **queries** (not documents), e.g. `"Query: "` for Jina v5. Trailing spaces are preserved. |
+| `EMBEDDING_QUERY_PREFIX` | `""` | Prepended to **queries** (not documents), e.g. `"Query: "` for Jina v5. Trailing spaces are preserved; can also be overridden per query via `vectorizer_params.query_prefix`. |
 | `EMBEDDING_BATCH_SIZE` | `64` (1..512) | Number of texts per embedding HTTP batch. |
 | `EMBEDDING_TIMEOUT` | `60` | Embedding HTTP timeout in seconds. |
 | `EMBEDDING_MAX_WORKERS` | `4` (1..32) | Maximum concurrent embedding batches. |
@@ -235,66 +273,66 @@ tenant isolation, SSE event framing, status codes) is preserved by `byrag-rag-se
 | `RERANK_API_KEY` | `""` | `Authorization: Bearer` for reranker. |
 | `RERANK_MODEL` | `jinaai/jina-reranker-v3.5` | Reranker model name. |
 | `RERANK_TIMEOUT` | `15` | Rerank HTTP timeout in seconds. Fail-open (RRF order used on error). |
-| `DECISION_API_URL` | unset | NVIDIA Nemotron Decision endpoint URL (e.g. `http://host:8031/decide`), used for zero-token routing (`use_bm25`/`use_rerank`/`use_graph`) and groundedness checks. Unset = decision features disabled. |
+| `DECISION_API_URL` | unset | NVIDIA Nemotron Decision endpoint URL (e.g. `http://host:8031/decide`), used for zero-token routing (only when `auto_route=true`) and groundedness checks (`check_groundedness=true`). Unset = decision features disabled. |
 | `DECISION_API_KEY` | `""` | Token/key for decision service. |
 | `DECISION_TIMEOUT` | `4.5` | Total decision call budget in seconds. |
 | `DECISION_MAX_RETRIES` | `2` (0..5) | Extra attempts on transient failure. |
-| `DEFAULT_LOCAL_MODEL_NAME` | `all-MiniLM-L6-v2` | Python used it for local `sentence-transformers` embeddings. Rust stores it in `CompatConfig` (`default_local_model_name`) for parity metadata, **but Rust does not run local `sentence-transformers`** — remote `EMBEDDING_BASE_URL` is required for vector embeddings. |
-| `DEFAULT_LOCAL_DEVICE` | `cpu` | Same: stored in `CompatConfig.default_local_device` for metadata parity; no local PyTorch device is used in Rust. |
-| `QUESTION_GEN_MAX_TOKENS` | `300` (Python) | Python Q2Q prompt max tokens; not a `config.rs` key in Rust (question generation uses `Config::build` and `llm` settings). |
+| `DEFAULT_LOCAL_MODEL_NAME` | `all-MiniLM-L6-v2` | Stored in `CompatConfig.default_local_model_name` for metadata parity; Rust runs **remote** `EMBEDDING_BASE_URL` embeddings (no local `sentence-transformers`/PyTorch). |
+| `DEFAULT_LOCAL_DEVICE` | `cpu` | Stored in `CompatConfig.default_local_device` for metadata parity; no local PyTorch device used. |
+| `QUESTION_GEN_MAX_TOKENS` | `300` (Python) | Python Q2Q prompt max tokens; Rust sets Q2Q `max_tokens: 300` directly in `build::generate_questions`. |
 
 ### 6.4 Qdrant
 | Variable | Default | Description |
 | --- | --- | --- |
-| `QDRANT_URL` | unset | Base URL of Qdrant REST API, e.g. `http://qdrant:6333` or gateway `https://edge.example/qdrant`. When unset, vector channels are skipped. |
-| `QDRANT_API_KEY` | `""` | API key. |
-| `QDRANT_AUTH_MODE` | `auto` | `auto`: URLs with a `qdrant` path segment use `Authorization: Bearer`, direct URLs use `api-key` header. Explicit `bearer` or `api-key` overrides detection. (`""` / unrecognized → `auto`.) |
+| `QDRANT_URL` | unset | Base URL of Qdrant REST API, e.g. `http://qdrant:6333`. Required for `/api/build` and vector channels. |
+| `QDRANT_API_KEY` | `""` | API key (sent only when non-empty). |
+| `QDRANT_AUTH_MODE` | `auto` | `auto`: URLs with a `qdrant` path segment use `Authorization: Bearer`, direct URLs use `api-key` header. Explicit `bearer` or `api-key` (`api_key`) overrides detection. (`""` / unrecognized → `auto`.) |
 | `QDRANT_DOCUMENTS_COLLECTION` | `byrag_documents` | Collection for chunk vectors. |
 | `QDRANT_QUESTIONS_COLLECTION` | `byrag_questions` | Collection for generated question vectors. |
-| `QDRANT_VECTOR_SIZE` | `1024` (1..65536) | Vector dimension used when creating collections and validating query vectors. |
+| `QDRANT_VECTOR_SIZE` | `1024` (1..65536) | Vector dimension used when creating collections and validating query vectors. **Must match your embedding model's dimension.** |
 | `QDRANT_TIMEOUT` | `3` | Qdrant HTTP request timeout in seconds. |
 | `QDRANT_ENSURE_COLLECTIONS` | `1` (anything except `0` is true) | Checked by `byrag-rag-server` at startup (`main.rs`): best-effort create both collections with Cosine distance. Failures log a warning and do not block startup. |
 
 ### 6.5 Neo4j
 | Variable | Default | Description |
 | --- | --- | --- |
-| `NEO4J_HTTP_URL` | unset (Python used Bolt only) | **Required for graph features in Rust.** Full HTTP transactional endpoint URL, e.g. `http://neo4j:7474/db/neo4j/tx/commit` (or `/db/<db>/tx/commit` for another database). |
-| `NEO4J_HTTP_AUTH` | unset | **Sent verbatim as `Authorization` header value** by Rust `Neo4jClient`. Must include scheme, e.g. `Basic <base64(NEO4J_USER:NEO4J_PASSWORD)>`. Generate with `printf 'Basic %s' "$(printf 'neo4j:YOUR_PASSWORD' \| base64)"`. Never hardcode real passwords in compose files — pass via `.env` (`${NEO4J_HTTP_AUTH:?...}` is used in the bundled compose files). |
-| `NEO4J_URI` | `bolt://localhost:7687` (Python) / `bolt://neo4j:7687` (compose) | Bolt URI. Rust does not run Bolt queries; it parses host/port for a fast TCP reachability probe (`is_reachable`, cached ~10s). |
-| `NEO4J_USER` / `NEO4J_PASSWORD` | `neo4j` / `password` (compose defaults `neo4j` / `password123`) | Used by the **bundled Neo4j container** (`NEO4J_AUTH`) and for building `NEO4J_HTTP_AUTH` externally. Rust `Neo4jClient` authenticates via `NEO4J_HTTP_AUTH` (Workers A/B1/B2 may also use these for compatibility fallbacks — set all four consistently). |
-| `NEO4J_TIMEOUT` | — (Rust extra, default `5` s) | HTTP transaction request timeout in seconds. |
-| `NEO4J_CONNECTION_TIMEOUT` (default `5.0`), `NEO4J_MAX_CONNECTION_POOL_SIZE` (default `50`) | Python Bolt driver settings | Replaced in Rust by pooled HTTP `reqwest::Client` (idle pool 16/host, `NEO4J_TIMEOUT`). |
+| `NEO4J_HTTP_URL` | unset (Python used Bolt only) | **Required for graph queries in Rust** (`is_configured()` checks `NEO4J_HTTP_URL` is non-empty). Full HTTP transactional endpoint URL, e.g. `http://neo4j:7474/db/neo4j/tx/commit`. |
+| `NEO4J_HTTP_AUTH` | unset | **Sent verbatim as the `Authorization` header value** by `Neo4jClient` (`self.config.http_auth.expose()`) whenever non-empty. Must include the scheme: `Basic <base64(NEO4J_USER:NEO4J_PASSWORD)>` for bundled Neo4j, or `Bearer <token>` for an auth gateway. Generate manually with `printf 'Basic %s' "$(printf '%s:%s' "$NEO4J_USER" "$NEO4J_PASSWORD" \| base64)"`. **Both bundled compose files compute this automatically** when `NEO4J_HTTP_AUTH` is unset/empty (see §6.9 and §7). `config.rs` itself does not synthesize it from `NEO4J_USER`/`NEO4J_PASSWORD` — when running a binary natively, set `NEO4J_HTTP_AUTH` explicitly. |
+| `NEO4J_URI` | unset in `config.rs` (`bolt://neo4j:7687` in cluster compose; `bolt://localhost:7687` typical Python) | Bolt URI. Rust does not run Bolt queries; `parse_bolt_uri` extracts host/port for a fast TCP reachability probe (`is_reachable`, 800ms timeout, cached ~10s; also skipped once a Cypher query succeeds in-process). If `NEO4J_URI` is unset, `is_reachable()` returns `true` whenever `NEO4J_HTTP_URL` is configured. |
+| `NEO4J_USER` / `NEO4J_PASSWORD` | `neo4j` / `password123` (compose placeholders; `.env.example` `neo4j` / `password123`) | Used by the **bundled Neo4j container** (`NEO4J_AUTH=${NEO4J_USER}/${NEO4J_PASSWORD}`) and passed to API/worker containers by compose so the entrypoint wrapper can derive `NEO4J_HTTP_AUTH`. Rust `Neo4jClient` itself only reads `NEO4J_HTTP_AUTH`. |
+| `NEO4J_TIMEOUT` | `5` s | HTTP transaction request timeout in seconds. |
+| `NEO4J_CONNECTION_TIMEOUT` (default `5.0`), `NEO4J_MAX_CONNECTION_POOL_SIZE` (default `50`) | Python Bolt driver settings | Replaced in Rust by pooled HTTP `reqwest::Client` with `NEO4J_TIMEOUT`. |
 
 ### 6.6 Storage, Ingestion & Graph Bounds
 | Variable | Default | Description |
 | --- | --- | --- |
-| `TENANT_DATA_ROOT` | `./tenant_data` (Python `tenant_data/`) | Root directory of per-tenant storage (`<root>/<tenant_id>/corpus.sqlite`, `ontology.json`, manifests, `.job_staging/`). Must be shared across all API and Worker nodes in a cluster. |
-| `MAX_FILE_SIZE_MB` | `30` (1..4096) | Max upload file size in MB (`CompatConfig.max_file_size_mb`); Python `api.py` enforced `30MB` on `/api/build`, `/api/build-file`, `/api/jobs/build`. |
-| `MAX_UPLOAD_BYTES` | `20971520` (20 MiB; 1..1e9) | Rust `BuildConfig.max_upload_bytes` byte limit per uploaded file. |
-| `MAX_DOCUMENT_CHARS` | `2000000` (up to 50M) | Maximum extracted characters per document. |
-| `MAX_CHUNKS_PER_BUILD` | `5000` (1..100000) | Maximum chunks per build. |
+| `TENANT_DATA_ROOT` | `./tenant_data` (Python `tenant_data/`) | Root directory of per-tenant storage (`<root>/<tenant_id>/corpus.sqlite`, `ontology.json`, manifests, `.job_staging/`). Must be shared across all API and Worker nodes in a cluster (compose mounts `/shared/tenant_data` on `/shared` `shared_data` volume). |
+| `MAX_FILE_SIZE_MB` | `30` (1..4096) | Per-file upload limit in MiB **actually enforced** by `parse_multipart_upload` (and `/graph/build-file`) with **413** `"File ... exceeds N MB limit"` (matches Python `MAX_FILE_SIZE` = 30 MiB). |
+| `MAX_UPLOAD_BYTES` | defaults to `MAX_FILE_SIZE_MB * 1048576` (`31457280` = 30 MiB) | Read into `BuildConfig.max_upload_bytes` (`config.rs`: `env.number("MAX_UPLOAD_BYTES", env.number("MAX_FILE_SIZE_MB", 30.0) * 1024.0 * 1024.0)`). Multipart handlers enforce `max_file_size_mb` directly; setting `MAX_FILE_SIZE_MB` is the reliable way to change upload limits. |
+| `MAX_DOCUMENT_CHARS` | `2000000` (up to 50M) | Maximum extracted characters per document (`validate_text_documents` / `build::validate` → 422). |
+| `MAX_CHUNKS_PER_BUILD` | `5000` (1..100000) | Maximum total chunks per build (`check_logical_chunk_budget` → 422). |
 | `QUESTION_GEN_MAX_PER_CHUNK` | `3` (0..10) | Max generated Q2Q questions per chunk (0 disables). |
-| `QUESTION_GEN_CONCURRENCY` | `4` (1..16) | Concurrent Q2Q generation calls (Rust `CompatConfig`/`BuildConfig`; compose sets `6` for workers). Python used `QUESTION_GEN_WORKERS` (default 4) for thread count — Rust reads `QUESTION_GEN_CONCURRENCY`. |
+| `QUESTION_GEN_CONCURRENCY` | `4` (1..16) | Concurrent Q2Q generation calls (`BuildConfig`). Python `QUESTION_GEN_WORKERS` is **not** read by Rust; compose passes `QUESTION_GEN_CONCURRENCY` (`6` on workers). |
 | `GRAPH_CONTEXT_MAX_RELATIONS` | `50` (1..500) | Max graph relations injected into retrieval context. |
 | `GRAPH_CONTEXT_MAX_CHARS` | `4000` (200..20000) | Max character budget of graph context summary. |
 | `GRAPH_CONTEXT_MAX_SEEDS` | `4` (1..20) | Max seed entities expanded per query. |
 | `GRAPH_BUILD_CHUNK_SIZE` | `4000` (200..50000) | Character chunk size for graph entity/relation extraction. |
 | `GRAPH_BUILD_MAX_CHUNKS` | `32` (1..500) | Max chunks processed in one graph build. |
 | `GRAPH_BUILD_CONCURRENCY` | `4` (1..16) | Concurrent graph extraction calls. |
-| `FAISS_HNSW_THRESHOLD` / `FAISS_HNSW_M` / `FAISS_HNSW_EF_CONSTRUCTION` / `FAISS_HNSW_EF_SEARCH` / `TENANT_CACHE_MAX_SIZE` | Python FAISS & index-LRU tuning | **Not applicable in Rust** — replaced by Qdrant's vector index and SQLite connections. |
+| `FAISS_HNSW_THRESHOLD` / `FAISS_HNSW_M` / `FAISS_HNSW_EF_CONSTRUCTION` / `FAISS_HNSW_EF_SEARCH` / `TENANT_CACHE_MAX_SIZE` | Python FAISS & index-LRU tuning | Replaced by Qdrant's vector index in Rust (`faiss_hnsw_threshold` is only echoed for display in `/api/cluster/status` `vector_engine`). |
 
 ### 6.7 Cache, Redis, Jobs & Cluster
 | Variable | Default | Description |
 | --- | --- | --- |
-| `REDIS_URL` | unset | When non-empty, enables L2 Redis query/embedding cache and shared `corpus_version` (`byrag:ver:<tenant>`). Example `redis://redis:6379/0`. |
+| `REDIS_URL` | unset | When non-empty, enables L2 Redis answer cache and shared `corpus_version` (`byrag:ver:<tenant>`). Example `redis://redis:6379/0`. Also enables standalone `byrag-worker` to start even without `JOB_BACKEND=redis`. |
 | `QUERY_CACHE_TTL_SECS` / `QUERY_CACHE_TTL_SECONDS` | `300` | Query cache TTL in seconds (`QUERY_CACHE_TTL_SECS` takes precedence). `0` disables query caching. |
-| `QUERY_CACHE_SIZE` | Python `512` | Python L1 query LRU size. **Rust `config.rs` currently reads `QUERY_CACHE_CAPACITY` (default 2000)**; `QUERY_CACHE_SIZE` is kept in `.env.example` for Python parity. |
-| `EMBED_CACHE_SIZE` | `2048` (Python L1 embedding LRU size) | Python L1 embed cache size; Redis L2 TTL defaults apply in Rust `TieredCache`. |
+| `QUERY_CACHE_CAPACITY` / `QUERY_CACHE_SIZE` | `512` | L1 query cache capacity. `config.rs` reads `env.number("QUERY_CACHE_CAPACITY", env.number("QUERY_CACHE_SIZE", 512.0))` (clamped 1..1e6) — **both are read**, `QUERY_CACHE_CAPACITY` wins when both are set. (In addition, `TieredCache::new` checks `QUERY_CACHE_SIZE` directly for its own `L1Store` sizing, falling back to `capacity`.) |
+| `EMBED_CACHE_SIZE` | `2048` | Used by `TieredCache::with_redis` to size its L1 embedding store (`unwrap_or(2048)`). |
 | `DISABLE_QUERY_CACHE` | `0` | `1` or `true` sets cache TTL to 0 and marks `disable_query_cache` in `CompatConfig`. |
-| `JOB_BACKEND` | `local` | `local` = in-process pool (single node, no Redis needed); `redis` = Redis distributed queue (`byrag:jobs:queue` etc.), requires `REDIS_URL`. |
-| `LOCAL_JOB_WORKERS` | `4` | In-process local job pool thread count (used when `JOB_BACKEND=local` / for local worker status reporting). |
-| `NODE_ID` | `<hostname>-<pid>` | Unique node identifier recorded in `job.worker_id` and worker heartbeat key `byrag:workers:hb:<NODE_ID>`. Set distinct values when running multiple local workers on one host. |
-| `NODE_ROLE` | `hybrid` | Reported in `/api/cluster/status` (`api` on API nodes, `worker` on worker containers in compose). |
+| `JOB_BACKEND` | `local` | `local` = in-process pool (`JobQueue::from_env` picks Redis only when `JOB_BACKEND` equals `redis` case-insensitively). For standalone `byrag-worker`, `JOB_BACKEND=redis` or `REDIS_URL` must be set. |
+| `LOCAL_JOB_WORKERS` | `4` | In-process local job pool thread count / semaphore permits (`jobs::local_workers()`). |
+| `NODE_ID` | `<hostname>-<pid>` (`/etc/hostname` or `HOSTNAME` fallback) | Unique node identifier recorded in `job.worker_id` and worker heartbeat key `byrag:workers:hb:<NODE_ID>`. Set distinct values when running multiple local workers on one host. |
+| `NODE_ROLE` | `hybrid` | Reported in `/api/cluster/status` (`api` on cluster API nodes, `hybrid` on single compose, `worker` on worker containers in compose). |
 
 ### 6.8 HTTP, CORS, Rate Limits, Web Console & Logging
 | Variable | Default | Description |
@@ -302,51 +340,76 @@ tenant isolation, SSE event framing, status codes) is preserved by `byrag-rag-se
 | `BYRAG_BIND` | fallback `0.0.0.0:{PORT}` or `0.0.0.0:8000` | Full `host:port` bind address (takes precedence over `PORT`). `Dockerfile.rust` sets `BYRAG_BIND=0.0.0.0:8000`. |
 | `PORT` | `8000` | Numeric port alternative when `BYRAG_BIND` is unset (`0.0.0.0:<PORT>`). |
 | `ALLOWED_ORIGINS` | `""` (CORS disabled) | Comma-separated allowed origins, e.g. `https://app.example.com,https://admin.example.com`. Empty list = CORS off (same as Python). |
-| `DISABLE_RATE_LIMIT` | `0` | `1` or `true` disables per-tenant request rate limiting. |
-| `RATE_LIMIT_QUERY_PER_MINUTE` | `60` (1..100000) | Rust extra: per-tenant query rate limit (per minute). |
-| `RATE_LIMIT_BUILD_PER_MINUTE` | `15` (1..100000) | Rust extra: per-tenant build rate limit (per minute). |
-| `BYRAG_STATIC_DIR` | repo `./static` natively; `/app/static` in Docker | Directory containing `index.html` and static assets for `/` and `/static/*`. `Dockerfile.rust` sets `BYRAG_STATIC_DIR=/app/static` and copies `static/` there. |
+| `DISABLE_RATE_LIMIT` | `0` | `1` or `true` disables all rate limiting (public auth per-client limits and query/build per-tenant limits). |
+| `RATE_LIMIT_QUERY_PER_MINUTE` | `60` (1..100000) | Per-tenant query rate limit (per minute) on `/api/query` and `/api/query/stream`. |
+| `RATE_LIMIT_BUILD_PER_MINUTE` | `15` (1..100000) | Per-tenant build rate limit (per minute) on `/api/build`, `/api/build/upload`, `/api/build-url` and `/graph/build`. |
+| `BYRAG_STATIC_DIR` | searched in order: `BYRAG_STATIC_DIR` → crate `../../static` (repo `static/`) → `<cwd>/static` → `/app/static` | Directory containing `index.html` and static assets for `/` and `/static/*` (`static_web.rs` `static_dir_candidates()`). `Dockerfile.rust` sets `BYRAG_STATIC_DIR=/app/static` and copies `static/` there. |
 | `RUST_LOG` | `byrag_rag=info,info` (`main.rs`), `info` (`byrag-worker`) | `tracing_subscriber` `EnvFilter` string, e.g. `byrag_rag=debug,info` or `warn`. |
 
 ### 6.9 Compose interpolation variables (used by `docker-compose.rust*.yml`, not read by Rust directly)
 | Variable | Default in compose | Purpose |
 | --- | --- | --- |
-| `NEO4J_HEAP_INITIAL` / `NEO4J_HEAP_MAX` / `NEO4J_PAGECACHE` | `1G` / `4G` / `2G` (cluster), `1G` / `2G` / `1G` (single) | Neo4j JVM heap and pagecache sizing (`NEO4J_server_memory_*` envs). |
+| `NEO4J_HEAP_INITIAL` / `NEO4J_HEAP_MAX` / `NEO4J_PAGECACHE` | `1G` / `4G` / `2G` (cluster), fixed `1G` / `2G` / `1G` (single) | Neo4j JVM heap and pagecache sizing (`NEO4J_server_memory_*` envs). |
+
+Both compose files use `env_file: [{path: .env, required: false}]` and interpolation defaults so they
+can be started **with or without** a `.env` file. `NEO4J_HTTP_AUTH` in compose defaults to `${NEO4J_HTTP_AUTH:-}`
+(empty string unless explicitly set), and a small `/bin/sh` wrapper in `entrypoint` of `api` and `worker` computes:
+
+```sh
+if [ -z "${NEO4J_HTTP_AUTH:-}" ]; then
+  NEO4J_HTTP_AUTH="Basic $(printf '%s:%s' "${NEO4J_USER:-neo4j}" "${NEO4J_PASSWORD:-password123}" | base64 | tr -d '\r\n')"
+  export NEO4J_HTTP_AUTH
+fi
+exec "$@"
+```
+
+So `docker compose -f docker-compose.rust.yml up -d` works out of the box with bundled Neo4j using only
+`NEO4J_USER` / `NEO4J_PASSWORD`, while an explicit `NEO4J_HTTP_AUTH` (`Basic ...` or `Bearer ...`) always wins.
+
+> **`.env` tip for native vs. Compose runs**: `env_file: .env` injects `.env` values into containers, which
+> take precedence over `${VAR:-default}` interpolation defaults when non-empty. `.env.example` therefore
+> leaves `QDRANT_URL`, `NEO4J_HTTP_URL`, `NEO4J_URI` and `NEO4J_HTTP_AUTH` commented out (or empty) so Compose
+> containers use `http://qdrant:6333` and `http://neo4j:7474/db/neo4j/tx/commit` rather than `localhost`
+> (which inside a container would refer to the container itself). If you copy `.env` for native host runs,
+> either uncomment the `localhost` URLs only when running natively or pass explicit container overrides.
 
 ---
 
 ## 7. Multi-Node Cluster Topology & Runbooks
 
-### 7.1 Single machine, zero extra services
+### 7.1 Single machine, zero external model/infra services (native binary)
 - `byrag-rag-server` with defaults (no `REDIS_URL`, `JOB_BACKEND=local`, `QDRANT_URL` unset, `NEO4J_HTTP_URL` unset):
-  - Works out of the box: Web Console `/`, registration/login/JWT, SQLite FTS5 corpus storage, local thread-pool jobs.
-  - Semantic vector retrieval (`Q2Q` + `Doc vector`) requires Qdrant + an embedding endpoint to index/query vectors; without them only the BM25/FTS5 channel returns results (set `use_bm25=true` or `auto_route=true` in `/api/query`).
-- Single machine with Neo4j + Qdrant containers and no Redis:
-  - `docker compose -f docker-compose.rust.single.yml up -d --build` (`JOB_BACKEND=local`, `REDIS_URL=""`, `NEO4J_HTTP_URL` and `QDRANT_URL` pointed at bundled services).
+  - Works out of the box: Web Console `/` & `/static/*`, registration/login/JWT (`form` or JSON), `/api/health`, `/metrics`, `/api/corpus/stats`, `/api/questions`, `/api/corpus` (DELETE), ontology schema CRUD/presets, and local thread-pool job plumbing.
+  - **`POST /api/build` and `/api/jobs/build` require `EMBEDDING_BASE_URL` and `QDRANT_URL`** (return `503` otherwise), because chunks are always indexed into Qdrant alongside SQLite FTS5.
+  - Querying an unbuilt tenant returns **400** `"Missing required files: ... Please rebuild the database."`.
+  - Graph endpoints that require Neo4j return **503** when `NEO4J_HTTP_URL` is unset; read-only `/graph/health` returns `{configured: false, neo4j_available: false}`, and `/graph/stats`, `/graph/data`, `/graph/documents`, `/graph/dedup/candidates` return graceful `200` empty payloads with `neo4j_available: false`.
+- Single machine with bundled Neo4j + Qdrant containers (no Redis):
+  - `docker compose -f docker-compose.rust.single.yml up -d --build` (`JOB_BACKEND=local`, `REDIS_URL=""`, `NEO4J_HTTP_URL=http://neo4j:7474/db/neo4j/tx/commit` and `QDRANT_URL=http://qdrant:6333`, automatic `NEO4J_HTTP_AUTH`). Remember to set `LLM_*` and `EMBEDDING_*` to reachable endpoints (e.g. host services via `host.docker.internal`) and `QDRANT_VECTOR_SIZE` to match your embedding model's dimension.
 
 ### 7.2 Multi-machine / multi-container cluster
 `docker-compose.rust.yml` mirrors `docker-compose.cluster.yml` and adds `qdrant` (since Rust vectors live in Qdrant, not in local FAISS files on `/shared`):
 
 ```bash
 cp .env.example .env
-# Set in .env (never commit real secrets):
-#   AUTH_SECRET_KEY=<strong-random>
+# Set in .env (never commit real secrets). NEO4J_HTTP_AUTH is optional for bundled Neo4j
+# because compose derives it from NEO4J_USER / NEO4J_PASSWORD automatically:
+#   AUTH_SECRET_KEY=<strong-random>   (or BYRAG_AUTH_SECRET_KEY)
+#   NEO4J_USER=neo4j
 #   NEO4J_PASSWORD=<strong-password>
-#   NEO4J_HTTP_AUTH=Basic <base64(neo4j:<strong-password>)>
-#   LLM_PROVIDER / LLM_BASE_URL / LLM_API_KEY / LLM_MODEL
-#   EMBEDDING_* / RERANK_* / DECISION_*
+#   LLM_PROVIDER / LLM_BASE_URL / LLM_API_KEY / LLM_MODEL  (or AZURE_OPENAI_* for azure_openai)
+#   EMBEDDING_BASE_URL / EMBEDDING_MODEL / QDRANT_VECTOR_SIZE / RERANK_* / DECISION_*
 docker compose -f docker-compose.rust.yml up -d --build --scale api=2 --scale worker=3
 ```
 
 Services started:
 - `redis` (`redis:7-alpine`, AOF `appendonly yes`, `maxmemory 2gb`, `allkeys-lru`, `redis-cli ping` healthcheck, port `6379`, volume `redis_data`).
-- `neo4j` (`neo4j:5.26-community`, heap/pagecache envs, `wget` HTTP healthcheck on `:7474`, ports `7474`/`7687`, volume `neo4j_data`).
-- `qdrant` (`qdrant/qdrant:v1.15.5`, REST `6333`/gRPC `6334`, TCP healthcheck, volume `qdrant_data`). Bundled Qdrant runs without an API key by default; if you put Qdrant behind an authenticated gateway, set `QDRANT_API_KEY` and `QDRANT_AUTH_MODE` for API/worker nodes and enable `QDRANT__SERVICE__API_KEY` on `qdrant` yourself.
-- `api` (built from `Dockerfile.rust`, `CMD` default `byrag-rag-server`, `ports: ["8000-8009:8000"]`, `NODE_ROLE=api`, `JOB_BACKEND=redis`, `REDIS_URL`, `QDRANT_URL=http://qdrant:6333`, `NEO4J_HTTP_URL=http://neo4j:7474/db/neo4j/tx/commit`, `TENANT_DATA_ROOT=/shared/tenant_data`, `AUTH_DB_PATH=/shared/auth/auth.db`, shared volume `shared_data` mounted at `/shared`, `depends_on` healthy `redis`/`neo4j`/`qdrant`). Scale with `--scale api=N` (put a load balancer in front of `8000..8009`).
-- `worker` (same image, `command: ["/usr/local/bin/byrag-worker"]`, `NODE_ROLE=worker`, same `REDIS_URL`, `QDRANT_URL`, Neo4j, shared `/shared` volume, `depends_on` healthy `redis`/`neo4j`/`qdrant`). Scale with `--scale worker=M`.
+- `neo4j` (`neo4j:5.26-community`, `NEO4J_AUTH=${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:-password123}`, heap/pagecache envs, `wget` HTTP healthcheck on `:7474`, ports `7474`/`7687`, volume `neo4j_data`).
+- `qdrant` (`qdrant/qdrant:v1.15.5`, REST `6333`/gRPC `6334`, TCP healthcheck, volume `qdrant_data`). Bundled Qdrant runs without an API key by default.
+- `api` (built from `Dockerfile.rust`, `image: byrag-rust:latest`, `command: ["/usr/local/bin/byrag-rag-server"]`, `ports: ["8000-8009:8000"]`, `NODE_ROLE=api`, `JOB_BACKEND=redis`, `REDIS_URL=redis://redis:6379/0`, `QDRANT_URL=http://qdrant:6333`, `NEO4J_HTTP_URL=http://neo4j:7474/db/neo4j/tx/commit`, `TENANT_DATA_ROOT=/shared/tenant_data`, `AUTH_DB_PATH=/shared/auth/auth.db`, shared volume `shared_data` mounted at `/shared`, `depends_on` healthy `redis`/`neo4j`/`qdrant`).
+- `worker` (same image, `command: ["/usr/local/bin/byrag-worker"]` overriding `CMD`, `NODE_ROLE=worker`, `JOB_BACKEND=${JOB_BACKEND:-redis}`, same `REDIS_URL`, `QDRANT_URL`, Neo4j, `TENANT_DATA_ROOT=/shared/tenant_data`, `AUTH_DB_PATH=/shared/auth/auth.db`, same `shared_data:/shared` volume, `healthcheck: {disable: true}`, `depends_on` healthy `redis`/`neo4j`/`qdrant`). Scale with `--scale worker=M`. Put a load balancer in front of API ports `8000..8009` when scaling `api`.
 
 **Deploying workers on separate physical machines (outside Compose):**
-1. Mount the same shared filesystem (`TENANT_DATA_ROOT`, and ideally `AUTH_DB_PATH` on the same shared storage) at the **same paths** on API and worker machines.
+1. Mount the same shared filesystem (`TENANT_DATA_ROOT`, and `AUTH_DB_PATH` on shared storage or replicated consistently) at the **same paths** on API and worker machines, and set the same `AUTH_SECRET_KEY`.
 2. Run:
    ```bash
    JOB_BACKEND=redis REDIS_URL=redis://<redis-host>:6379/0 \
@@ -355,32 +418,37 @@ Services started:
    AUTH_SECRET_KEY="$AUTH_SECRET_KEY" \
    QDRANT_URL=http://<qdrant-host>:6333 \
    NEO4J_HTTP_URL=http://<neo4j-host>:7474/db/neo4j/tx/commit \
-   NEO4J_HTTP_AUTH="Basic $(printf 'neo4j:<password>' | base64)" \
+   NEO4J_HTTP_AUTH="Basic $(printf '%s:%s' 'neo4j' '<password>' | base64)" \
    NEO4J_URI=bolt://<neo4j-host>:7687 \
-   ./byrag-worker
+   ./rust/target/release/byrag-worker
    ```
 3. Alternatively run workers in containers with an NFS volume:
    ```bash
-   docker run -d --name byrag-worker-1 --restart unless-stopped \
+   docker run -d --name byrag-worker-1 --restart unless-stopped --no-healthcheck \
      -e JOB_BACKEND=redis -e REDIS_URL=redis://<redis-host>:6379/0 \
+     -e TENANT_DATA_ROOT=/shared/tenant_data \
+     -e AUTH_DB_PATH=/shared/auth/auth.db \
+     -e AUTH_SECRET_KEY="$AUTH_SECRET_KEY" \
      -e NEO4J_HTTP_URL=http://<neo4j-host>:7474/db/neo4j/tx/commit \
      -e NEO4J_HTTP_AUTH="$NEO4J_HTTP_AUTH" \
-     -v byrag-shared:/shared \
+     -e NEO4J_URI=bolt://<neo4j-host>:7687 \
+     -e QDRANT_URL=http://<qdrant-host>:6333 \
      --mount type=nfs,src=nfs.example:/export/byrag,dst=/shared \
      byrag-rust:latest /usr/local/bin/byrag-worker
    ```
 
 **Permissions on named volumes:** `Dockerfile.rust` creates user `byrag` (uid/gid `10001`) and
 pre-creates `/shared/tenant_data`, `/shared/auth`, `/app/tenant_data` owned by `byrag:byrag`, so
-fresh Docker named volumes inherit writable ownership. If you mount an **existing** host
-directory or pre-populated root-owned volume at `/shared` and get permission errors, either
+fresh Docker named volumes inherit writable ownership (also mount paths you create yourself only
+under pre-chowned paths, or pre-chown them). If you mount an **existing** host directory or
+pre-populated root-owned volume at `/shared` and get permission errors, either
 `chown -R 10001:10001 <host-dir>` on the host or run a one-off:
 `docker compose -f docker-compose.rust.yml run --rm --user root api chown -R byrag:byrag /shared`.
 
 ### 7.3 Health & verification
 - Container healthcheck (built into `Dockerfile.rust`):
   `curl -fsS http://127.0.0.1:8000/api/health` every 30s (timeout 5s, 3 retries).
-  > **Compose worker healthcheck note**: `Dockerfile.rust`'s `HEALTHCHECK` calls `curl http://127.0.0.1:8000/api/health`, which only applies to `byrag-rag-server` processes (a worker container doesn't listen on port 8000, so Docker would mark a worker container `unhealthy` in `docker ps` even though the worker loop is healthy). Therefore `worker` in `docker-compose.rust.yml` explicitly sets `healthcheck: {disable: true}`; worker liveness for cluster orchestration is published through Redis heartbeats (`byrag:workers:hb:<NODE_ID>`, 20s TTL) and `/api/cluster/status`. If you run standalone `docker run` workers, pass `--no-healthcheck`.
+  > **Compose worker healthcheck note**: a worker container doesn't listen on port 8000, so `worker` in `docker-compose.rust.yml` explicitly sets `healthcheck: {disable: true}`; worker liveness is published via Redis heartbeats (`byrag:workers:hb:<NODE_ID>`, 20s TTL) and `/api/cluster/status`. If you run standalone `docker run` workers without compose, pass `--no-healthcheck` (or `--entrypoint` / `--health-cmd=none`).
 - Smoke test without Docker: `scripts/rust-smoke.sh` (see §8).
 
 ---
@@ -388,31 +456,89 @@ directory or pre-populated root-owned volume at `/shared` and get permission err
 ## 8. Smoke Testing and Black-Box Parity Tests
 
 - **Rust binary smoke test** (`scripts/rust-smoke.sh`): starts `byrag-rag-server` in a temp dir on a
-  free port with dummy auth secret and zero external endpoints, checks:
-  `GET /api/health` (200 + `status: "ok"`), `POST /api/auth/register` (201),
-  `POST /api/auth/token` form-urlencoded (200 + `access_token`), `GET /` (200 HTML),
-  `GET /api/corpus/stats` with Bearer token (200). Kills the server via `trap` on exit.
-  - By default `AUTH_SECRET_KEY` and `TENANT_DATA_ROOT`/`AUTH_DB_PATH` are pointed at a temp dir, so no
-    real credentials or repo files are touched.
-  - Pass `BYRAG_SMOKE_USE_ENV=1` to keep ambient `REDIS_URL`/`QDRANT_URL`/model env vars.
-- **Python tests**: `pytest -v` runs the original Python unit/API tests.
-- **Rust tests**: `cargo test -p byrag-rag` runs unit and integration tests (with mock upstream HTTP
+  free loopback port with dummy `AUTH_SECRET_KEY` and zero external endpoints, checks:
+  `GET /api/health` (200 + `status: "ok"`), `POST /api/auth/register` (201 + `tenant_id`/`username`),
+  `POST /api/auth/token` form-urlencoded (200 + `access_token`), `GET /` (200 HTML `<html`),
+  `GET /api/corpus/stats` with Bearer token (200 + `tenant_id`/`total_chunks`), then prints `SMOKE OK`.
+  - Set `BINARY=/path/to/byrag-rag-server` to test a specific binary; otherwise it uses
+    `rust/target/release/byrag-rag-server` if present, else builds debug via cargo.
+  - Pass `BYRAG_SMOKE_USE_ENV=1` to keep ambient `REDIS_URL`/`QDRANT_URL`/model env vars, or
+    `BYRAG_SMOKE_ENV='K1=V1 K2=V2'` to inject specific variables.
+
+  ```bash
+  scripts/rust-smoke.sh
+  BINARY=rust/target/release/byrag-rag-server scripts/rust-smoke.sh
+  ```
+- **Original Python parity black-box acceptance suite** (`scripts/original_parity/run_original_parity.py`, stdlib-only):
+  spawns real `byrag-rag-server` (and `byrag-worker` for the cross-process Redis scenario) against
+  stateful mock HTTP upstreams (LLM/embeddings/rerank/decision/Qdrant/Neo4j Cypher) and an in-process
+  RESP2 Redis mock (or `--redis-url` for a real Redis). Covers 17 numbered end-to-end scenarios,
+  including all 44 routes + auth matrix, `AUTH_SECRET_KEY`, SSRF `/api/build-url`, PDF/DOCX/GBK/BOM-CSV loaders,
+  incremental `<stem>_<hash8>` builds, SSE/query flags/cache invalidation, Ontology presets/suggest/audit,
+  full graph lifecycle + dedup/merge/migrate, Neo4j offline graceful responses, 429 rate limiting, and
+  Redis `LPUSH`/`BRPOP` cross-process jobs.
+
+  ```bash
+  python3 scripts/original_parity/run_original_parity.py \
+    --bin rust/target/release/byrag-rag-server \
+    --worker-bin rust/target/release/byrag-worker
+  ```
+- **Python reference tests**: `pytest -v` runs the original Python unit/API tests.
+- **Rust unit/integration tests**: `cargo test -p byrag-rag` runs unit and integration tests (with mock upstream HTTP
   services; no external services or network needed).
 
 ---
 
-## 9. Notes for Integrators (Environment Keys `config.rs` Must Read)
+## 9. Verification Status
 
-Keys passed by `docker-compose.rust.yml` / `docker-compose.rust.single.yml` that parity workers
-(Workers A/B1/B2) must ensure are honored end-to-end:
+The parity implementation is complete and verified (scaffold-era integrator TODOs are closed):
 
-1. `AUTH_SECRET_KEY` vs `BYRAG_AUTH_SECRET_KEY` — already aliased in `config.rs` (`BYRAG_AUTH_SECRET_KEY` then `AUTH_SECRET_KEY`); ensure every component (jobs/cache status, token handler) uses `config.auth.secret` and never reads env directly with a different precedence.
-2. `JOB_BACKEND` and `LOCAL_JOB_WORKERS` — read by `jobs.rs` (`JobQueue::from_env`); `byrag-worker` requires `JOB_BACKEND=redis` and `REDIS_URL` (or defaults `JOB_BACKEND` to `redis` like Python `worker.py` when `REDIS_URL` is set).
-3. `REDIS_URL` — read by `cache_tiered.rs` (`TieredCache::with_redis`, `CorpusVersions::with_redis`) and `jobs.rs`. Also handle `state.rs` calling `CorpusVersions::new` / `TieredCache::new` (which read `REDIS_URL` internally).
-4. `NEO4J_HTTP_URL` and `NEO4J_HTTP_AUTH` — read by `config.rs` into `Neo4jConfig`; all graph handlers (including Worker A's `http_graph_extra.rs` and ontology audit/dedup/migrate) must use `state.neo4j` (`Neo4jClient`) rather than attempting Bolt connections. `NEO4J_URI` is for TCP reachability probes; `NEO4J_USER`/`NEO4J_PASSWORD` can be used to derive `Basic ...` as a convenience fallback if `NEO4J_HTTP_AUTH` is unset.
-5. `QDRANT_ENSURE_COLLECTIONS` — read in `main.rs` startup bootstrap (`!= "0"`).
-6. `BYRAG_STATIC_DIR` — must be read by `static_web.rs` when serving `/` and `/static/{*path}` (Docker sets `/app/static`; native default should fall back to repo `static/`). Current scaffold `static_web.rs` has placeholder bodies owned by Worker B1.
-7. `MAX_FILE_SIZE_MB` vs `MAX_UPLOAD_BYTES` — multipart handlers (`ingest_pipeline.rs`, `/graph/build-file`, `jobs.rs` staging) should enforce `max_file_size_mb` (`MAX_FILE_SIZE_MB`, default 30 MB = 31,457,280 bytes per Python `api.py`) rather than the smaller `MAX_UPLOAD_BYTES` (20 MiB) default so 25 MB uploads behave like Python. Otherwise set `MAX_UPLOAD_BYTES` ≥ `MAX_FILE_SIZE_MB * 1048576` in env.
-8. `QUERY_CACHE_SIZE` vs `QUERY_CACHE_CAPACITY` — `config.rs` reads `QUERY_CACHE_CAPACITY` (default 2000); Python uses `QUERY_CACHE_SIZE` (default 512). For full env parity add `QUERY_CACHE_SIZE` as an alias if desired.
-9. `LLM_MODEL` vs `DEPLOYMENT_NAME` — `config.rs` reads `LLM_MODEL` only; document tells users to set `LLM_MODEL` explicitly.
-10. `QUESTION_GEN_CONCURRENCY` vs Python `QUESTION_GEN_WORKERS` — compose passes `QUESTION_GEN_CONCURRENCY` (already in `config.rs`); Python `QUESTION_GEN_WORKERS` is not read by Rust.
+- **HTTP surface & auth**:
+  - All **44** Python `api.py` routes are registered natively in `byrag-rag-server` (route #3 in the
+    black-box suite verifies all 44 exist and enforce Python's exact auth matrix), plus static console
+    `/` and `/static/{*path}` (`BYRAG_STATIC_DIR`, `/app/static` in Docker) and `/api/build/upload`.
+  - OAuth2 form login (`application/x-www-form-urlencoded`) and JSON login on `/api/auth/token`;
+    `AUTH_SECRET_KEY` honored as alias of `BYRAG_AUTH_SECRET_KEY`; duplicate username checked before
+    password strength (`400 "Username already exists."`).
+  - Error sanitization & status codes: upstream LLM/embedding/Neo4j/Qdrant failures → **500** with
+    `"(Reference: <id>)"` and no leaked upstream bodies/secrets; unconfigured dependencies → **503**;
+    validation errors → **422**; unbuilt-tenant query (including after `DELETE /api/corpus`) and
+    `/api/query/stream` pre-stream validation → **400 JSON** `"Missing required files: ... Please rebuild the database."`;
+    built tenant with no matches → **200** `"No relevant documents found for your query."`.
+- **LLM providers**: `openai_responses` (Responses API + SSE), `openai_compatible` (explicit or
+  auto-selected via `LLM_BASE_URL` + `LLM_USE_RESPONSES_API=0`), and **`azure_openai`** (aliases `azure`,
+  auto-detected when `AZURE_OPENAI_ENDPOINT` is set and `LLM_BASE_URL`/`LLM_PROVIDER` unset, `api-key`
+  header, `/openai/deployments/<model>/chat/completions?api-version=...` default `2024-10-21`,
+  `LLM_MODEL` or `DEPLOYMENT_NAME`). Verified in unit tests (`config.rs`, `clients/llm.rs`) and live
+  Docker containers.
+- **Ingestion & query pipeline**:
+  - Loaders for `.txt`/`.md`/`.pdf`/`.docx`/`.csv` and UTF-8 (BOM) / GB18030 / GBK / Latin-1 encodings.
+  - Multipart incremental build with Python defaults (`chunk_sizes="500"`, `use_bm25=false`,
+    `generate_questions=true`), SHA-256 hash dedup (`"No new documents to process."`), `<stem>_<hash8><ext>`
+    disambiguation, and JSON replace-by-name extension.
+  - SSRF-protected `/api/build-url` (scheme/IP/DNS/redirect validation).
+  - L1 + Redis L2 cache with `corpus_version` (`byrag:ver:<tenant>`), cross-node L2 hits, and fail-open behavior.
+- **Graph, Ontology & async jobs**:
+  - Ontology schema CRUD, 4 presets, apply preset, LLM `suggest`, and Neo4j `audit` (503 when Neo4j unavailable).
+  - All **22 `/graph/*` endpoints** (routes #23–#44) implemented via Neo4j HTTP Transaction API using
+    `state.neo4j`, with `graph_health` returning only `{configured, neo4j_available}` and graceful offline
+    payloads on `/graph/stats`, `/graph/data`, `/graph/documents`, `/graph/dedup/candidates`. Query aliases
+    `keyword`/`q` and `from_entity`/`to_entity` (`from`/`to`) verified.
+  - Local in-process job pool (`JOB_BACKEND=local`) and distributed Redis queue (`JOB_BACKEND=redis`) with
+    `byrag-worker` (`BRPOP byrag:jobs:queue`, 20s TTL heartbeats, tenant-scoped job status, clean `SIGTERM` exit).
+- **Verified commands / environments**:
+  - `scripts/rust-smoke.sh` against `byrag-rag-server` → **`SMOKE OK`**.
+  - `python3 scripts/original_parity/run_original_parity.py` (17 scenarios, including real `byrag-worker`
+    cross-process Redis jobs and mocked Neo4j Cypher) → **17 passed, 0 failed**.
+  - Docker image `Dockerfile.rust` built (`byrag-rust:parity-final`, ~135 MB runtime image with both binaries
+    and `/app/static`) and exercised end-to-end with a Python mock HTTP upstream on `host.docker.internal`
+    and a real `redis:7-alpine` container: health, auth, static console, multipart build with real Qdrant PUT
+    requests observed, dedup/disambiguation, SSE, cross-node Redis L2 hit from a fresh container,
+    `byrag-worker` processing a submitted `/api/jobs/build` job to `completed` via `command` override and
+    clean `SIGTERM` exit, `azure_openai` auto-detection and `openai_compatible` auto-detection, 500 Reference
+    sanitization and 503 unconfigured responses.
+  - Full `docker-compose.rust.yml` stack tested with **real** `neo4j:5.26-community`, `qdrant/qdrant:v1.15.5`,
+    `redis:7-alpine` and `--scale api=2 --scale worker=3` **without setting `NEO4J_HTTP_AUTH`**: automatic
+    `Basic base64(user:password)` derivation authenticated against real Neo4j, graph build and stats succeeded
+    across both API replicas, vectors were upserted into real Qdrant, and all 3 worker heartbeats appeared
+    in `/api/cluster/status`.

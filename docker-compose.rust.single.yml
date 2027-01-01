@@ -4,7 +4,9 @@
 # Neo4j and Qdrant, and NO Redis. Ideal for a single machine / quick start.
 #
 # Prerequisites (.env in this directory or exported shell environment):
-#   NEO4J_HTTP_AUTH=Basic $(printf 'neo4j:<your-neo4j-password>' | base64)
+#   Optional NEO4J_USER / NEO4J_PASSWORD (defaults neo4j / password123).
+#   When NEO4J_HTTP_AUTH is unset, the container entrypoint computes
+#   Basic base64(NEO4J_USER:NEO4J_PASSWORD) automatically for the bundled Neo4j.
 #
 # Usage:
 #   docker compose -f docker-compose.rust.single.yml up -d --build
@@ -45,8 +47,21 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.rust
+    image: byrag-rust:latest
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -z "$${NEO4J_HTTP_AUTH:-}" ]; then
+          NEO4J_HTTP_AUTH="Basic $$(printf '%s:%s' "$${NEO4J_USER:-neo4j}" "$${NEO4J_PASSWORD:-password123}" | base64 | tr -d '\r\n')"
+          export NEO4J_HTTP_AUTH
+        fi
+        exec "$$@"
+      - --
+    command: ["/usr/local/bin/byrag-rag-server"]
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       - NODE_ROLE=hybrid
       - JOB_BACKEND=local
@@ -59,9 +74,11 @@ services:
       - QDRANT_DOCUMENTS_COLLECTION=${QDRANT_DOCUMENTS_COLLECTION:-byrag_documents}
       - QDRANT_QUESTIONS_COLLECTION=${QDRANT_QUESTIONS_COLLECTION:-byrag_questions}
       - QDRANT_VECTOR_SIZE=${QDRANT_VECTOR_SIZE:-1024}
+      - NEO4J_USER=${NEO4J_USER:-neo4j}
+      - NEO4J_PASSWORD=${NEO4J_PASSWORD:-password123}
       - NEO4J_URI=bolt://neo4j:7687
       - NEO4J_HTTP_URL=http://neo4j:7474/db/neo4j/tx/commit
-      - NEO4J_HTTP_AUTH=${NEO4J_HTTP_AUTH:?set NEO4J_HTTP_AUTH to Basic base64(NEO4J_USER:NEO4J_PASSWORD)}
+      - NEO4J_HTTP_AUTH=${NEO4J_HTTP_AUTH:-}
       - TENANT_DATA_ROOT=/app/tenant_data
       - AUTH_DB_PATH=/app/tenant_data/auth.db
     ports:

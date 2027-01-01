@@ -4,34 +4,36 @@ BY_RAG_V2 是融合了 **Hybrid RAG（Q2Q + Vector + 双语 BM25 + RRF）** 与 
 
 ## Rust 实现（推荐运行方式）
 
-本仓库提供完整的 Rust 实现（`byrag-rag` crate，Axum 服务）。**Rust 二进制是推荐的运行方式**；仓库中的 Python 文件（`api.py`、`worker.py` 等）保留作为接口契约参考与黑盒一致性测试基准。
+本仓库提供完整的 Rust 实现（`byrag-rag` crate，Axum 服务），与原始 Python `api.py` / `worker.py` 保持 **HTTP 接口契约一致**（全部 **44** 个 Python 路由 + `/static/*` + OAuth2 form 登录与 JSON 登录 + `AUTH_SECRET_KEY` 别名）。**Rust 二进制是推荐的运行方式**；仓库中的 Python 文件保留作为接口契约参考与黑盒一致性测试基准。
 
 - **两个二进制**（均来自 workspace 包 `byrag-rag`）：
-  - `byrag-rag-server` — HTTP API + Web 控制台服务（默认监听 `0.0.0.0:8000`）；
-  - `byrag-worker` — 独立分布式构建/构图 Worker（消费 Redis 队列 `byrag:jobs:queue` 并写入心跳 `byrag:workers:hb:*`）。
-- **内部存储差异（HTTP 契约保持一致）**：Python 的本地 FAISS `.faiss` + pickle + `bm25_model.pkl` 在 Rust 中替换为 **Qdrant（`byrag_documents` + `byrag_questions` 两个向量集合）+ 每租户 SQLite FTS5（`<TENANT_DATA_ROOT>/<tenant_id>/corpus.sqlite`）**；Ontology 仍持久化于 `<TENANT_DATA_ROOT>/<tenant_id>/ontology.json`；Neo4j 节点/关系模型同为 `(:Entity)` / `[:RELATES]` 且按 `tenant_id` 隔离。注意：**Neo4j 需同时配置 `NEO4J_HTTP_URL`（Rust 通过 HTTP Transaction API 执行 Cypher）和 `NEO4J_HTTP_AUTH`（原样发送的 `Basic ...` 头）**，Python 原生的 Bolt `NEO4J_USER`/`NEO4J_PASSWORD` 方式在 Rust 中仅用于 TCP 探活。
-- **完整对照参考**（全部 44 个 Python 路由、Worker、Redis 键、全部环境变量、内部存储差异说明）：见 **[`docs/RUST_PARITY.md`](docs/RUST_PARITY.md)**。
+  - `byrag-rag-server` — HTTP API + Web 控制台服务（默认监听 `BYRAG_BIND`，或 `0.0.0.0:${PORT}`，默认 `0.0.0.0:8000`）；
+  - `byrag-worker` — 独立分布式构建/构图 Worker（消费 Redis 队列 `byrag:jobs:queue` 并写入 20s TTL 心跳 `byrag:workers:hb:*`，收到 `SIGINT`/`SIGTERM` 干净退出）。
+- **LLM 协议原生支持三种**：`openai_responses`（OpenAI Responses API `/responses`）、`openai_compatible`（Chat Completions `/chat/completions`，也可在设置 `LLM_BASE_URL` 时通过 `LLM_USE_RESPONSES_API=0` 自动选中）以及 **`azure_openai`**（别名 `azure`，原生 Azure Chat Completions，支持 `api-key` 请求头与 `?api-version=`）。
+- **内部存储差异（HTTP 契约保持一致）**：Python 的本地 FAISS `.faiss` + pickle + `bm25_model.pkl` 在 Rust 中替换为 **Qdrant（`byrag_documents` + `byrag_questions` 两个向量集合）+ 每租户 SQLite FTS5（`<TENANT_DATA_ROOT>/<tenant_id>/corpus.sqlite`）**；Ontology 仍持久化于 `<TENANT_DATA_ROOT>/<tenant_id>/ontology.json`（格式与 Python 兼容）；Neo4j 节点/关系模型同为 `(:Entity)` / `[:RELATES]` 且按 `tenant_id` 隔离，**但 Rust 通过 Neo4j HTTP Transaction API 执行 Cypher**（`POST {NEO4J_HTTP_URL}`，请求头 `Authorization: {NEO4J_HTTP_AUTH}` 原样发送），Bolt `NEO4J_URI` 仅用于 TCP 连通性探活。用户库仍是兼容的 SQLite `AUTH_DB_PATH` + bcrypt + HS256 JWT。
+- **完整对照参考与验证状态**（44 路由逐条映射、Worker、Redis 键、全部环境变量、内部存储差异、错误码与脱敏规则、验证清单）：见 **[`docs/RUST_PARITY.md`](docs/RUST_PARITY.md)**。
 
 ### 1. 原生构建与运行（cargo）
 
 `.cargo/config.toml` 将 workspace 的 `target-dir` 设为 `rust/target`，因此编译产物位于 `rust/target/{debug,release}/`（若设置了环境变量 `CARGO_TARGET_DIR` 则以该变量为准）：
 
 ```bash
-# 编译 server + worker 两个 release 二进制（MSRV 1.89；workspace 声明 rust-version = 1.85）
-cargo build --release --locked -p byrag-rag --bins
+# 编译 server + worker 两个 release 二进制（CI 可加 --locked）
+cargo build --release -p byrag-rag --bins
 
 # 产物路径：
 #   rust/target/release/byrag-rag-server
 #   rust/target/release/byrag-worker
 
-# 准备环境变量（复制模板并填写密钥与模型端点）
-cp .env.example .env
-# Rust 二进制本身不自动加载 .env 文件（Python 使用 python-dotenv），启动前请先导出：
+# 准备环境变量：Rust 二进制本身不自动加载 .env（Python 使用 python-dotenv），启动前请导出。
+# 注意：仓库内 .env.example 若为 CRLF 换行，可先转为 LF 再 source：
+tr -d '\r' < .env.example > .env
+# 编辑 .env 填入真实密钥与模型端点后导出：
 set -a; source .env; set +a
-# 至少设置认证密钥（Rust 同时识别 BYRAG_AUTH_SECRET_KEY 与 AUTH_SECRET_KEY）：
+# 至少设置认证密钥（同时识别 BYRAG_AUTH_SECRET_KEY 与 AUTH_SECRET_KEY，前者优先）：
 export AUTH_SECRET_KEY="请替换为随机生成的32字节以上密钥"
 
-# 1) 单机模式（零额外服务：本地任务线程池 + L1 内存缓存；如配置了 Qdrant/Neo4j 则自动接入）
+# 1) 单机启动（本地任务线程池 JOB_BACKEND=local + L1 内存缓存）
 ./rust/target/release/byrag-rag-server
 # 自定义监听地址：BYRAG_BIND=0.0.0.0:8000（或 PORT=8000）./rust/target/release/byrag-rag-server
 
@@ -39,77 +41,119 @@ export AUTH_SECRET_KEY="请替换为随机生成的32字节以上密钥"
 export REDIS_URL=redis://<redis-host>:6379/0
 export JOB_BACKEND=redis
 export TENANT_DATA_ROOT=/mnt/shared/tenant_data          # 所有 API 与 Worker 共享的目录（NFS/EFS）
+export AUTH_DB_PATH=/mnt/shared/auth/auth.db             # 共享同一 auth.db 使跨节点 JWT 与账户一致
 export QDRANT_URL=http://<qdrant-host>:6333
 export NEO4J_HTTP_URL=http://<neo4j-host>:7474/db/neo4j/tx/commit
-export NEO4J_HTTP_AUTH="Basic $(printf 'neo4j:<password>' | base64)"
+# 原生二进制直接原样发送 NEO4J_HTTP_AUTH，因此需手动带上 Basic 或 Bearer 前缀：
+export NEO4J_HTTP_AUTH="Basic $(printf '%s:%s' 'neo4j' '<password>' | base64)"
 export NEO4J_URI=bolt://<neo4j-host>:7687
 
 # API 节点（可跨机器启动 N 份，前置 Caddy/Nginx 负载均衡）
 ./rust/target/release/byrag-rag-server
 
-# Worker 节点（可跨机器启动 M 份；消费 Redis 分布式任务队列）
+# Worker 节点（可跨机器启动 M 份；需 JOB_BACKEND=redis 或已设置 REDIS_URL）
 JOB_BACKEND=redis REDIS_URL=redis://<redis-host>:6379/0 \
 TENANT_DATA_ROOT=/mnt/shared/tenant_data \
+AUTH_DB_PATH=/mnt/shared/auth/auth.db \
 ./rust/target/release/byrag-worker
 ```
 
-> **多节点共享目录提示**：异步任务（`/api/jobs/build`）会把待处理文件暂存在 `<TENANT_DATA_ROOT>/<tenant_id>/.job_staging/` 下。要让远程 Worker 读到 API 节点写入的暂存文件，`TENANT_DATA_ROOT` 必须指向共享文件系统（或 Docker 中的同一个卷挂载到相同路径）。
-> **多节点认证一致性**：所有 API 节点与 Worker 节点必须使用相同的 `AUTH_SECRET_KEY`（或 `BYRAG_AUTH_SECRET_KEY`）、相同的 `AUTH_DB_PATH`（共享文件系统上的 SQLite），否则跨节点签发的 JWT 无法互相验证。`REDIS_URL` 启用 L2 缓存与跨节点 `corpus_version` 失效同步（无需 Redis 时仅单机 L1 缓存有效）。
+> **零外部服务与入库前置条件**：不配置 `QDRANT_URL`、`NEO4J_HTTP_URL`、`REDIS_URL` 直接运行 `byrag-rag-server` 时，Web 控制台 `/`、注册登录/JWT、健康检查/指标、Ontology 读写/预设、corpus 统计与本地任务队列均可正常工作；**但 `POST /api/build`、`/api/jobs/build` 需要向量入库，要求已配置 `EMBEDDING_BASE_URL` 和 `QDRANT_URL`（未配置返回 HTTP 503）**。图谱写查询在未配置 `NEO4J_HTTP_URL` 时返回 503，而 `/graph/health` 返回 `{configured: false, neo4j_available: false}`，`/graph/stats` 等只读接口优雅返回空数据。
+>
+> **多节点一致性提示**：异步任务会把待处理文件暂存在 `<TENANT_DATA_ROOT>/<tenant_id>/.job_staging/` 下，因此所有 API 与 Worker 的 `TENANT_DATA_ROOT` 必须指向同一共享文件系统（或 Docker 中挂载同一卷到相同路径），并使用相同的 `AUTH_SECRET_KEY` 与 `AUTH_DB_PATH`。设置 `REDIS_URL` 可启用跨节点共享的 L2 答案缓存与 `corpus_version`（`byrag:ver:<tenant>`）同步。
+>
+> **状态码与错误脱敏**：上游服务失败（LLM / Embedding / Neo4j / Qdrant 调用出错）返回 **HTTP 500**，`detail` 形如 `"The llm service failed (Reference: <id>)"`，绝不外泄上游原始响应体、密钥或内网地址；依赖未配置/不可用返回 **503**；参数校验失败返回 **422**；未构建语料的租户（包括 `DELETE /api/corpus` 之后）调用 `/api/query` 返回 **400** `"Missing required files: corpus index. Please rebuild the database."`（`/api/query/stream` 在开启 SSE 流之前同样以 JSON 返回 400/422）；已构建租户但无匹配文档时返回 **200** `"No relevant documents found for your query."`。重复用户名在密码强度校验之前判定，返回 400 `"Username already exists."`。
 
-### 2. Docker 部署（`Dockerfile.rust` + Compose）
+### 2. 模型端点配置（含原生 Azure OpenAI）
 
-`Dockerfile.rust` 是多阶段构建：产出单一运行时镜像（内置 `byrag-rag-server`、`byrag-worker` 与 `/app/static` 控制台静态文件，默认用户 `byrag` uid 10001，`CMD` 默认为 `byrag-rag-server`，Worker 服务通过 `command:` 覆盖为 `byrag-worker`）。
+**OpenAI Responses（默认）** 或 **OpenAI 兼容 Chat Completions**：
+
+```bash
+# Responses API
+export LLM_PROVIDER=openai_responses LLM_BASE_URL=http://gpu-host:8000/v1 LLM_API_KEY=... LLM_MODEL=...
+# Chat Completions（也可不设 LLM_PROVIDER，设 LLM_BASE_URL 且 LLM_USE_RESPONSES_API=0）
+export LLM_PROVIDER=openai_compatible LLM_BASE_URL=http://gpu-host:8000/v1 LLM_API_KEY=... LLM_MODEL=...
+```
+
+**Azure OpenAI Chat Completions（原生支持）**：使用 `api-key` 请求头调用 `{AZURE_OPENAI_ENDPOINT}/openai/deployments/<model>/chat/completions?api-version=<version>`，不发送 `Bearer` 头：
+
+```bash
+export LLM_PROVIDER=azure_openai            # 别名 azure 亦可；若省略 LLM_PROVIDER 且未设 LLM_BASE_URL、设置了 AZURE_OPENAI_ENDPOINT，会自动识别为 azure_openai
+export AZURE_OPENAI_ENDPOINT="https://<your-resource>.openai.azure.com"
+export AZURE_OPENAI_API_KEY="<your-azure-api-key>"   # azure_openai 读取此变量（非 LLM_API_KEY）
+export DEPLOYMENT_NAME="gpt-4o"                      # 部署名；也可用 LLM_MODEL（LLM_MODEL 优先于 DEPLOYMENT_NAME）
+export AZURE_OPENAI_API_VERSION="2024-10-21"         # 默认值即 2024-10-21，可省略
+# 注意：azure_openai 的超时/重试沿用 LLM_TIMEOUT（默认 120s）与 LLM_MAX_RETRIES（默认 2）；
+# Azure Embedding 请使用通用 EMBEDDING_BASE_URL / EMBEDDING_API_KEY / EMBEDDING_MODEL 配置。
+```
+
+> **Qdrant 维度匹配**：`QDRANT_VECTOR_SIZE` 默认 `1024`（适配 Jina v5 small）。若你的 `EMBEDDING_MODEL` 输出维度不同，请务必同步设置 `QDRANT_VECTOR_SIZE`（对已有集合更改维度需重建集合）。
+
+### 3. Docker 部署（`Dockerfile.rust` + Compose）
+
+`Dockerfile.rust` 是多阶段构建（运行时基于 `debian:bookworm-slim`，非 root 用户 `byrag` uid/gid `10001`）：产出单一镜像（约 135MB，内置 `/usr/local/bin/byrag-rag-server`、`/usr/local/bin/byrag-worker` 与 `/app/static` 控制台静态文件，`ENV BYRAG_STATIC_DIR=/app/static`，默认 `CMD ["/usr/local/bin/byrag-rag-server"]`、无 `ENTRYPOINT`，Worker 通过 `command:` 覆盖）。
 
 **单机轻量模式（`api` + `neo4j` + `qdrant`，无 Redis，`JOB_BACKEND=local`）**：
 
 ```bash
 cp .env.example .env
-# 编辑 .env：填入模型/Embedding/Rerank 端点与密钥，以及：
-#   NEO4J_HTTP_AUTH=Basic <base64 of "neo4j:<NEO4J_PASSWORD>">  (可用 printf 'neo4j:你的密码' | base64 生成)
-# 或用环境变量直接传给 compose：
-export NEO4J_HTTP_AUTH="Basic $(printf 'neo4j:password123' | base64)"
+# 编辑 .env：填写模型/Embedding 端点、EMBEDDING_MODEL 对应维度的 QDRANT_VECTOR_SIZE 与 AUTH_SECRET_KEY
 docker compose -f docker-compose.rust.single.yml up -d --build
+# 或使用预构建镜像名（compose 默认镜像名 byrag-rust:latest）：
+docker compose -f docker-compose.rust.single.yml up -d
 ```
 
 **多机水平扩展集群模式（`redis` + `neo4j` + `qdrant` + 可伸缩 `api` / `worker`）**：
 
 ```bash
-cp .env.example .env   # 同上，填写模型密钥和 NEO4J_HTTP_AUTH
+cp .env.example .env   # 填写模型端点与密钥（NEO4J_HTTP_AUTH 可留空，compose 会自动生成）
 docker compose -f docker-compose.rust.yml up -d --build --scale api=2 --scale worker=3
+# 不带 --build 时也可直接拉取/复用已构建镜像启动：
+docker compose -f docker-compose.rust.yml up -d --scale api=2 --scale worker=3
 ```
 
-访问与扩容说明：
-- **Web 控制台**：`http://localhost:8000/`（静态资源位于 `/static/*`）。集群 compose 中 `api` 映射 `8000-8009:8000`，扩容后建议前置 Nginx/Caddy 分发到多个 API 容器端口。
-- **原生零额外服务启动**（连 Qdrant/Neo4j 都不启动）：直接在本机运行 `./rust/target/release/byrag-rag-server`（不设置 `QDRANT_URL`、`NEO4J_HTTP_URL`、`REDIS_URL` 时，向量与图谱通道优雅降级跳过，认证、控制台、健康检查、本地任务照常工作）。若需纯内存/本地向量开箱体验而不部署 Qdrant，向量语义通道需要 Qdrant 才能写入与召回（词法 BM25/FTS5 通道本地可用，只要 `use_bm25=true` 或开启自动路由）。
-- **镜像体积与构建上下文**：`Dockerfile.rust` 只拷贝 `Cargo.toml`、`Cargo.lock`、`.cargo/`、`rust/` 与 `static/`，不会把本地 `target/` 或 Python 缓存打进镜像。
-- **Worker 覆盖命令的原理**：`Dockerfile.rust` 使用 `CMD ["/usr/local/bin/byrag-rag-server"]`（无 `ENTRYPOINT`），因此 compose 中 `command: ["/usr/local/bin/byrag-worker"]` 或 `docker run <image> /usr/local/bin/byrag-worker` 可直接切换角色。
+**`NEO4J_HTTP_AUTH` 如何设置（重要）**：
+- Rust 客户端把 `NEO4J_HTTP_AUTH` **原样**放进 HTTP `Authorization` 头，因此它的值必须包含认证方案前缀（`Basic ...` 或 `Bearer ...`），Neo4j Transaction HTTP 接口要求 `Basic base64(user:password)`（不是裸 base64，也不是 Bearer）。
+- **Docker Compose 自动处理**：两份 compose 文件（`docker-compose.rust.yml` 的 `api`/`worker` 与 `docker-compose.rust.single.yml` 的 `api`）都在 `entrypoint` 中内置了一小段 `/bin/sh` 包装脚本：当容器内 `NEO4J_HTTP_AUTH` 为空时，自动根据 `NEO4J_USER` / `NEO4J_PASSWORD` 计算并导出 `NEO4J_HTTP_AUTH="Basic $(printf '%s:%s' ... | base64)"`，与同一 compose 里 `neo4j` 服务的 `NEO4J_AUTH=${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:-password123}` 保持一致（镜像内自带 `base64` 核心工具，无需额外依赖）。因此使用内置 Neo4j 时**只需在 `.env` 设置 `NEO4J_USER` 和 `NEO4J_PASSWORD`**（未设置时默认占位开发值 `neo4j` / `password123`，生产环境务必修改 `NEO4J_PASSWORD` 和 `AUTH_SECRET_KEY`）。
+- **覆盖方式**：连接外部 Neo4j 或网关时，在 `.env` 显式设置 `NEO4J_HTTP_AUTH` 即可覆盖自动推导（显式非空值优先级最高），同时把 `NEO4J_HTTP_URL`、`NEO4J_URI` 指向外部地址。例如 `export NEO4J_HTTP_AUTH="Basic $(printf 'neo4j:你的密码' | base64)"` 后执行 `docker compose ... up -d`。
+- **`.env` 中的 URL 注意事项**：`.env` 会作为 `env_file` 注入容器，非空值会覆盖 compose 的 `${VAR:-...}` 默认值。`.env.example` 已将 `QDRANT_URL`、`NEO4J_HTTP_URL`、`NEO4J_URI`、`NEO4J_HTTP_AUTH` 注释掉（或留空），确保容器默认使用 `http://qdrant:6333` 与 `http://neo4j:7474/db/neo4j/tx/commit` 而非 `localhost`。若你在 `.env` 里为宿主机本地运行填了 `http://localhost:6333`，在容器里会指向容器自身而连接失败。
 
-### 3. 原生 Smoke 测试脚本
+访问、扩容与运维说明：
+- **Web 控制台**：`http://localhost:8000/`（HTML 页面由 `/` 提供，JS/CSS 在 `/static/*`）。集群 compose 中 `api` 映射 `8000-8009:8000`，扩容后建议前置 Nginx/Caddy 分发到多个 API 容器端口。
+- **Worker 覆盖命令的原理**：镜像只有 `CMD` 没有 `ENTRYPOINT`（compose 中的 `entrypoint` 包装脚本最后 `exec "$@"` 执行 `command`），因此 `command: ["/usr/local/bin/byrag-worker"]` 或 `docker run --rm -e JOB_BACKEND=redis -e REDIS_URL=... byrag-rust:latest /usr/local/bin/byrag-worker` 可直接以 Worker 角色启动。
+- **健康检查与 Worker 探活**：镜像自带 `HEALTHCHECK` 探测 `http://127.0.0.1:8000/api/health`；Worker 不监听 HTTP，因此集群 compose 对 `worker` 显式设置了 `healthcheck: {disable: true}`，Worker 存活性通过 Redis 心跳（20s TTL）与 `/api/cluster/status` 的 `workers` 字段观测（单独 `docker run` 启动 Worker 时请加 `--no-healthcheck`）。
+- **共享卷与权限**：集群中 `api` 和 `worker` 都挂载命名卷 `shared_data` 到 `/shared`（`TENANT_DATA_ROOT=/shared/tenant_data`，`AUTH_DB_PATH=/shared/auth/auth.db`）。`Dockerfile.rust` 已预建 `/shared/tenant_data`、`/shared/auth` 并属主设为 `byrag`（10001），新建命名卷自动继承可写权限；若挂载宿主机已有目录遇到权限问题，可执行 `docker compose -f docker-compose.rust.yml run --rm --user root api chown -R byrag:byrag /shared`。跨物理机部署时请把 `shared_data` 指向 NFS/EFS（或外部挂载 NFS 到 `/shared`），并保证各节点 `AUTH_SECRET_KEY` 一致。
+- **镜像构建上下文**：`Dockerfile.rust` 只拷贝 `Cargo.toml`、`Cargo.lock`、`.cargo/`、各 crate `Cargo.toml`（用于依赖缓存预热）及 `rust/` 与 `static/`，不会把本地 `rust/target/` 或 Python 缓存打进镜像。
+
+### 4. Smoke 测试与黑盒一致性验证
 
 ```bash
-# 自动找到已编译二进制（或自动 cargo build debug），在临时目录+空闲端口启动并验证：
-# /api/health、注册、form-urlencoded 登录 /api/auth/token、/ HTML 控制台、/api/corpus/stats
+# 1) 原生二进制快速冒烟（无外部依赖，临时目录启动，验证 /api/health、注册、form 登录、/ HTML、/api/corpus/stats）
 scripts/rust-smoke.sh
-
-# 指定二进制（例如 release 版）：
+# 指定二进制（输出 SMOKE OK 即通过）：
 BINARY=rust/target/release/byrag-rag-server scripts/rust-smoke.sh
+
+# 2) 原始 Python 契约黑盒验收套件（纯 Python 标准库 + mock 上游，覆盖全部 44 路由、SSRF、文档解析、增量去重、Ontology/图谱、本地与 Redis 跨进程任务）
+python3 scripts/original_parity/run_original_parity.py \
+  --bin rust/target/release/byrag-rag-server \
+  --worker-bin rust/target/release/byrag-worker
 ```
 
-### 4. 主要能力与端点对照速览
+### 5. 主要能力与端点对照速览
 
-| 能力 | 主要端点 / 组件 | Rust 实现位置 |
+| 能力 | 主要端点 / 组件 | 说明 / Rust 实现要点 |
 | --- | --- | --- |
-| Web 控制台 & 静态资源 | `GET /`, `GET /static/{path}` | `byrag-rag-server`（`BYRAG_STATIC_DIR`，镜像内 `/app/static`） |
-| 认证与多租户 | `POST /api/auth/register`, `POST /api/auth/token`（form 表单）, `GET /api/me`, `GET/POST /api/tenant/users` | SQLite `tenants`/`users` + bcrypt + HS256 JWT（`AUTH_DB_PATH`） |
-| 健康、指标、集群状态 | `GET /api/health`, `GET /metrics`, `GET /api/metrics`, `GET /api/consistency`, `GET /api/cluster/status` | Axum handlers（公开健康检查/指标，其余需 JWT） |
-| 混合问答（Q2Q + Doc Vector + BM25 → RRF → Rerank + Graph + Decision） | `POST /api/query`, `POST /api/query/stream`（SSE：`meta` → `delta` → `done`） | Qdrant 双向量通道 + SQLite FTS5 BM25 + RRF + Cross-Encoder + Neo4j 上下文 |
-| 同步/URL 入库 | `POST /api/build`（multipart `files` 或 JSON `documents`）, `POST /api/build-url`（SSRF 防护） | 分块 → SQLite FTS5 + Qdrant upsert（可选 Q2Q 问题生成） |
-| 异步任务与 Worker | `POST /api/jobs/build`, `POST /api/jobs/graph-build`, `GET /api/jobs`, `GET /api/jobs/{job_id}` | `JOB_BACKEND=local`（进程内线程池）或 `redis`（`byrag-worker` 分布式消费） |
-| 知识库管理 | `GET /api/corpus/stats`, `GET /api/questions`, `DELETE /api/corpus` | 按 `tenant_id` 隔离操作 SQLite + Qdrant 点删除 |
-| Ontology 本体 | `GET/PUT /graph/ontology`, `GET /graph/ontology/presets`, `POST /graph/ontology/presets/{preset_name}`, `POST /graph/ontology/suggest`, `GET /graph/ontology/audit` | 4 套内置预设 + `ontology.json` 持久化 + LLM 推荐/校验 + Neo4j 审计 |
-| 知识图谱治理与去重 | `/graph/health`, `/graph/build`, `/graph/build-file`, `/graph/data`, `/graph/documents`, `DELETE /graph/documents/{source}`, `DELETE /graph`, `/graph/dedup/*`, `/graph/migrate-legacy`, `/graph/search`, `/graph/entity/{name}/relations`, `/graph/entity/{name}/neighbors`, `/graph/path`, `/graph/stats` | Neo4j HTTP Transaction API + 租户级 `(:Entity)`/`[:RELATES]` 隔离 |
+| Web 控制台 & 静态资源 | `GET /`, `GET /static/{path}` | `BYRAG_STATIC_DIR`（镜像内 `/app/static`），带路径穿越防护 |
+| 认证与多租户 | `POST /api/auth/register`, `POST /api/auth/token`（form 表单或 JSON）, `GET /api/me`, `GET/POST /api/tenant/users` | SQLite `tenants`/`users` + bcrypt + HS256 JWT（`AUTH_DB_PATH`；密钥读 `BYRAG_AUTH_SECRET_KEY` 或 `AUTH_SECRET_KEY`） |
+| 健康、指标、集群状态 | `GET /api/health`, `GET /metrics`, `GET /api/metrics`, `GET /api/consistency`, `GET /api/cluster/status` | 公开健康检查与指标；`/api/cluster/status` 返回 `models.llm.provider`（`azure_openai` / `openai_compatible` / `openai_responses`）、`cache.backend`、`corpus_version`、活跃 `workers` |
+| 混合问答（Q2Q + Doc Vector + BM25 → RRF → Rerank + Graph + Decision） | `POST /api/query`, `POST /api/query/stream`（SSE：`meta` → `delta` → `done`） | Qdrant 双向量通道 + SQLite FTS5 BM25 + RRF + Cross-Encoder + Neo4j 上下文；流前校验失败直接返回 JSON 400/422 |
+| 同步/URL 入库 | `POST /api/build`（multipart `files` 增量哈希追加；JSON `documents` 按名替换扩展）, `POST /api/build-url`（SSRF 防护） | multipart 默认 `chunk_sizes="500"`、`use_bm25=false`、`generate_questions=true`；重复哈希跳过、同名异内容存为 `<stem>_<hash8><ext>`；PDF/DOCX/CSV/多编码解析 |
+| 异步任务与 Worker | `POST /api/jobs/build`, `POST /api/jobs/graph-build`, `GET /api/jobs`, `GET /api/jobs/{job_id}` | `JOB_BACKEND=local`（进程内线程池）或 `redis`（`byrag-worker` 消费 `LPUSH`/`BRPOP` 队列），租户隔离，跨租户 404 |
+| 知识库管理 | `GET /api/corpus/stats`, `GET /api/questions`, `DELETE /api/corpus` | 按 `tenant_id` 隔离；删除后清理本地目录与 Qdrant 向量、bump `corpus_version` |
+| Ontology 本体 | `GET/PUT /graph/ontology`, `GET /graph/ontology/presets`, `POST /graph/ontology/presets/{preset_name}`, `POST /graph/ontology/suggest`, `GET /graph/ontology/audit` | 4 套内置预设（`general`、`enterprise`、`literature`、`legal_finance`）+ `ontology.json` 持久化 + LLM 推荐/校验 + Neo4j 审计（Neo4j 不可达 503） |
+| 知识图谱治理与去重（22 个 `/graph/*` 端点） | `/graph/health`, `/graph/build`, `/graph/build-file`, `/graph/data`, `/graph/documents`, `DELETE /graph/documents/{source}`, `DELETE /graph`, `/graph/dedup/*`, `/graph/migrate-legacy`, `/graph/search`, `/graph/entity/{name}/relations`, `/graph/entity/{name}/neighbors`, `/graph/path`, `/graph/stats` | Neo4j HTTP Transaction API + 租户级 `(:Entity)`/`[:RELATES]` 隔离；`/graph/health` 仅返回 `{configured, neo4j_available}`；`/graph/search` 支持 `keyword`（及 `q`），`/graph/path` 支持 `from_entity`/`to_entity`（及 `from`/`to`） |
 
-> **与 Python 版的接口差异提醒**：Python FastAPI 自动挂载了 Swagger `/docs` 与 `/openapi.json`；Rust 服务专注运行时 API 与内置 Web 控制台（`/`），未内置 Swagger UI 页面。Rust 额外支持 `POST /api/build/upload` 与 JSON 格式 `POST /api/build`（`{"documents":[{"name":"a.md","text":"..."}]}`）。
+> **与 Python 版的接口差异提醒**：Python FastAPI 自动挂载了 Swagger `/docs` 与 `/openapi.json`；Rust 服务专注运行时 API 与内置 Web 控制台（`/`），未内置 Swagger UI 页面。Rust 额外支持 `POST /api/build/upload` 和 `POST /api/build` 的 JSON `{"documents":[{"name":"a.md","text":"..."}]}` 请求体（默认 `use_bm25=true`、`generate_questions=false`），以及 `/api/auth/token` 的 JSON 登录体。
 
 ## 架构总览（支持单机 & 多机水平扩展）
 

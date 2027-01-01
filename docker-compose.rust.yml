@@ -11,7 +11,6 @@
 #   cp .env.example .env
 #   # Fill LLM_* / EMBEDDING_* / RERANK_* / DECISION_* endpoints and keys, and set:
 #   #   NEO4J_PASSWORD=<your-neo4j-password>
-#   #   NEO4J_HTTP_AUTH=Basic $(printf 'neo4j:<your-neo4j-password>' | base64)
 #   #   AUTH_SECRET_KEY=<random-secret> (or BYRAG_AUTH_SECRET_KEY)
 #
 # Usage:
@@ -24,6 +23,10 @@
 #     so any worker replica can read jobs submitted by any API replica. Across physical
 #     machines, point `shared_data` to NFS/EFS or sync `/shared` between hosts.
 #   - Neo4j `NEO4J_HTTP_AUTH` is sent verbatim by Rust in the `Authorization` header.
+#     When `NEO4J_HTTP_AUTH` is unset/empty, the entrypoint below derives
+#     `Basic base64(${NEO4J_USER:-neo4j}:${NEO4J_PASSWORD:-password123})` so it matches
+#     the bundled `neo4j` service (`NEO4J_AUTH`) automatically. Set `NEO4J_HTTP_AUTH`
+#     explicitly (e.g. `Basic ...` or `Bearer ...`) to override for an external Neo4j.
 
 services:
   redis:
@@ -75,8 +78,21 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.rust
+    image: byrag-rust:latest
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -z "$${NEO4J_HTTP_AUTH:-}" ]; then
+          NEO4J_HTTP_AUTH="Basic $$(printf '%s:%s' "$${NEO4J_USER:-neo4j}" "$${NEO4J_PASSWORD:-password123}" | base64 | tr -d '\r\n')"
+          export NEO4J_HTTP_AUTH
+        fi
+        exec "$$@"
+      - --
+    command: ["/usr/local/bin/byrag-rag-server"]
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       - NODE_ROLE=api
       - BYRAG_BIND=0.0.0.0:8000
@@ -90,9 +106,11 @@ services:
       - QDRANT_DOCUMENTS_COLLECTION=${QDRANT_DOCUMENTS_COLLECTION:-byrag_documents}
       - QDRANT_QUESTIONS_COLLECTION=${QDRANT_QUESTIONS_COLLECTION:-byrag_questions}
       - QDRANT_VECTOR_SIZE=${QDRANT_VECTOR_SIZE:-1024}
+      - NEO4J_USER=${NEO4J_USER:-neo4j}
+      - NEO4J_PASSWORD=${NEO4J_PASSWORD:-password123}
       - NEO4J_URI=${NEO4J_URI:-bolt://neo4j:7687}
       - NEO4J_HTTP_URL=${NEO4J_HTTP_URL:-http://neo4j:7474/db/neo4j/tx/commit}
-      - NEO4J_HTTP_AUTH=${NEO4J_HTTP_AUTH:?set NEO4J_HTTP_AUTH to Basic base64(NEO4J_USER:NEO4J_PASSWORD)}
+      - NEO4J_HTTP_AUTH=${NEO4J_HTTP_AUTH:-}
       - TENANT_DATA_ROOT=/shared/tenant_data
       - AUTH_DB_PATH=/shared/auth/auth.db
       - EMBEDDING_BATCH_SIZE=${EMBEDDING_BATCH_SIZE:-64}
@@ -113,22 +131,36 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.rust
+    image: byrag-rust:latest
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -z "$${NEO4J_HTTP_AUTH:-}" ]; then
+          NEO4J_HTTP_AUTH="Basic $$(printf '%s:%s' "$${NEO4J_USER:-neo4j}" "$${NEO4J_PASSWORD:-password123}" | base64 | tr -d '\r\n')"
+          export NEO4J_HTTP_AUTH
+        fi
+        exec "$$@"
+      - --
     command: ["/usr/local/bin/byrag-worker"]
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       - NODE_ROLE=worker
-      - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
       - JOB_BACKEND=${JOB_BACKEND:-redis}
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
       - QDRANT_URL=${QDRANT_URL:-http://qdrant:6333}
       - QDRANT_API_KEY=${QDRANT_API_KEY:-}
       - QDRANT_AUTH_MODE=${QDRANT_AUTH_MODE:-auto}
       - QDRANT_DOCUMENTS_COLLECTION=${QDRANT_DOCUMENTS_COLLECTION:-byrag_documents}
       - QDRANT_QUESTIONS_COLLECTION=${QDRANT_QUESTIONS_COLLECTION:-byrag_questions}
       - QDRANT_VECTOR_SIZE=${QDRANT_VECTOR_SIZE:-1024}
+      - NEO4J_USER=${NEO4J_USER:-neo4j}
+      - NEO4J_PASSWORD=${NEO4J_PASSWORD:-password123}
       - NEO4J_URI=${NEO4J_URI:-bolt://neo4j:7687}
       - NEO4J_HTTP_URL=${NEO4J_HTTP_URL:-http://neo4j:7474/db/neo4j/tx/commit}
-      - NEO4J_HTTP_AUTH=${NEO4J_HTTP_AUTH:?set NEO4J_HTTP_AUTH to Basic base64(NEO4J_USER:NEO4J_PASSWORD)}
+      - NEO4J_HTTP_AUTH=${NEO4J_HTTP_AUTH:-}
       - TENANT_DATA_ROOT=/shared/tenant_data
       - AUTH_DB_PATH=/shared/auth/auth.db
       - QUESTION_GEN_CONCURRENCY=${QUESTION_GEN_CONCURRENCY:-6}
