@@ -1,0 +1,33 @@
+[package]
+name = "byrag-mcp"
+description = "MCP adapter for the BY_RAG services: one tool table behind a stdio and a streamable-HTTP transport."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "byrag_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "byrag-mcp"
+path = "src/bin/byrag-mcp.rs"
+
+[[bin]]
+name = "byrag-mcp-http"
+path = "src/bin/byrag-mcp-http.rs"
+
+[dependencies]
+axum.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "process"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tower.workspace = true
