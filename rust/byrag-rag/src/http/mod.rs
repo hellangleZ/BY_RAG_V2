@@ -38,6 +38,7 @@ pub fn principal_from_extensions(extensions: &axum::http::Extensions) -> ApiResu
 pub fn router(state: Arc<AppState>) -> Router {
     let protected = Router::new()
         .route("/api/me", get(me))
+        .route("/api/me/", get(me))
         .route("/api/query", post(query))
         .route("/api/query/stream", post(query_stream))
         .route("/api/build", post(crate::ingest_pipeline::build_endpoint))
