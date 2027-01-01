@@ -50,6 +50,10 @@ pub struct AppState {
     pub jobs: JobQueue,
     /// Per-tenant data registry (per-tenant locks, file hash registry, persisted BM25 flag, files manifest).
     pub tenant_data: TenantDataRegistry,
+    /// Enterprise tenant projection store (external tenants/users -> internal `Principal`).
+    pub tenant_projection: Arc<crate::tenant_projection::TenantProjectionStore>,
+    /// External OIDC JWT verifier (JWKS cache, asymmetric algorithms only).
+    pub tenant_oidc: crate::tenant_oidc::TenantOidcVerifier,
 }
 
 impl AppState {
@@ -61,6 +65,11 @@ impl AppState {
         std::fs::create_dir_all(&config.tenant_data_root)
             .map_err(|err| crate::error::ApiError::internal("create tenant data root", err))?;
         let tenant_data = TenantDataRegistry::new(config.tenant_data_root.clone());
+        let tenant_projection = Arc::new(crate::tenant_projection::TenantProjectionStore::open(
+            auth.clone(),
+            config.projection.workspace_isolation,
+        )?);
+        let tenant_oidc = crate::tenant_oidc::TenantOidcVerifier::new(config.projection.oidc_providers.clone())?;
         let cache_root = config.tenant_data_root.clone();
         Ok(Arc::new(Self {
             corpus_versions: CorpusVersions::new(cache_root),
@@ -81,6 +90,8 @@ impl AppState {
             metrics,
             auth,
             tenant_data,
+            tenant_projection,
+            tenant_oidc,
         }))
     }
 }

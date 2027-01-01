@@ -873,6 +873,271 @@ impl Config {
     }
 }
 
+/// How external workspaces map onto internal document/graph tenants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceIsolation {
+    /// Each `(external_tenant_id, workspace_id)` pair gets its own isolated
+    /// internal tenant (`internal_tenant_id` derived from both). Default.
+    Separate,
+    /// Every workspace of an external tenant shares the tenant's internal
+    /// corpus and graph (`external_workspace_id = ''` in the mapping store).
+    Shared,
+}
+
+impl WorkspaceIsolation {
+    /// Parse `separate` | `shared` (case-insensitive). Unknown values fall back
+    /// to `separate` (the stricter isolation default) and log a warning.
+    pub fn parse_or_default(raw: Option<&str>) -> Self {
+        match raw.map(|value| value.trim().to_ascii_lowercase()) {
+            None => Self::Separate,
+            Some(value) if value == "separate" || value.is_empty() => Self::Separate,
+            Some(value) if value == "shared" => Self::Shared,
+            Some(other) => {
+                tracing::warn!(
+                    value = %other,
+                    "invalid BYRAG_TENANT_WORKSPACE_ISOLATION; defaulting to 'separate'"
+                );
+                Self::Separate
+            }
+        }
+    }
+
+    /// Stable lowercase label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Separate => "separate",
+            Self::Shared => "shared",
+        }
+    }
+}
+
+/// One external OIDC issuer configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcProviderConfig {
+    /// Expected `iss` claim (exact match).
+    pub issuer: String,
+    /// Accepted `aud` values (token must contain at least one).
+    pub audiences: Vec<String>,
+    /// JWKS endpoint URL (defaults to `<issuer>/.well-known/jwks.json`).
+    pub jwks_url: String,
+    /// Primary claim carrying the external tenant id (default `tenant_id`).
+    pub tenant_claim: String,
+    /// Optional claim carrying the external workspace id.
+    pub workspace_claim: Option<String>,
+    /// Claim carrying the external user id (default `sub`).
+    pub user_claim: String,
+    /// Clock-skew leeway in seconds for `exp` / `nbf` (default 30).
+    pub leeway_secs: u64,
+    /// JWKS cache lifetime in seconds (default 300).
+    pub jwks_cache_ttl_secs: u64,
+}
+
+impl OidcProviderConfig {
+    /// Normalize issuer trailing slashes consistently for matching.
+    pub fn normalized_issuer(raw: &str) -> String {
+        raw.trim().trim_end_matches('/').to_string()
+    }
+
+    /// Whether a token's `iss` claim belongs to this provider.
+    pub fn matches_issuer(&self, iss: &str) -> bool {
+        !self.issuer.is_empty() && Self::normalized_issuer(iss) == self.issuer
+    }
+}
+
+/// Tenant projection & external OIDC configuration (all secrets redacted).
+#[derive(Debug, Clone)]
+pub struct TenantProjectionConfig {
+    /// Platform master key (`BYRAG_TENANT_PROJECTION_KEY`), valid for any `X-Tenant-Id`.
+    pub master_key: Secret,
+    /// Per-tenant service keys (`BYRAG_TENANT_SERVICE_KEYS` JSON map); each key
+    /// is bound to one `external_tenant_id`.
+    pub service_keys: std::collections::BTreeMap<String, Secret>,
+    /// Default workspace isolation mode (`BYRAG_TENANT_WORKSPACE_ISOLATION`).
+    pub workspace_isolation: WorkspaceIsolation,
+    /// Configured external OIDC providers (`BYRAG_OIDC_PROVIDERS` and/or the
+    /// single-provider `BYRAG_OIDC_*` variables).
+    pub oidc_providers: Vec<OidcProviderConfig>,
+}
+
+impl TenantProjectionConfig {
+    fn from_env(env: &Env<'_>) -> Self {
+        let workspace_isolation =
+            WorkspaceIsolation::parse_or_default(env.text("BYRAG_TENANT_WORKSPACE_ISOLATION").as_deref());
+        let service_keys = env
+            .text("BYRAG_TENANT_SERVICE_KEYS")
+            .and_then(|raw| parse_service_keys(&raw))
+            .unwrap_or_default();
+
+        let mut oidc_providers = env
+            .text("BYRAG_OIDC_PROVIDERS")
+            .and_then(|raw| parse_oidc_providers(&raw))
+            .unwrap_or_default();
+
+        if let Some(issuer) = env.text("BYRAG_OIDC_ISSUER") {
+            let normalized = OidcProviderConfig::normalized_issuer(&issuer);
+            if !normalized.is_empty() && !oidc_providers.iter().any(|p| p.issuer == normalized) {
+                let audiences = env
+                    .text("BYRAG_OIDC_AUDIENCE")
+                    .map(|raw| split_list(&raw))
+                    .unwrap_or_default();
+                if audiences.is_empty() {
+                    tracing::warn!(
+                        "BYRAG_OIDC_ISSUER is set without BYRAG_OIDC_AUDIENCE; ignoring single-provider OIDC settings"
+                    );
+                } else {
+                    oidc_providers.push(OidcProviderConfig {
+                        issuer: normalized.clone(),
+                        audiences,
+                        jwks_url: env.text("BYRAG_OIDC_JWKS_URL").unwrap_or_else(|| {
+                            format!("{normalized}/.well-known/jwks.json")
+                        }),
+                        tenant_claim: env
+                            .text("BYRAG_OIDC_TENANT_CLAIM")
+                            .unwrap_or_else(|| "tenant_id".to_string()),
+                        workspace_claim: env.text("BYRAG_OIDC_WORKSPACE_CLAIM"),
+                        user_claim: "sub".to_string(),
+                        leeway_secs: 30,
+                        jwks_cache_ttl_secs: 300,
+                    });
+                }
+            }
+        }
+
+        Self {
+            master_key: Secret::new(env.text("BYRAG_TENANT_PROJECTION_KEY").unwrap_or_default()),
+            service_keys,
+            workspace_isolation,
+            oidc_providers,
+        }
+    }
+
+    /// `true` when service-key header projection is enabled (at least one key set).
+    pub fn service_key_projection_enabled(&self) -> bool {
+        !self.master_key.is_empty() || !self.service_keys.is_empty()
+    }
+
+    /// `true` when external OIDC token verification is configured.
+    pub fn oidc_enabled(&self) -> bool {
+        !self.oidc_providers.is_empty()
+    }
+}
+
+fn split_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn parse_service_keys(raw: &str) -> Option<std::collections::BTreeMap<String, Secret>> {
+    match serde_json::from_str::<std::collections::BTreeMap<String, String>>(raw) {
+        Ok(map) => {
+            let clean = map
+                .into_iter()
+                .filter(|(tenant, key)| {
+                    !tenant.trim().is_empty()
+                        && tenant.chars().count() <= 200
+                        && !key.trim().is_empty()
+                })
+                .map(|(tenant, key)| (tenant, Secret::new(key)))
+                .collect();
+            Some(clean)
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "BYRAG_TENANT_SERVICE_KEYS must be a JSON object of tenant -> key");
+            None
+        }
+    }
+}
+
+fn parse_oidc_providers(raw: &str) -> Option<Vec<OidcProviderConfig>> {
+    #[derive(serde::Deserialize)]
+    struct RawProvider {
+        issuer: String,
+        #[serde(default)]
+        audience: serde_json::Value,
+        #[serde(default)]
+        audiences: Vec<String>,
+        #[serde(default)]
+        jwks_url: Option<String>,
+        #[serde(default)]
+        tenant_claim: Option<String>,
+        #[serde(default)]
+        workspace_claim: Option<String>,
+        #[serde(default)]
+        user_claim: Option<String>,
+        #[serde(default)]
+        leeway_secs: Option<u64>,
+        #[serde(default)]
+        jwks_cache_ttl_secs: Option<u64>,
+    }
+
+    let items: Vec<RawProvider> = match serde_json::from_str(raw) {
+        Ok(items) => items,
+        Err(error) => {
+            tracing::warn!(error = %error, "BYRAG_OIDC_PROVIDERS must be a JSON array of provider objects");
+            return None;
+        }
+    };
+
+    let mut providers = Vec::new();
+    for item in items {
+        let issuer = OidcProviderConfig::normalized_issuer(&item.issuer);
+        if issuer.is_empty() {
+            continue;
+        }
+        let mut audiences = item.audiences;
+        match &item.audience {
+            serde_json::Value::String(value) => {
+                audiences.extend(split_list(value));
+            }
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    if let Some(text) = value.as_str() {
+                        audiences.extend(split_list(text));
+                    }
+                }
+            }
+            _ => {}
+        }
+        audiences.retain(|aud| !aud.trim().is_empty());
+        audiences.sort();
+        audiences.dedup();
+        if audiences.is_empty() {
+            tracing::warn!(issuer = %issuer, "OIDC provider has no audience configured; skipping");
+            continue;
+        }
+        let jwks_url = item
+            .jwks_url
+            .filter(|url| !url.trim().is_empty())
+            .unwrap_or_else(|| format!("{issuer}/.well-known/jwks.json"));
+        let workspace_claim = item
+            .workspace_claim
+            .map(|claim| claim.trim().to_string())
+            .filter(|claim| !claim.is_empty());
+        providers.push(OidcProviderConfig {
+            issuer,
+            audiences,
+            jwks_url,
+            tenant_claim: item
+                .tenant_claim
+                .map(|claim| claim.trim().to_string())
+                .filter(|claim| !claim.is_empty())
+                .unwrap_or_else(|| "tenant_id".to_string()),
+            workspace_claim,
+            user_claim: item
+                .user_claim
+                .map(|claim| claim.trim().to_string())
+                .filter(|claim| !claim.is_empty())
+                .unwrap_or_else(|| "sub".to_string()),
+            leeway_secs: item.leeway_secs.unwrap_or(30),
+            jwks_cache_ttl_secs: item.jwks_cache_ttl_secs.unwrap_or(300).max(1),
+        });
+    }
+    Some(providers)
+}
+
 /// Complete service configuration.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -880,6 +1145,8 @@ pub struct Config {
     pub bind: String,
     /// Authentication.
     pub auth: AuthConfig,
+    /// Enterprise tenant projection & external OIDC settings.
+    pub projection: TenantProjectionConfig,
     /// LLM.
     pub llm: LlmConfig,
     /// Embeddings.
@@ -997,6 +1264,7 @@ impl Config {
                 ),
                 bcrypt_cost: env.number("BYRAG_BCRYPT_COST", 12.0).clamp(4.0, 15.0) as u32,
             },
+            projection: TenantProjectionConfig::from_env(&env),
             llm: resolve_llm_config(&lookup),
             embedding: resolve_embedding_config(
                 &lookup,

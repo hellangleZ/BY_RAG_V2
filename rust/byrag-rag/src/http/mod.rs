@@ -16,7 +16,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::{bearer_token, Principal, UserPublic};
+use crate::auth::{Principal, UserPublic};
 use crate::error::{ApiError, ApiResult};
 use crate::metrics::Counter;
 use crate::pipeline::{self, QueryRequest, QueryResponse, RetrieveRequest, RetrieveResponse};
@@ -51,6 +51,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/jobs/{job_id}", get(crate::jobs::get_job_endpoint))
         .route("/api/corpus/stats", get(corpus_stats))
         .route("/api/questions", get(questions))
+        .merge(crate::http_projection::protected_sync_routes())
         .merge(crate::http_graph_extra::graph_routes(&state))
         .merge(crate::http_compat::protected_compat_routes(&state))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
@@ -93,22 +94,36 @@ async fn count_requests(State(state): State<Arc<AppState>>, request: Request, ne
     response
 }
 
-/// Resolve the caller from the `Authorization` header.
+/// Resolve the caller from authentication headers:
+/// 1. `Authorization: Bearer <token>` — native BY_RAG JWT first, then configured
+///    external OIDC providers via JWKS (asymmetric algorithms only).
+/// 2. `X-Byrag-Tenant-Key` (+ `X-Tenant-Id` / optional `X-Workspace-Id` /
+///    `X-Actor-User-Id`) — enterprise tenant projection service key.
+/// 3. No credential header — `BYRAG_ALLOW_ANON=1` anonymous fallback for ordinary
+///    protected routes (never for `/api/tenant/sync/*` and never when an
+///    untrusted `X-Tenant-Id` was presented without a key/token).
 ///
-/// Only a user JWT is accepted: the memory service key is not a user credential.
-/// When `BYRAG_ALLOW_ANON=1` a missing header yields the `anonymous` principal;
-/// a *present but invalid* header is always rejected.
+/// A present-but-invalid credential is always rejected and never falls back to
+/// anonymous access.
 async fn require_auth(State(state): State<Arc<AppState>>, mut request: Request, next: Next) -> Response {
-    let principal = match request.headers().get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()) {
-        Some(header_value) => match bearer_token(header_value) {
-            Some(token) => match state.auth.authenticate(token) {
-                Ok(principal) => principal,
-                Err(error) => return error.into_response(),
-            },
-            None => return ApiError::unauthorized("Could not validate credentials").into_response(),
-        },
-        None if state.auth.allows_anonymous() => Principal::anonymous(),
-        None => return ApiError::unauthorized("Could not validate credentials").into_response(),
+    let path = request.uri().path().to_string();
+    if let Some(result) = crate::http_projection::resolve_projection_principal(&state, &path, request.headers()).await {
+        return match result {
+            Ok(principal) => {
+                request.extensions_mut().insert(Caller(principal));
+                next.run(request).await
+            }
+            Err(error) => error.into_response(),
+        };
+    }
+
+    let principal = if crate::http_projection::is_sync_route(&path) {
+        // Sync endpoints require explicit credentials even with BYRAG_ALLOW_ANON=1.
+        return ApiError::unauthorized("Could not validate credentials").into_response();
+    } else if state.auth.allows_anonymous() {
+        Principal::anonymous()
+    } else {
+        return ApiError::unauthorized("Could not validate credentials").into_response();
     };
     request.extensions_mut().insert(Caller(principal));
     next.run(request).await
@@ -274,7 +289,7 @@ async fn read_json<T: serde::de::DeserializeOwned>(headers: HeaderMap, body: axu
     })
 }
 
-fn is_length_limit(error: &axum::Error) -> bool {
+pub(crate) fn is_length_limit(error: &axum::Error) -> bool {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(current) = source {
         if current.is::<http_body_util::LengthLimitError>() {
