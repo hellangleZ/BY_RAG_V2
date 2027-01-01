@@ -172,6 +172,14 @@ services:
       DECISION_TIMEOUT: ${DECISION_TIMEOUT:-13.5}
       QDRANT_TIMEOUT: ${QDRANT_TIMEOUT:-9}
       NEO4J_TIMEOUT: ${NEO4J_TIMEOUT:-15}
+      BYRAG_TENANT_PROJECTION_KEY: ${BYRAG_TENANT_PROJECTION_KEY:-}
+      BYRAG_TENANT_SERVICE_KEYS: ${BYRAG_TENANT_SERVICE_KEYS:-}
+      BYRAG_TENANT_WORKSPACE_ISOLATION: ${BYRAG_TENANT_WORKSPACE_ISOLATION:-separate}
+      BYRAG_OIDC_PROVIDERS: ${BYRAG_OIDC_PROVIDERS:-}
+      BYRAG_OIDC_ISSUER: ${BYRAG_OIDC_ISSUER:-}
+      BYRAG_OIDC_AUDIENCE: ${BYRAG_OIDC_AUDIENCE:-}
+      BYRAG_OIDC_JWKS_URL: ${BYRAG_OIDC_JWKS_URL:-}
+      BYRAG_OIDC_TENANT_CLAIM: ${BYRAG_OIDC_TENANT_CLAIM:-}
     volumes:
       - byrag_shared_data:/shared
     ports:
@@ -296,6 +304,44 @@ services:
       start_period: 10s
 
   # -------------------------------------------------------------------------
+  # MCP HTTP adapter (profile: mcp ONLY — strictly opt-in, never started by default)
+  # -------------------------------------------------------------------------
+  byrag-mcp:
+    profiles: ["mcp"]
+    build: *byrag-build
+    image: *byrag-image
+    restart: unless-stopped
+    logging: *common-logging
+    command: ["/usr/local/bin/byrag-mcp-http"]
+    environment:
+      BYRAG_MCP_BIND: 0.0.0.0:8099
+      BYRAG_MCP_MEMORY_URL: ${BYRAG_MCP_MEMORY_URL:-http://byrag-mem:8010}
+      BYRAG_MCP_MEMORY_KEY: ${MEMORY_SERVICE_API_KEY:-}
+      BYRAG_MCP_RAG_URL: ${BYRAG_MCP_RAG_URL:-http://byrag-api:8000}
+      BYRAG_MCP_RAG_PROJECTION_KEY: ${BYRAG_MCP_RAG_PROJECTION_KEY:-${BYRAG_TENANT_PROJECTION_KEY:-}}
+      BYRAG_MCP_TENANT_ID: ${BYRAG_MCP_TENANT_ID:-tenant}
+      BYRAG_MCP_WORKSPACE_ID: ${BYRAG_MCP_WORKSPACE_ID:-workspace}
+      BYRAG_MCP_ACTOR_USER_ID: ${BYRAG_MCP_ACTOR_USER_ID:-}
+      BYRAG_MCP_TENANT_SERVICE_KEYS: ${BYRAG_MCP_TENANT_SERVICE_KEYS:-}
+      BYRAG_MCP_MEMORY_TIMEOUT_MS: ${BYRAG_MCP_MEMORY_TIMEOUT_MS:-10000}
+      BYRAG_MCP_RAG_TIMEOUT_MS: ${BYRAG_MCP_RAG_TIMEOUT_MS:-10000}
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${BYRAG_MCP_HOST_PORT:-18090}:8099"
+    depends_on:
+      byrag-api:
+        condition: service_started
+        required: false
+      byrag-mem:
+        condition: service_started
+        required: false
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8099/mcp/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  # -------------------------------------------------------------------------
   # AMF (profile: amf) — unified gateway (profile=byrag -> byrag-mem) + distill worker
   # -------------------------------------------------------------------------
   amf-gateway:
@@ -316,6 +362,11 @@ services:
       AGENT_MEMORY_BYRAG_RETRIEVE_TIMEOUT_MS: ${AGENT_MEMORY_BYRAG_RETRIEVE_TIMEOUT_MS:-2700}
       AGENT_MEMORY_BYRAG_FAIL_OPEN_SEARCH: ${AGENT_MEMORY_BYRAG_FAIL_OPEN_SEARCH:-false}
       AGENT_MEMORY_BYRAG_FAIL_OPEN_READ: ${AGENT_MEMORY_BYRAG_FAIL_OPEN_READ:-false}
+      AGENT_MEMORY_BYRAG_DOCS_FANOUT_ENABLED: ${AGENT_MEMORY_BYRAG_DOCS_FANOUT_ENABLED:-0}
+      AGENT_MEMORY_BYRAG_DOCS_URL: ${AGENT_MEMORY_BYRAG_DOCS_URL:-http://byrag-api:8000}
+      AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY: ${AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY:-${BYRAG_TENANT_PROJECTION_KEY:-}}
+      AGENT_MEMORY_BYRAG_DOCS_TIMEOUT_MS: ${AGENT_MEMORY_BYRAG_DOCS_TIMEOUT_MS:-2000}
+      AGENT_MEMORY_BYRAG_DOCS_TOP_K: ${AGENT_MEMORY_BYRAG_DOCS_TOP_K:-5}
       AGENT_MEMORY_VECTOR_ENABLED: "0"
       AGENT_MEMORY_GRAPH_ENABLED: "0"
       CONTEXT_PLANNER_ENABLED: ${CONTEXT_PLANNER_ENABLED:-0}

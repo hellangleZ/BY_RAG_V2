@@ -70,7 +70,7 @@ cd BY_RAG_V2
 ./scripts/deploy-full-stack.sh up --roles amf
 ```
 
-Full guide: [Full-Stack Deployment Guide (English)](docs/FULL_STACK_DEPLOYMENT.en.md) · [中文部署指南](docs/FULL_STACK_DEPLOYMENT.md)
+Full guide: [Full-Stack Deployment Guide (English)](docs/FULL_STACK_DEPLOYMENT.en.md) · [中文部署指南](docs/FULL_STACK_DEPLOYMENT.md) (see also [Enterprise projection and `context_pack`](docs/FULL_STACK_DEPLOYMENT.en.md#enterprise-tenant-projection-and-context_pack-mcp))
 
 ---
 
@@ -274,6 +274,42 @@ One `byrag-mcp-http` server can serve many tenants safely:
 3. Header-free requests use `Config` defaults (`allow_actor_override=false` by default on HTTP, `true` on local stdio). Bind non-loopback only behind your own gate.
 
 Full reference: [`rust/byrag-mcp/README.md`](rust/byrag-mcp/README.md).
+
+### Full-stack Compose: enterprise projection, AMF docs fanout & `context_pack` MCP
+
+`Dockerfile.rust` ships `byrag-mcp` and `byrag-mcp-http` alongside `byrag-rag-server`, `byrag-worker`, and `byrag-mem`. In `docker-compose.full-stack.yml` all projection/fanout variables are off or non-breaking by default, and `byrag-mcp` sits under its **own opt-in profile `mcp` only** (default `infra`/`byrag`/`amf` startup never starts it).
+
+1. **Tenant projection key (`BYRAG_TENANT_PROJECTION_KEY`)**
+   - Fresh setups: `./scripts/init-full-stack-env.sh` generates a random `BYRAG_TENANT_PROJECTION_KEY` in `.env.full-stack`. It is passed to `byrag-api`, reused by `byrag-mcp` (`BYRAG_MCP_RAG_PROJECTION_KEY` defaults to it), and reused by `amf-gateway` docs fanout (`AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY` defaults to it).
+   - Existing `.env.full-stack` files are never overwritten by `init-full-stack-env.sh` — add `BYRAG_TENANT_PROJECTION_KEY=$(openssl rand -hex 32)` to them manually (use the **same** value on every node in split deployments). Optional per-tenant keys: `BYRAG_TENANT_SERVICE_KEYS='{"acme-corp":"key-acme"}'`. External OIDC pass-throughs (`BYRAG_OIDC_PROVIDERS`, `BYRAG_OIDC_ISSUER`, `BYRAG_OIDC_AUDIENCE`, `BYRAG_OIDC_JWKS_URL`, `BYRAG_OIDC_TENANT_CLAIM`) are also wired (empty = disabled; tenant claim defaults to `tenant_id` when unset/empty).
+
+2. **`BYRAG_TENANT_WORKSPACE_ISOLATION`: `separate` (default) vs `shared`**
+   - **`separate`** (server & compose default, pass-through `${BYRAG_TENANT_WORKSPACE_ISOLATION:-separate}`): each `(X-Tenant-Id, X-Workspace-Id)` pair maps to its own isolated `internal_tenant_id` document corpus and graph. Workspaces never read each other's documents.
+   - **`shared`**: `X-Tenant-Id` maps to the tenant's document corpus **regardless of workspace** (`external_workspace_id = ''`; every workspace of that external tenant shares one corpus). A clean `X-Tenant-Id` (`1..=40` chars of `[A-Za-z0-9_-]`, not reserved `anonymous`) maps **1:1** to `internal_tenant_id = X-Tenant-Id` verbatim (`derive_internal_tenant_id`), so an AMF `tenant_id` equal to a clean BY_RAG tenant id (`[A-Za-z0-9_-]` only, no dots/colons, and not already registered as a separate non-projected native account — see collision guard below) projects to the **same** `internal_tenant_id` and reads that **BY_RAG document corpus without re-ingesting** across all workspaces.
+     - *Collision guard (important)*: auto-allocation never silently claims an internal id that is **already registered in `tenants` as a separate native (non-projected) BY_RAG account tenant** or bound to another projection — in that specific case it falls back to `<clean_prefix>_<hash8>` (`tenant_projection/store.rs::internal_id_taken`). Setting `BYRAG_TENANT_WORKSPACE_ISOLATION=shared` gives `internal_tenant_id = tenant_id` for clean `tenant_id`s that are not already occupied by a non-projected native tenant row; a tenant id containing dots/other symbols also hashes to `<clean_prefix>_<hash8>` (use `POST /api/tenant/sync/tenants` / `GET /api/tenant/sync/tenants` to inspect the resolved `internal_tenant_id`). See [Tenant Projection guide](docs/TENANT_PROJECTION_AND_SYNC.md) §4.1.
+
+3. **Enable AMF docs fanout (`AGENT_MEMORY_BYRAG_DOCS_FANOUT_ENABLED`)**
+   - Default is `0` (OFF — 100% backward compatible: AMF only queries `byrag-mem`). Set `AGENT_MEMORY_BYRAG_DOCS_FANOUT_ENABLED=1` in `.env.full-stack` so AMF also fans out to BY_RAG `POST /api/retrieve` (retrieval only — never `/api/query`/LLM) using the caller's tenant/workspace identity.
+   - Defaults work out of the box in compose: `AGENT_MEMORY_BYRAG_DOCS_URL` defaults to `http://byrag-api:8000` (internal container port `8000`) and `AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY` defaults to `BYRAG_TENANT_PROJECTION_KEY`. Also tunable: `AGENT_MEMORY_BYRAG_DOCS_TIMEOUT_MS` (default `2000`) and `AGENT_MEMORY_BYRAG_DOCS_TOP_K` (default `5`).
+
+4. **Start `byrag-mcp` over HTTP and call `context_pack` (`--profile mcp`)**
+   - `byrag-mcp` listens on container port `8099` and publishes `${BIND_ADDR:-127.0.0.1}:${BYRAG_MCP_HOST_PORT:-18090}` → `http://127.0.0.1:18090/mcp` (`GET /mcp/health` for liveness). `deploy-full-stack.sh` manages roles `infra,byrag,amf`; start the MCP profile explicitly with Compose:
+     ```bash
+     # Includes default infra/byrag/amf plus opt-in mcp (omit profiles you do not want):
+     docker compose --env-file .env.full-stack -f docker-compose.full-stack.yml \
+       --profile infra --profile byrag --profile amf --profile mcp up -d --build
+     ```
+   - Call `context_pack` with per-request tenant auth (`X-Byrag-Tenant-Key` = `BYRAG_TENANT_PROJECTION_KEY` or a key from `BYRAG_MCP_TENANT_SERVICE_KEYS`, plus `X-Tenant-Id`):
+     ```bash
+     KEY="$(grep '^BYRAG_TENANT_PROJECTION_KEY=' .env.full-stack | cut -d= -f2-)"
+     curl -fsS -X POST http://127.0.0.1:18090/mcp \
+       -H 'Content-Type: application/json' \
+       -H "X-Byrag-Tenant-Key: ${KEY}" \
+       -H 'X-Tenant-Id: acme-corp' \
+       -H 'X-Workspace-Id: default' \
+       -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"context_pack","arguments":{"query":"What is the gRPC client timeout?","top_k":5,"doc_top_k":5,"timeout_ms":2000}}}'
+     ```
+   - **Security warning — header-free default scope**: requests **without** identity headers are accepted and run under the env default scope (`BYRAG_MCP_TENANT_ID`=`tenant`, `BYRAG_MCP_WORKSPACE_ID`=`workspace`), using `BYRAG_MCP_RAG_PROJECTION_KEY` for documents and `BYRAG_MCP_MEMORY_KEY` for memory. `byrag-mcp-http` has **no built-in auth for header-free requests** — always keep `BIND_ADDR=127.0.0.1` (loopback only) when default scope is configured, and never expose it on a LAN/public interface except behind your own authenticating gateway. Compose never maps MCP to host port `8000`.
 
 ---
 

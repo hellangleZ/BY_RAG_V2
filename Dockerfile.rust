@@ -1,9 +1,11 @@
 # Multi-stage Rust build for BY_RAG_V2 document/graph RAG server and worker.
 #
-# Produces one runtime image containing all three binaries and the zero-build Web Console:
+# Produces one runtime image containing all five binaries and the zero-build Web Console:
 #   - /usr/local/bin/byrag-rag-server  (default CMD — stateless API node)
 #   - /usr/local/bin/byrag-worker      (override with `command: ["/usr/local/bin/byrag-worker"]`)
 #   - /usr/local/bin/byrag-mem         (memory service; `command: ["/usr/local/bin/byrag-mem"]`)
+#   - /usr/local/bin/byrag-mcp         (MCP stdio adapter)
+#   - /usr/local/bin/byrag-mcp-http    (MCP HTTP adapter; `command: ["/usr/local/bin/byrag-mcp-http"]`)
 #   - /app/static                      (web console served at `/` and `/static/*`)
 #
 # Examples:
@@ -68,6 +70,7 @@ RUN mkdir -p \
     done \
     && cargo build --release --locked -p byrag-rag --bins \
     && cargo build --release --locked -p byrag-memory --bin byrag-mem \
+    && cargo build --release --locked -p byrag-mcp --bin byrag-mcp --bin byrag-mcp-http \
     && rm -rf /build/target/release/.fingerprint/byrag-rag-* \
               /build/target/release/deps/libbyrag_rag* \
               /build/target/release/deps/byrag_rag-* \
@@ -77,17 +80,25 @@ RUN mkdir -p \
               /build/target/release/deps/libbyrag_memory* \
               /build/target/release/deps/byrag_mem-* \
               /build/target/release/byrag-mem \
+    && rm -rf /build/target/release/.fingerprint/byrag-mcp-* \
+              /build/target/release/deps/libbyrag_mcp* \
+              /build/target/release/deps/byrag_mcp-* \
+              /build/target/release/byrag-mcp \
+              /build/target/release/byrag-mcp-http \
     && rm -rf rust
 
-# Copy real crate sources and compile both release binaries.
+# Copy real crate sources and compile release binaries.
 # Touch source files so Cargo never mistakes stub artifacts for fresh ones.
 COPY rust ./rust
 RUN find rust -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -exec touch {} + \
     && cargo build --release --locked -p byrag-rag --bins \
     && cargo build --release --locked -p byrag-memory --bin byrag-mem \
+    && cargo build --release --locked -p byrag-mcp --bin byrag-mcp --bin byrag-mcp-http \
     && test -x /build/target/release/byrag-rag-server \
     && test -x /build/target/release/byrag-worker \
-    && test -x /build/target/release/byrag-mem
+    && test -x /build/target/release/byrag-mem \
+    && test -x /build/target/release/byrag-mcp \
+    && test -x /build/target/release/byrag-mcp-http
 
 # ---------------------------------------------------------------------------
 # Stage 2: runtime
@@ -101,6 +112,8 @@ RUN apt-get update \
 COPY --from=builder /build/target/release/byrag-rag-server /usr/local/bin/byrag-rag-server
 COPY --from=builder /build/target/release/byrag-worker /usr/local/bin/byrag-worker
 COPY --from=builder /build/target/release/byrag-mem /usr/local/bin/byrag-mem
+COPY --from=builder /build/target/release/byrag-mcp /usr/local/bin/byrag-mcp
+COPY --from=builder /build/target/release/byrag-mcp-http /usr/local/bin/byrag-mcp-http
 
 WORKDIR /app
 COPY static /app/static
