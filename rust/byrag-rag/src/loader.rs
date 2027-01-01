@@ -14,7 +14,7 @@ use crate::build::document_id;
 use crate::chunking::chunk_text;
 use crate::corpus::Chunk;
 use crate::error::{ApiError, ApiResult};
-use crate::util::char_len;
+use crate::util::{char_len, MAX_DOCX_XML_BYTES, MAX_EXTRACTED_TEXT_CHARS};
 
 /// Extensions natively supported by Python `data_loader.load_documents`.
 pub const SUPPORTED_EXTENSIONS: [&str; 5] = [".csv", ".pdf", ".docx", ".txt", ".md"];
@@ -94,7 +94,10 @@ pub fn check_extension_and_encoding(filename: &str, bytes: &[u8]) -> ApiResult<S
             "Unsupported file type: {filename}"
         )));
     }
-    if std::str::from_utf8(bytes).is_ok() || bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+    // Strip the optional UTF-8 BOM first, then require the remainder to be real UTF-8:
+    // a BOM followed by arbitrary binary garbage must NOT bypass the UTF-8 check.
+    let after_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if std::str::from_utf8(after_bom).is_ok() {
         return Ok(ext);
     }
     Err(ApiError::unprocessable(format!(
@@ -104,15 +107,15 @@ pub fn check_extension_and_encoding(filename: &str, bytes: &[u8]) -> ApiResult<S
 
 /// Port of `_read_text_with_fallback`: UTF-8 (strip BOM) → GB18030 → GBK → Latin-1.
 pub fn read_text_with_fallback(bytes: &[u8]) -> String {
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return strip_utf8_bom(text).to_string();
+    let without_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if let Ok(text) = std::str::from_utf8(without_bom) {
+        return text.to_string();
     }
     for encoding in [GB18030, GBK] {
         if let Some(text) = encoding.decode_without_bom_handling_and_without_replacement(bytes) {
             return strip_utf8_bom(&text).to_string();
         }
     }
-    let (_cow, _enc, _had_errors): (_, &Encoding, _) = GB18030.decode(bytes);
     // Last-resort Latin-1 (ISO-8859-1) maps each byte to its code point, matching Python latin-1.
     bytes.iter().map(|&b| char::from(b)).collect()
 }
@@ -133,6 +136,81 @@ pub fn decode_with_charset(bytes: &[u8], charset: Option<&str>) -> String {
         }
     }
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Maximum number of zip entries a `.docx` archive may declare before we reject it
+/// defensively (prevents central-directory / entry-scan DoS on crafted archives).
+const MAX_DOCX_ZIP_ENTRIES: usize = 10_000;
+/// Total uncompressed byte budget across all entries read from one `.docx` archive.
+const MAX_DOCX_TOTAL_UNCOMPRESSED_BYTES: u64 = 2 * MAX_DOCX_XML_BYTES as u64;
+
+/// Stream a bounded reader into `Vec<u8>`, never trusting header `size()` alone.
+pub(crate) fn read_bounded<R: Read>(reader: R, cap: u64, message: &str) -> Result<Vec<u8>, String> {
+    let mut limited = reader.take(cap.saturating_add(1));
+    let mut out = Vec::new();
+    limited
+        .read_to_end(&mut out)
+        .map_err(|err| format!("{message}: {err}"))?;
+    if out.len() as u64 > cap {
+        return Err(message.to_string());
+    }
+    Ok(out)
+}
+
+/// Read `word/document.xml` from a `.docx` archive under strict uncompressed limits.
+///
+/// Never trusts `ZipFile::size()` alone: actual decompression streams through
+/// `.take(cap + 1)` so a forged header or high-ratio deflate stream cannot allocate
+/// unbounded memory. `word/document.xml` is capped at `MAX_DOCX_XML_BYTES` and the
+/// total uncompressed bytes read across all entries stay under `2 * MAX_DOCX_XML_BYTES`.
+pub(crate) fn read_docx_document_xml(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let cursor = Cursor::new(bytes);
+    let mut archive =
+        zip::ZipArchive::new(cursor).map_err(|err| format!("DOCX zip error: {err}"))?;
+    if archive.len() > MAX_DOCX_ZIP_ENTRIES {
+        return Err(format!(
+            "DOCX archive exceeds maximum entry count ({MAX_DOCX_ZIP_ENTRIES})"
+        ));
+    }
+    let mut total_read: u64 = 0;
+    let entry = archive
+        .by_name("word/document.xml")
+        .map_err(|err| format!("DOCX file has no word/document.xml: {err}"))?;
+    // Early header sanity check (actual `.take` bound below is still authoritative).
+    if entry.size() > MAX_DOCX_TOTAL_UNCOMPRESSED_BYTES {
+        return Err("DOCX document.xml exceeds uncompressed size limit".to_string());
+    }
+    let per_entry_cap = (MAX_DOCX_XML_BYTES as u64).min(MAX_DOCX_TOTAL_UNCOMPRESSED_BYTES);
+    let xml = read_bounded(
+        entry,
+        per_entry_cap,
+        "DOCX document.xml exceeds uncompressed size limit",
+    )?;
+    total_read = total_read.saturating_add(xml.len() as u64);
+    if total_read > MAX_DOCX_TOTAL_UNCOMPRESSED_BYTES {
+        return Err("DOCX uncompressed size limit exceeded".to_string());
+    }
+    Ok(xml)
+}
+
+/// Reject extracted text whose character count exceeds `MAX_EXTRACTED_TEXT_CHARS`.
+///
+/// Uses `chars().take(max + 1).count()` so an ASCII string stops counting after
+/// `max + 1` characters without scanning a giant buffer unnecessarily.
+pub fn check_extracted_text_limit(text: &str) -> ApiResult<()> {
+    if text.chars().take(MAX_EXTRACTED_TEXT_CHARS + 1).count() > MAX_EXTRACTED_TEXT_CHARS {
+        return Err(ApiError::unprocessable(format!(
+            "Extracted text exceeds the {MAX_EXTRACTED_TEXT_CHARS} character limit."
+        )));
+    }
+    Ok(())
+}
+
+/// Truncate `text` in place to at most `MAX_EXTRACTED_TEXT_CHARS` characters.
+pub fn cap_text_chars(text: &mut String) {
+    if let Some((byte_idx, _)) = text.char_indices().nth(MAX_EXTRACTED_TEXT_CHARS) {
+        text.truncate(byte_idx);
+    }
 }
 
 /// Parse CSV bytes into logical documents (port of `load_documents_from_csv`).
@@ -165,6 +243,7 @@ pub fn load_documents_from_csv(filename: &str, bytes: &[u8]) -> ApiResult<Vec<Lo
     }
 
     let mut out = Vec::new();
+    let mut total_chars: usize = 0;
     for (row_idx, record) in reader.records().enumerate() {
         let record = match record {
             Ok(record) => record,
@@ -203,6 +282,10 @@ pub fn load_documents_from_csv(filename: &str, bytes: &[u8]) -> ApiResult<Vec<Lo
             }
         };
         if !body.trim().is_empty() {
+            if total_chars >= MAX_EXTRACTED_TEXT_CHARS {
+                break;
+            }
+            total_chars = total_chars.saturating_add(body.chars().count());
             out.push(LogicalDocument {
                 id: doc_id,
                 text: body,
@@ -234,10 +317,12 @@ pub fn load_documents_from_pdf(filename: &str, bytes: &[u8]) -> ApiResult<Vec<Lo
             }
         }
     }
-    let text = texts.join("\n\n");
+    let mut text = texts.join("\n\n");
+    cap_text_chars(&mut text);
     if text.trim().is_empty() {
         return Ok(Vec::new());
     }
+    check_extracted_text_limit(&text)?;
     Ok(vec![LogicalDocument {
         id: basename.clone(),
         text,
@@ -392,23 +477,14 @@ fn parse_docx_xml(xml: &[u8]) -> ApiResult<String> {
 /// Extract paragraphs and tables from a `.docx` archive (`word/document.xml`).
 pub fn load_documents_from_docx(filename: &str, bytes: &[u8]) -> ApiResult<Vec<LogicalDocument>> {
     let basename = basename_of(filename);
-    let cursor = Cursor::new(bytes);
-    let mut archive = zip::ZipArchive::new(cursor).map_err(|err| {
-        ApiError::unprocessable(format!("Unable to open DOCX file {basename}: {err}"))
-    })?;
-    let mut xml = Vec::new();
-    {
-        let mut entry = archive.by_name("word/document.xml").map_err(|err| {
-            ApiError::unprocessable(format!("DOCX file {basename} has no document.xml: {err}"))
-        })?;
-        entry
-            .read_to_end(&mut xml)
-            .map_err(|err| ApiError::unprocessable(format!("Unable to read DOCX XML: {err}")))?;
-    }
-    let text = parse_docx_xml(&xml)?;
+    let xml = read_docx_document_xml(bytes)
+        .map_err(|err| ApiError::unprocessable(format!("Unable to open DOCX file {basename}: {err}")))?;
+    let mut text = parse_docx_xml(&xml)?;
+    cap_text_chars(&mut text);
     if text.trim().is_empty() {
         return Ok(Vec::new());
     }
+    check_extracted_text_limit(&text)?;
     Ok(vec![LogicalDocument {
         id: basename.clone(),
         text,
@@ -428,14 +504,22 @@ pub fn extract_logical_documents(filename: &str, bytes: &[u8]) -> ApiResult<Vec<
     }
     let ext = check_extension_and_encoding(&source, bytes)?;
     match ext.as_str() {
-        ".csv" => load_documents_from_csv(&source, bytes),
+        ".csv" => {
+            let docs = load_documents_from_csv(&source, bytes)?;
+            for doc in &docs {
+                check_extracted_text_limit(&doc.text)?;
+            }
+            Ok(docs)
+        }
         ".pdf" => load_documents_from_pdf(&source, bytes),
         ".docx" => load_documents_from_docx(&source, bytes),
         _ => {
-            let text = read_text_with_fallback(bytes);
+            let mut text = read_text_with_fallback(bytes);
+            cap_text_chars(&mut text);
             if text.trim().is_empty() {
                 return Ok(Vec::new());
             }
+            check_extracted_text_limit(&text)?;
             Ok(vec![LogicalDocument {
                 id: source.clone(),
                 text,
@@ -448,11 +532,14 @@ pub fn extract_logical_documents(filename: &str, bytes: &[u8]) -> ApiResult<Vec<
 /// Extract plain text from a single non-CSV file (used by graph builds on staged files).
 pub fn extract_plain_text(filename: &str, bytes: &[u8]) -> ApiResult<String> {
     let docs = extract_logical_documents(filename, bytes)?;
-    Ok(docs
+    let mut text = docs
         .into_iter()
         .map(|doc| doc.text)
         .collect::<Vec<_>>()
-        .join("\n\n"))
+        .join("\n\n");
+    cap_text_chars(&mut text);
+    check_extracted_text_limit(&text)?;
+    Ok(text)
 }
 
 /// Chunk logical documents across all chunk sizes (port of `load_documents` chunk loop).
