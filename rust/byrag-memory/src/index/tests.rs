@@ -393,3 +393,52 @@ fn grouped_counts_and_path_count_are_computed_in_sql() {
     assert_eq!(index.schema_version().unwrap(), SCHEMA_VERSION);
     assert!(index.fts_available());
 }
+
+#[test]
+fn with_reader_pool_never_exceeds_max_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = WorkspaceIndex::open(dir.path().join(".index/index.sqlite"), 2).unwrap();
+
+    // Simulate concurrent readers that check out without holding permits by
+    // running nested `with_reader` calls (outer holds a connection, inner opens
+    // more), so multiple connections finish at once and race to return.
+    for _ in 0..6 {
+        index
+            .with_reader(|_| {
+                index.with_reader(|_| {
+                    index.with_reader(|_| {
+                        for _ in 0..16 {
+                            std::thread::scope(|scope| {
+                                for _ in 0..4 {
+                                    scope.spawn(|| {
+                                        for _ in 0..4 {
+                                            index
+                                                .with_reader(|conn| {
+                                                    conn.query_row(
+                                                        "SELECT COUNT(*) FROM entries",
+                                                        [],
+                                                        |row| row.get::<_, i64>(0),
+                                                    )?;
+                                                    Ok(())
+                                                })
+                                                .unwrap();
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                        Ok(())
+                    })
+                })
+            })
+            .unwrap();
+    }
+
+    let pooled = index
+        .readers
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .len();
+    assert!(pooled <= 2, "reader pool must stay capped at pool_size, got {pooled}");
+    assert!(index.fts_available());
+}
