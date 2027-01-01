@@ -508,10 +508,10 @@ async fn build_file_inner(state: Arc<AppState>, request: Request) -> ApiResult<V
             "Graph is not configured (set NEO4J_HTTP_URL)",
         ));
     };
-    // Single rate-limit site for `/graph/build-file` (W1 removes the duplicate wrapper
-    // charge in `http_graph_extra.rs`). PR #2 quota: `min(build_per_minute, 10)` per tenant.
+    // Single rate-limit site for `/graph/build-file`: PR #2 `@_rate_limit("10/minute")`
+    // fixed 10/min per tenant (not `RATE_LIMIT_BUILD_PER_MINUTE`).
     if !state.config.compat.disable_rate_limit && !state.rate_limiter.is_disabled() {
-        let lim = state.config.rate_limit.build_per_minute.min(10);
+        let lim = 10u32;
         state.rate_limiter.check_key(
             "rate:/graph/build-file",
             &format!("tenant:{}", principal.tenant_id),
