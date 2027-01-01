@@ -27,13 +27,14 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::build::{DocumentInput, DocumentResult};
-use crate::chunking::{chunk_text, parse_chunk_sizes, MAX_CHUNK_SIZES};
+use crate::chunking::{parse_chunk_sizes, MAX_CHUNK_SIZE, MAX_CHUNK_SIZES, MIN_CHUNK_SIZE};
 use crate::clients::qdrant::{DocumentPoint, QuestionPoint};
 use crate::corpus::{Chunk, TenantCorpus};
 use crate::error::{ApiError, ApiResult};
 use crate::ingest_files::{
     basename_of, check_extension_and_encoding, check_file_size, chunk_logical_documents,
-    extract_logical_documents, sha256_hex, validate_text_documents, LogicalDocument,
+    extract_logical_documents, lowercase_extension, sha256_hex, validate_text_documents,
+    LogicalDocument,
 };
 use crate::metrics::Counter;
 use crate::rate_limit::LimitClass;
@@ -43,6 +44,59 @@ use crate::util::blocking;
 const MAX_JSON_BUILD_BYTES: usize = 64 * 1024 * 1024;
 const FILE_FIELD_NAMES: [&str; 3] = ["files", "file", "documents"];
 const PYTHON_BUILD_STATUS: &str = "Vector database built/updated successfully.";
+/// Python `api.py` `_PLAIN_TEXT_EXTENSIONS` — extensions whose byte size bounds extracted text size.
+const PLAIN_TEXT_EXTENSIONS: [&str; 3] = [".csv", ".txt", ".md"];
+/// Maximum raw `chunk_sizes` string length (`UrlBuildRequest` `max_length=64` spirit).
+const MAX_CHUNK_SIZES_RAW_CHARS: usize = 64;
+
+/// Whether `filename` has a plain-text extension (`.csv`, `.txt`, `.md`, case-insensitive).
+pub fn is_plain_text_filename(filename: &str) -> bool {
+    PLAIN_TEXT_EXTENSIONS.contains(&lowercase_extension(filename).as_str())
+}
+
+/// Port of PR #2 `api.py enforce_chunk_estimate(text_bytes, chunk_sizes)`.
+///
+/// `estimated_chunks = text_bytes / (4 * min(chunk_sizes))` (integer division);
+/// when `estimated_chunks > max_chunks` returns HTTP 422 whose detail contains
+/// `"exceeding the limit"`. Callers must pass ONLY plain-text byte counts (never
+/// compressed `.pdf`/`.docx` bytes).
+pub fn enforce_chunk_estimate(
+    text_bytes: usize,
+    chunk_sizes: &[usize],
+    max_chunks: usize,
+) -> ApiResult<()> {
+    let min_size = chunk_sizes
+        .iter()
+        .copied()
+        .min()
+        .unwrap_or(MIN_CHUNK_SIZE)
+        .max(1);
+    let estimated_chunks = text_bytes / (4 * min_size);
+    if estimated_chunks > max_chunks {
+        return Err(ApiError::unprocessable(format!(
+            "Upload would create at least ~{estimated_chunks} chunks, exceeding the limit of \
+             {max_chunks}. Use larger chunk sizes or upload fewer/smaller files."
+        )));
+    }
+    Ok(())
+}
+
+/// Additional PR #2 bounds on the raw `chunk_sizes` string before `parse_chunk_sizes`:
+/// at most 64 characters (matches `UrlBuildRequest` `Field(max_length=64)`; any 3 valid
+/// sizes take at most 17 characters so only excessive whitespace padding can exceed 64).
+pub(crate) fn enforce_parsed_chunk_sizes(raw: &str) -> ApiResult<()> {
+    if raw.chars().count() > MAX_CHUNK_SIZES_RAW_CHARS {
+        return Err(ApiError::unprocessable(format!(
+            "chunk_sizes must be at most {MAX_CHUNK_SIZES_RAW_CHARS} characters."
+        )));
+    }
+    Ok(())
+}
+
+fn parse_raw_chunk_sizes(raw: &str) -> ApiResult<Vec<usize>> {
+    enforce_parsed_chunk_sizes(raw)?;
+    parse_chunk_sizes(raw)
+}
 
 /// One uploaded source file (original filename + raw bytes).
 #[derive(Debug, Clone)]
@@ -266,27 +320,16 @@ pub(crate) fn check_ingest_services(state: &AppState) -> ApiResult<()> {
     Ok(())
 }
 
-fn check_logical_chunk_budget(
-    docs: &[LogicalDocument],
-    sizes: &[usize],
-    max_chunks: usize,
-) -> ApiResult<usize> {
-    let total: usize = docs
-        .iter()
-        .map(|doc| {
-            sizes
-                .iter()
-                .map(|size| chunk_text(&doc.text, *size).len())
-                .sum::<usize>()
-        })
-        .sum();
-    if total > max_chunks {
+/// Exact chunk budget check applied AFTER chunking and BEFORE embedding / question generation
+/// (port of PR #2 `core_logic.build_or_update_database` `len(newly_loaded_documents) > MAX_CHUNKS_PER_BUILD`).
+fn check_exact_chunk_budget(total_chunks: usize, max_chunks: usize) -> ApiResult<usize> {
+    if total_chunks > max_chunks {
         return Err(ApiError::unprocessable(format!(
-            "Upload would create {total} chunks, exceeding the limit of {max_chunks}. \
-             Use larger chunk sizes or upload fewer/smaller documents."
+            "Build would create {total_chunks} chunks, exceeding the limit of {max_chunks}. \
+             Use larger chunk sizes or upload fewer/smaller files."
         )));
     }
-    Ok(total)
+    Ok(total_chunks)
 }
 
 fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> ApiResult<()> {
@@ -510,13 +553,83 @@ async fn cleanup_failed_append(
     to_process: &[(String, String, Vec<u8>)],
 ) {
     let ids: Vec<String> = all_chunks.iter().map(|c| c.id.clone()).collect();
+    // Best-effort cleanup of any question/chunk points that may have been upserted before failure.
+    for batch in ids.chunks(512) {
+        let _ = state.qdrant.delete_questions_for_chunks(tenant_id, batch).await;
+        let _ = state.qdrant.delete_chunks(tenant_id, batch).await;
+    }
     let corpus_handle = corpus.clone();
-    let _ = blocking(move || corpus_handle.delete_chunks(&ids)).await;
-    if let Ok(docs_dir) = state.tenant_data.documents_dir(tenant_id) {
-        for (stored_name, _, _) in to_process {
-            let _ = std::fs::remove_file(docs_dir.join(stored_name));
+    let mut doc_ids: Vec<String> = all_chunks
+        .iter()
+        .map(|c| c.id.split("_size_").next().unwrap_or(&c.id).to_string())
+        .collect();
+    doc_ids.sort();
+    doc_ids.dedup();
+    let _ = blocking(move || {
+        corpus_handle.delete_chunks(&ids)?;
+        for doc_id in doc_ids {
+            corpus_handle.delete_questions_for_document(&doc_id)?;
+        }
+        Ok(())
+    })
+    .await;
+    if !to_process.is_empty() {
+        if let Ok(docs_dir) = state.tenant_data.documents_dir(tenant_id) {
+            for (stored_name, _, _) in to_process {
+                let path = docs_dir.join(stored_name);
+                let _ = tokio::fs::remove_file(path).await;
+            }
         }
     }
+}
+
+/// Write uploaded file bytes into a private temp staging directory (outside `documents/`).
+async fn write_staged_copies(
+    staging_dir: &Path,
+    to_process: &[(String, String, Vec<u8>)],
+) -> ApiResult<()> {
+    let staging_dir = staging_dir.to_path_buf();
+    let entries: Vec<(String, Vec<u8>)> = to_process
+        .iter()
+        .map(|(name, _, bytes)| (name.clone(), bytes.clone()))
+        .collect();
+    blocking(move || {
+        std::fs::create_dir_all(&staging_dir)
+            .map_err(|err| ApiError::internal("create ingest staging directory", err))?;
+        for (name, bytes) in entries {
+            write_bytes_atomic(&staging_dir.join(&name), &bytes)?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Atomically move staged copies into `documents/`. On error, removes any copies already moved.
+async fn commit_staged_copies(
+    staging_dir: &Path,
+    docs_dir: &Path,
+    to_process: &[(String, String, Vec<u8>)],
+) -> ApiResult<()> {
+    let staging_dir = staging_dir.to_path_buf();
+    let docs_dir = docs_dir.to_path_buf();
+    let names: Vec<String> = to_process.iter().map(|(n, _, _)| n.clone()).collect();
+    blocking(move || {
+        std::fs::create_dir_all(&docs_dir)
+            .map_err(|err| ApiError::internal("create tenant documents directory", err))?;
+        let mut moved: Vec<std::path::PathBuf> = Vec::new();
+        for name in names {
+            let dest = docs_dir.join(&name);
+            if let Err(err) = std::fs::rename(staging_dir.join(&name), &dest) {
+                for path in &moved {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(ApiError::internal("commit staged document", err));
+            }
+            moved.push(dest);
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Shared incremental ingestion entry used by HTTP handlers, URL ingest and async jobs.
@@ -543,12 +656,28 @@ pub async fn ingest_files(
         )));
     }
     for size in &chunk_sizes {
-        if *size == 0 || *size > 1_000_000 {
+        if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(size) {
             return Err(ApiError::unprocessable(format!(
-                "chunk size {size} is out of range: must be a positive integer."
+                "chunk size {size} is out of range [{MIN_CHUNK_SIZE}, {MAX_CHUNK_SIZE}]."
             )));
         }
     }
+
+    // Validate filenames/extensions and estimate chunk fan-out on PLAIN-TEXT bytes only
+    // BEFORE any network call (embedding/LLM/Qdrant), file write, or tenant dir creation.
+    let mut plain_text_bytes = 0usize;
+    for file in &files {
+        let safe_name = basename_of(&file.name);
+        if safe_name.is_empty() {
+            return Err(ApiError::unprocessable("Empty filename."));
+        }
+        check_extension_and_encoding(&safe_name, &file.bytes)?;
+        if is_plain_text_filename(&safe_name) {
+            plain_text_bytes = plain_text_bytes.saturating_add(file.bytes.len());
+        }
+    }
+    enforce_chunk_estimate(plain_text_bytes, &chunk_sizes, state.config.build.max_chunks)?;
+
     check_ingest_services(state)?;
 
     let lock = state.tenant_data.tenant_lock(tenant_id)?;
@@ -558,19 +687,18 @@ pub async fn ingest_files(
     // await embeddings, `get_async` before Qdrant upsert will differ and abort.
     let ver_before = state.corpus_versions.get_async(tenant_id).await;
 
-    let docs_dir = state.tenant_data.ensure_documents_dir(tenant_id)?;
+    let docs_dir = state.tenant_data.documents_dir(tenant_id)?;
     let processed_hashes = state.tenant_data.processed_hashes(tenant_id)?;
     let mut batch_hashes: HashSet<String> = HashSet::new();
+    let mut reserved_names: HashSet<String> = HashSet::new();
     let mut skipped_files: Vec<String> = Vec::new();
 
     // Phase 1: hash BEFORE writing so duplicate uploads never overwrite stored files.
+    // Files are NOT written into `documents/` yet — only staged into memory / a temp dir
+    // until embedding and upsert succeed (PR #2 no-orphan rollback guarantee).
     let mut to_process: Vec<(String, String, Vec<u8>)> = Vec::new();
     for file in &files {
         let safe_name = basename_of(&file.name);
-        if safe_name.is_empty() {
-            return Err(ApiError::unprocessable("Empty filename."));
-        }
-        check_extension_and_encoding(&safe_name, &file.bytes)?;
         let hash = sha256_hex(&file.bytes);
         if processed_hashes.contains(&hash) || batch_hashes.contains(&hash) {
             skipped_files.push(safe_name);
@@ -578,16 +706,14 @@ pub async fn ingest_files(
         }
         batch_hashes.insert(hash.clone());
         let mut stored_name = safe_name.clone();
-        let dest = docs_dir.join(&safe_name);
-        if dest.exists() {
+        if docs_dir.join(&safe_name).exists() || reserved_names.contains(&safe_name) {
             stored_name = crate::ingest_files::disambiguated_filename(&safe_name, &hash);
         }
-        write_bytes_atomic(&docs_dir.join(&stored_name), &file.bytes)?;
+        reserved_names.insert(stored_name.clone());
         to_process.push((stored_name, hash, file.bytes.clone()));
     }
 
     if to_process.is_empty() {
-        state.tenant_data.set_bm25_enabled(tenant_id, use_bm25)?;
         let total_documents = current_chunk_total(state, tenant_id);
         let total_questions = current_question_total(state, tenant_id);
         return Ok(json!({
@@ -608,8 +734,8 @@ pub async fn ingest_files(
         }));
     }
 
-    // Phase 2: extract + chunk (before embedding / corpus writes).
-    let mut logical_docs = Vec::new();
+    // Phase 2: extract + chunk in memory (before any document copy, embedding, or corpus write).
+    let mut logical_docs: Vec<LogicalDocument> = Vec::new();
     let mut new_files_info: Vec<(String, String)> = Vec::new();
     let mut source_names: Vec<String> = Vec::new();
     for (stored_name, hash, bytes) in &to_process {
@@ -622,10 +748,13 @@ pub async fn ingest_files(
         logical_docs.extend(extracted);
     }
 
-    check_logical_chunk_budget(&logical_docs, &chunk_sizes, state.config.build.max_chunks)?;
     let all_chunks = chunk_logical_documents(&logical_docs, &chunk_sizes);
+    // Exact budget enforced after chunking and before question generation / embedding.
+    check_exact_chunk_budget(all_chunks.len(), state.config.build.max_chunks)?;
+
     if all_chunks.is_empty() {
-        state.tenant_data.set_bm25_enabled(tenant_id, use_bm25)?;
+        // Like Python's early return inside `try` with `build_succeeded = False`, no file
+        // copies, hash manifests, or SQLite rows are left behind.
         let total_documents = current_chunk_total(state, tenant_id);
         let total_questions = current_question_total(state, tenant_id);
         return Ok(json!({
@@ -646,6 +775,18 @@ pub async fn ingest_files(
         }));
     }
 
+    // Stage file copies in a temp directory inside the tenant dir; move into `documents/`
+    // and update hash manifests ONLY after embedding/upsert succeed.
+    let tenant_dir = state.tenant_data.tenant_dir(tenant_id)?;
+    let staging_dir = tenant_dir.join(format!(
+        ".ingest_staging_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    if let Err(err) = write_staged_copies(&staging_dir, &to_process).await {
+        let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+        return Err(err);
+    }
+
     let had_existing = current_chunk_total(state, tenant_id) > 0;
     let corpus = state
         .corpus
@@ -664,14 +805,26 @@ pub async fn ingest_files(
         Ok(res) => res,
         Err(err) => {
             cleanup_failed_append(state, tenant_id, &corpus, &all_chunks, &to_process).await;
+            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
             return Err(err);
         }
     };
 
-    // Only record hashes once embedding/upsert succeeded (failed builds stay retryable).
-    state
+    if let Err(err) = commit_staged_copies(&staging_dir, &docs_dir, &to_process).await {
+        cleanup_failed_append(state, tenant_id, &corpus, &all_chunks, &to_process).await;
+        let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+        return Err(err);
+    }
+    let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+
+    // Only record hashes once embedding/upsert and file commits succeeded (failed builds stay retryable).
+    if let Err(err) = state
         .tenant_data
-        .record_processed(tenant_id, &new_files_info)?;
+        .record_processed(tenant_id, &new_files_info)
+    {
+        cleanup_failed_append(state, tenant_id, &corpus, &all_chunks, &to_process).await;
+        return Err(err);
+    }
     state.tenant_data.set_bm25_enabled(tenant_id, use_bm25)?;
 
     state.cache.invalidate_tenant(tenant_id);
@@ -740,7 +893,8 @@ async fn build_inner(
         if form.files.is_empty() {
             return Err(ApiError::unprocessable("At least one file is required."));
         }
-        let sizes = parse_chunk_sizes(form.chunk_sizes_raw.as_deref().unwrap_or("500"))?;
+        let raw_sizes = form.chunk_sizes_raw.as_deref().unwrap_or("500");
+        let sizes = parse_raw_chunk_sizes(raw_sizes)?;
         let use_bm25 = form.use_bm25.unwrap_or(false);
         let generate_questions = form.generate_questions.unwrap_or(true);
         check_build_rate_limit(state, tenant_id)?;
@@ -845,8 +999,8 @@ async fn build_json_documents(
             "At least one document is required.",
         ));
     }
-    // Validate exact JSON contract via `build::validate` (also checks chunk sizes & budget).
-    let sizes = parse_chunk_sizes(chunk_sizes_raw)?;
+    // Validate exact JSON contract via `build::validate` (checks chunk sizes, estimate & exact budget).
+    let sizes = parse_raw_chunk_sizes(chunk_sizes_raw)?;
     let raw_docs: Vec<(String, String)> = inputs
         .iter()
         .map(|doc| (doc.name.clone(), doc.text.clone()))
@@ -861,7 +1015,10 @@ async fn build_json_documents(
         state.config.build.max_document_chars,
         state.config.build.max_chunks,
     )?;
-    let _ = sizes;
+    let text_bytes: usize = validated_docs
+        .iter()
+        .fold(0usize, |acc, (_, text)| acc.saturating_add(text.len()));
+    enforce_chunk_estimate(text_bytes, &sizes, state.config.build.max_chunks)?;
 
     check_ingest_services(state)?;
     if generate_questions && !state.llm.is_configured() {
@@ -943,7 +1100,7 @@ async fn build_json_documents(
         state,
         tenant_id,
         to_replace,
-        parse_chunk_sizes(chunk_sizes_raw)?,
+        sizes,
         generate_questions,
         use_bm25,
         true,
@@ -1003,4 +1160,45 @@ async fn build_json_documents(
             "faiss_questions_count": total_questions,
         },
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_estimate_matches_python_formula_and_boundary() {
+        // Python test_chunk_estimate_never_rejects_below_the_cap:
+        // max_chunks = 10, chunk_sizes = [100]: 4000 // 400 = 10 (not > 10 -> Ok), 4401 // 400 = 11 (> 10 -> 422).
+        enforce_chunk_estimate(4000, &[100], 10).expect("exact bound is accepted");
+        let err = enforce_chunk_estimate(4401, &[100], 10).unwrap_err();
+        assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(err.to_string().contains("exceeding the limit"), "{err}");
+
+        // Empty sizes never panics; larger min size raises byte budget proportionally.
+        enforce_chunk_estimate(0, &[], 0).unwrap();
+        enforce_chunk_estimate(1_600_000, &[200], 1_000).unwrap_err();
+        enforce_chunk_estimate(1_600_000, &[400], 1_000).expect("4000 chars / 400 = 10 <= 1000");
+    }
+
+    #[test]
+    fn plain_text_extension_detection_is_case_insensitive() {
+        assert!(is_plain_text_filename("a.txt"));
+        assert!(is_plain_text_filename("A.TXT"));
+        assert!(is_plain_text_filename("table.Csv"));
+        assert!(is_plain_text_filename("notes.MD"));
+        assert!(!is_plain_text_filename("doc.pdf"));
+        assert!(!is_plain_text_filename("doc.DOCX"));
+        assert!(!is_plain_text_filename("archive.zip"));
+    }
+
+    #[test]
+    fn raw_chunk_sizes_length_cap_enforced() {
+        let padded = format!("{}{}", " ".repeat(70), "100");
+        assert_eq!(
+            enforce_parsed_chunk_sizes(&padded).unwrap_err().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        enforce_parsed_chunk_sizes(" 100, 200 ,50000").unwrap();
+    }
 }

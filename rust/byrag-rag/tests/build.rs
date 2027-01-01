@@ -289,13 +289,14 @@ async fn build_validates_its_input() {
         (json!({ "documents": [{ "name": "", "text": "x" }] }), "must not be empty"),
         (json!({ "documents": [{ "name": "a.md", "text": "x" }, { "name": "a.md", "text": "y" }] }), "Duplicate document name"),
         (json!({ "documents": [{ "name": "a.md", "text": "x" }], "chunk_sizes": "0" }), "out of range"),
-        (json!({ "documents": [{ "name": "a.md", "text": "x" }], "chunk_sizes": "10001" }), "out of range"),
+        (json!({ "documents": [{ "name": "a.md", "text": "x" }], "chunk_sizes": "99" }), "out of range"),
+        (json!({ "documents": [{ "name": "a.md", "text": "x" }], "chunk_sizes": "50001" }), "out of range"),
         (json!({ "documents": [{ "name": "a.md", "text": "x" }], "chunk_sizes": "abc" }), "positive integer"),
         (json!({ "documents": [{ "name": "a.md", "text": "x" }], "chunk_sizes": "100,-5" }), "positive integer"),
         (json!({ "documents": [{ "name": "a.md", "text": "x" }], "chunk_sizes": "" }), "No valid chunk_sizes"),
         (
-            json!({ "documents": [{ "name": "a.md", "text": "x" }], "chunk_sizes": (1..=21).map(|n| n.to_string()).collect::<Vec<_>>().join(",") }),
-            "At most 20 chunk sizes",
+            json!({ "documents": [{ "name": "a.md", "text": "x" }], "chunk_sizes": "100,200,300,400" }),
+            "At most 3 chunk sizes",
         ),
     ] {
         let (status, response) = app.post("/api/build", Some(&token), body.clone()).await;
@@ -331,13 +332,15 @@ async fn build_enforces_the_chunk_budget() {
     let app = TestApp::start(Options::default()).await;
     let (_, token) = app.register("alice").await;
 
-    // 2000 characters at size 1 would create 2000 chunks; the default cap is 5000,
-    // so a larger document is rejected before anything is written.
+    // PR #2 minimum chunk size is 100. Default cap is MAX_CHUNKS_PER_BUILD = 5000:
+    // 500,000 ASCII chars at size 100 pass the estimate bound (500_000 / 400 = 1250 <= 5000)
+    // but chunk into >5,500 overlapping chunks (90-char stride), exceeding the exact cap
+    // after chunking and BEFORE any embedding/LLM call.
     let (status, response) = app
         .post(
             "/api/build",
             Some(&token),
-            json!({ "documents": [{ "name": "big.md", "text": "x".repeat(6000) }], "chunk_sizes": "1" }),
+            json!({ "documents": [{ "name": "big.md", "text": "x".repeat(500_000) }], "chunk_sizes": "100" }),
         )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
@@ -503,7 +506,7 @@ async fn multipart_upload_is_ingested() {
         &[
             ("files", Some("upload.txt"), "The uploaded document has enough text to be chunked into two parts."),
             ("files", Some("second.md"), "# Title\nmore text"),
-            ("chunk_sizes", None, "60"),
+            ("chunk_sizes", None, "100"),
             ("generate_questions", None, "false"),
         ],
     );
@@ -696,21 +699,49 @@ async fn embeddings_are_batched_for_large_documents() {
     let (_, token) = app.register("alice").await;
     app.mock.always("embeddings", embeddings_reply(4));
 
-    // 60 distinct chunks ("000" … "059") at size 3; the default batch size is 64,
-    // so one request carries all of them.
-    let text: String = (0..60).map(|index| format!("{index:03}")).collect();
+    // PR #2 chunk size 100 (minimum allowed). Build text of 80 distinct paragraphs (~100 chars
+    // each, separated by newlines) so chunking produces >= 70 distinct chunk texts and
+    // embedding requests are split into batches of at most the default batch size (64).
+    let text: String = (0..80u32)
+        .map(|index| format!("block{:03} {}", index, "内容段落测试。".repeat(11)))
+        .collect::<Vec<_>>()
+        .join("\n");
     let (status, response) = app
         .post(
             "/api/build",
             Some(&token),
-            json!({ "documents": [{ "name": "big.md", "text": text }], "chunk_sizes": "3" }),
+            json!({ "documents": [{ "name": "big.md", "text": text }], "chunk_sizes": "100" }),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{response}");
-    assert_eq!(response["detail"]["total_documents"], 60);
-    assert_eq!(app.mock.count("embeddings"), 1);
+    let total = response["detail"]["total_documents"].as_u64().unwrap() as usize;
+    assert!(total > 64, "expected more than one embedding batch, got {total}");
+    let expected_batches = total.div_ceil(64);
+    assert_eq!(app.mock.count("embeddings"), expected_batches);
+    let mut sent_lengths: Vec<usize> = app
+        .mock
+        .requests("embeddings")
+        .iter()
+        .flat_map(|r| {
+            r.body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().chars().count())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut expected_texts: Vec<usize> = byrag_rag::chunking::chunk_text(&text, 100)
+        .iter()
+        .map(|s| s.chars().count())
+        .collect();
+    sent_lengths.sort();
+    expected_texts.sort();
+    assert_eq!(sent_lengths, expected_texts);
+    for r in app.mock.requests("embeddings") {
+        assert!(r.body["input"].as_array().unwrap().len() <= 64);
+    }
     let request = app.mock.last("embeddings").expect("embedding request");
-    assert_eq!(request.body["input"].as_array().unwrap().len(), 60);
     assert_eq!(request.body["model"], "mock-embedding-model");
 }
 
@@ -748,15 +779,18 @@ async fn build_upserts_chunks_and_questions_with_put_in_batches() {
     let app = TestApp::start(Options::default()).await;
     let (_, token) = app.register("alice").await;
 
-    // Generate many distinct chunks: 70 chunks of size 1 (distinct single characters).
-    let text: String = (0..70u32).map(|index| char::from_u32(0x4e00 + index).unwrap()).collect();
+    // Generate many distinct chunks (>64) at the PR #2 minimum chunk size 100.
+    let text: String = (0..80u32)
+        .map(|index| format!("seg{:03} {}", index, "测试文本内容。".repeat(24)))
+        .collect::<Vec<_>>()
+        .join("\n");
     let (status, response) = app
         .post(
             "/api/build",
             Some(&token),
             json!({
                 "documents": [{ "name": "many.md", "text": text }],
-                "chunk_sizes": "1",
+                "chunk_sizes": "100",
                 "generate_questions": false
             }),
         )

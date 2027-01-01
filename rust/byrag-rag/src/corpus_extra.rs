@@ -79,37 +79,11 @@ pub fn metadata_summary(state: &AppState, tenant_id: &str) -> ApiResult<Value> {
 }
 
 /// Full tenant corpus wipe: local SQLite corpus, stored files/metadata, Qdrant points, cache and version bump.
-/// Used by `DELETE /api/corpus` (B1 may call this or compose its own helpers from this module).
+/// Preserves `ontology.json` and `.job_staging/` (PR #2 `clear_tenant_corpus`).
+/// Returns `true` iff corpus artifacts existed before clearing.
 pub async fn clear_tenant_everything(state: &AppState, tenant_id: &str) -> ApiResult<bool> {
-    let lock = state.tenant_data.tenant_lock(tenant_id)?;
-    let _guard = lock.lock().await;
-    let mut existed = false;
-
-    if let Some(corpus) = state.corpus.get(tenant_id, false)? {
-        let handle = corpus.clone();
-        blocking(move || handle.clear_all()).await?;
-        existed = true;
-    }
-    if state.tenant_data.clear_metadata(tenant_id)? {
-        existed = true;
-    }
-
-    if state.qdrant.is_configured() {
-        let documents_collection = state.qdrant.documents_collection().to_string();
-        let questions_collection = state.qdrant.questions_collection().to_string();
-        let _ = state
-            .qdrant
-            .delete_by_filter(&documents_collection, tenant_id, &serde_json::json!({}))
-            .await;
-        let _ = state
-            .qdrant
-            .delete_by_filter(&questions_collection, tenant_id, &serde_json::json!({}))
-            .await;
-    }
-
-    state.cache.invalidate_tenant(tenant_id);
-    state.corpus_versions.bump_async(tenant_id).await;
-    Ok(existed)
+    let result = crate::consistency::clear_tenant_corpus(state, tenant_id).await?;
+    Ok(result.get("cleared").and_then(Value::as_bool).unwrap_or(false))
 }
 
 /// Persist the per-tenant BM25 `use_bm25` flag (`"1"`/`"0"` in `.bm25_enabled`).

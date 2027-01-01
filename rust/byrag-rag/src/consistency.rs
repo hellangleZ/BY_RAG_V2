@@ -130,15 +130,18 @@ fn fts_row_count(corpus_path: &std::path::Path) -> rusqlite::Result<usize> {
 /// `corpus_versions` is bumped both before and after external deletion to fence
 /// cross-process writers (e.g. `byrag-worker` in Redis mode).
 ///
-/// `cleared` is `true` iff the tenant data directory existed before clearing,
-/// matching Python `existed = os.path.exists(paths.tenant_dir)`.
+/// `cleared` is `true` iff indexed corpus/vector artifacts existed before clearing
+/// (`documents/`, `corpus.sqlite` (+ `-wal`/`-shm`) or `*.faiss`/`*.pkl` artifacts),
+/// matching Python `existed = bool(removed)`.
+///
+/// Only corpus artifacts are deleted. `ontology.json` and `.job_staging/` (and any
+/// other non-corpus files in the tenant directory) are preserved (PR #2).
 pub async fn clear_tenant_corpus(state: &AppState, tenant_id: &str) -> ApiResult<Value> {
     validate_tenant_id(tenant_id)?;
     let lock = state.tenant_data.tenant_lock(tenant_id)?;
     let _guard = lock.lock().await;
 
     let tenant_dir = state.config.tenant_data_root.join(tenant_id);
-    let existed = tenant_dir.exists();
 
     // Advance the version FIRST so cross-process workers fence before Qdrant delete runs.
     let _ = state.corpus_versions.bump_async(tenant_id).await;
@@ -147,17 +150,7 @@ pub async fn clear_tenant_corpus(state: &AppState, tenant_id: &str) -> ApiResult
     state.corpus.remove(tenant_id);
 
     let dir_for_removal = tenant_dir.clone();
-    blocking(move || {
-        match std::fs::remove_dir_all(&dir_for_removal) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to remove tenant data directory during corpus clear");
-            }
-        }
-        Ok(())
-    })
-    .await?;
+    let removed = blocking(move || remove_corpus_artifacts(&dir_for_removal)).await?;
 
     // External vector store is cleared on a best-effort, tenant-scoped basis so
     // local data is never left half-cleared by an unavailable Qdrant node.
@@ -181,9 +174,72 @@ pub async fn clear_tenant_corpus(state: &AppState, tenant_id: &str) -> ApiResult
     state.cache.invalidate_tenant(tenant_id);
     let _ = state.corpus_versions.bump_async(tenant_id).await;
 
+    let existed = !removed.is_empty();
     Ok(json!({
         "status": if existed { "Corpus cleared successfully." } else { "Corpus was already empty." },
         "tenant_id": tenant_id,
         "cleared": existed,
     }))
+}
+
+/// Delete only corpus artifacts inside `tenant_dir`, returning the names removed
+/// from the tenant directory (Python `removed` list: `documents/` plus index files).
+fn remove_corpus_artifacts(tenant_dir: &std::path::Path) -> ApiResult<Vec<String>> {
+    let mut removed = Vec::new();
+    let docs_dir = tenant_dir.join("documents");
+    if docs_dir.is_dir() {
+        match std::fs::remove_dir_all(&docs_dir) {
+            Ok(()) => removed.push("documents".to_string()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(crate::error::ApiError::internal(
+                    "remove tenant documents directory",
+                    err,
+                ));
+            }
+        }
+    }
+
+    let corpus_files = [
+        "corpus.sqlite",
+        "corpus.sqlite-wal",
+        "corpus.sqlite-shm",
+        ".bm25_enabled",
+        ".byrag_processed.json",
+        ".file_hashes.json",
+    ];
+    let entries = match std::fs::read_dir(tenant_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(removed),
+        Err(err) => return Err(crate::error::ApiError::internal("list tenant directory", err)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|err| crate::error::ApiError::internal("read tenant entry", err))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|err| crate::error::ApiError::internal("stat tenant entry", err))?;
+        if !file_type.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_index_artifact =
+            name.ends_with(".faiss") || name.ends_with(".pkl") || corpus_files.contains(&name.as_str());
+        if !is_index_artifact {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => {
+                // Journal companions (`-wal`/`-shm`) travel with `corpus.sqlite`; metadata
+                // files mirror Python's `.pkl` bookkeeping artifacts in `removed`.
+                if name != "corpus.sqlite-wal" && name != "corpus.sqlite-shm" {
+                    removed.push(name);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(file = %name, error = %err, "failed to remove corpus artifact during clear");
+            }
+        }
+    }
+    Ok(removed)
 }

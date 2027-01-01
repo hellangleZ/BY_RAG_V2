@@ -988,9 +988,11 @@ async fn h2_clear_corpus_waits_for_inflight_build_and_leaves_zero_state() {
         !tenant_dir.join("corpus.sqlite").exists(),
         "corpus.sqlite must not resurrect after clear returned cleared:true"
     );
+    // PR #2 `clear_tenant_corpus` keeps the tenant directory (preserving ontology.json
+    // and .job_staging) while removing `documents/` and corpus index files.
     assert!(
-        !tenant_dir.exists(),
-        "tenant data directory must be removed by DELETE /api/corpus"
+        !tenant_dir.join("documents").exists(),
+        "tenant documents directory must be removed by DELETE /api/corpus"
     );
 
     // A query must not retrieve the deleted secret text.
@@ -1602,14 +1604,11 @@ async fn job_submit_endpoints_enforce_build_rate_limit() {
 }
 
 #[tokio::test]
-async fn jobs_build_rejects_more_than_20_chunk_sizes_and_chunk_budget_overruns() {
+async fn jobs_build_rejects_more_than_3_chunk_sizes_and_chunk_budget_overruns() {
     let app = Harness::start(&[("MAX_CHUNKS_PER_BUILD", "5")]).await;
     let (_, token) = app.register("jobchunklim").await;
 
-    let many_sizes: String = (1..=25)
-        .map(|n| n.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
+    let many_sizes = "100,200,300,400";
     let (s, _) = app
         .post_multipart(
             "/api/jobs/build",
@@ -1623,7 +1622,7 @@ async fn jobs_build_rejects_more_than_20_chunk_sizes_and_chunk_budget_overruns()
     assert_eq!(
         s,
         StatusCode::UNPROCESSABLE_ENTITY,
-        "21+ chunk_sizes must 422"
+        ">3 chunk_sizes must 422 (PR #2 MAX_CHUNK_SIZES = 3)"
     );
 
     let (s2, b2) = app
@@ -1680,8 +1679,8 @@ async fn l5_max_upload_bytes_and_multipart_limits_are_enforced() {
         .await;
     assert_eq!(s_ok, StatusCode::OK, "{b_ok}");
 
-    // Direct ingest_files chunk_sizes > 20 is rejected with 422.
-    let sizes: Vec<usize> = (1..=25).collect();
+    // Direct ingest_files chunk_sizes > 3 (or out of [100, 50000]) is rejected with 422.
+    let sizes: Vec<usize> = vec![100, 200, 300, 400];
     let res = byrag_rag::ingest_pipeline::ingest_files(
         &app.state,
         "l5_tenant_direct",

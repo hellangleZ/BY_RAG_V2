@@ -301,7 +301,7 @@ async fn multipart_upload_route_defaults_and_reconcile() {
                     "title,content\nIntro,Hello from flexible CSV\n".as_bytes(),
                 ),
                 ("files", Some("guide.md"), b"# Heading\nMarkdown content."),
-                ("chunk_sizes", None, b"50"),
+                ("chunk_sizes", None, b"100"),
                 ("generate_questions", None, b"false"),
             ],
         )
