@@ -18,7 +18,27 @@ use redis::{AsyncConnectionConfig, Client};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-const REDIS_COOLDOWN: Duration = Duration::from_secs(30);
+const REDIS_RETRY_COOLDOWN_DEFAULT_SECS: f64 = 15.0;
+const REDIS_RETRY_COOLDOWN_MAX_DEFAULT_SECS: f64 = 300.0;
+
+fn env_f64_or(key: &str, default: f64) -> f64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(default)
+}
+
+/// PR #2 `_RedisConnector` exponential backoff:
+/// `min(base * 2^(failures-1), max)` (defaults base=15s, max=300s).
+pub(crate) fn redis_retry_cooldown_for_failures(failures: u32, base_secs: f64, max_secs: f64) -> Duration {
+    if failures == 0 {
+        return Duration::from_secs(0);
+    }
+    let exp = (failures - 1).min(20) as i32;
+    let secs = (base_secs * 2_f64.powi(exp)).min(max_secs);
+    Duration::from_secs_f64(secs.max(0.0))
+}
 const L2_READ_TTL_SECS: u64 = 120;
 const EMBED_L2_READ_TTL_SECS: u64 = 1800;
 const REDIS_CONNECT_TIMEOUT: Duration = Duration::from_millis(1200);
@@ -66,7 +86,9 @@ struct RedisLinkInner {
     client: Client,
     connection: tokio::sync::Mutex<Option<MultiplexedConnection>>,
     last_failure: Mutex<Option<Instant>>,
-    cooldown: Duration,
+    failures: Mutex<u32>,
+    cooldown_base: f64,
+    cooldown_max: f64,
     connect_timeout: Duration,
     response_timeout: Duration,
 }
@@ -86,35 +108,52 @@ impl Clone for RedisLink {
 impl RedisLink {
     pub(crate) fn new(
         url: &str,
-        cooldown: Duration,
+        _cooldown_hint: Duration,
         connect_timeout: Duration,
         response_timeout: Duration,
     ) -> Option<Self> {
+        let cooldown_base = env_f64_or("REDIS_RETRY_COOLDOWN_SECONDS", REDIS_RETRY_COOLDOWN_DEFAULT_SECS);
+        let cooldown_max = env_f64_or("REDIS_RETRY_COOLDOWN_MAX_SECONDS", REDIS_RETRY_COOLDOWN_MAX_DEFAULT_SECS).max(cooldown_base);
         let client = Client::open(url).ok()?;
         Some(Self {
             inner: std::sync::Arc::new(RedisLinkInner {
                 client,
                 connection: tokio::sync::Mutex::new(None),
                 last_failure: Mutex::new(None),
-                cooldown,
+                failures: Mutex::new(0),
+                cooldown_base,
+                cooldown_max,
                 connect_timeout,
                 response_timeout,
             }),
         })
     }
 
+    pub(crate) fn current_cooldown(&self) -> Duration {
+        let failures = *lock(&self.inner.failures);
+        redis_retry_cooldown_for_failures(failures, self.inner.cooldown_base, self.inner.cooldown_max)
+    }
+
     pub(crate) fn in_cooldown(&self) -> bool {
+        let failures = *lock(&self.inner.failures);
+        if failures == 0 {
+            return false;
+        }
+        let cooldown = self.current_cooldown();
         lock(&self.inner.last_failure)
-            .map(|at| at.elapsed() < self.inner.cooldown)
+            .map(|at| at.elapsed() < cooldown)
             .unwrap_or(false)
     }
 
     pub(crate) fn record_failure(&self) {
         *lock(&self.inner.last_failure) = Some(Instant::now());
+        let mut failures = lock(&self.inner.failures);
+        *failures = failures.saturating_add(1).min(64);
     }
 
     pub(crate) fn clear_failure(&self) {
         *lock(&self.inner.last_failure) = None;
+        *lock(&self.inner.failures) = 0;
     }
 
     async fn new_connection(
@@ -368,7 +407,7 @@ impl TieredCache {
         let redis = clean_url(redis_url).and_then(|url| {
             RedisLink::new(
                 &url,
-                REDIS_COOLDOWN,
+                Duration::from_secs(15),
                 REDIS_CONNECT_TIMEOUT,
                 REDIS_RESPONSE_TIMEOUT,
             )
@@ -584,7 +623,7 @@ impl CorpusVersions {
         let redis = clean_url(redis_url).and_then(|url| {
             RedisLink::new(
                 &url,
-                REDIS_COOLDOWN,
+                Duration::from_secs(15),
                 Duration::from_millis(800),
                 Duration::from_millis(1000),
             )
@@ -685,6 +724,14 @@ impl CorpusVersions {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn redis_backoff_is_exponential_and_capped_like_pr2() {
+        assert_eq!(redis_retry_cooldown_for_failures(1, 15.0, 300.0), Duration::from_secs(15));
+        assert_eq!(redis_retry_cooldown_for_failures(2, 15.0, 300.0), Duration::from_secs(30));
+        assert_eq!(redis_retry_cooldown_for_failures(3, 15.0, 300.0), Duration::from_secs(60));
+        assert_eq!(redis_retry_cooldown_for_failures(10, 15.0, 300.0), Duration::from_secs(300));
+    }
+
     use super::*;
     use serde_json::json;
 
