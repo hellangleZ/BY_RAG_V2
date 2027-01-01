@@ -1364,12 +1364,16 @@ async fn dedup_merge_happy_path_rename_and_errors_in_one_transaction() {
                         } else {
                             json!({"columns": ["s_name", "m_name"], "data": [{"row": ["田小娥", "小娥"]}]})
                         }
+                    } else if cypher.contains("RETURN count(e) AS c") {
+                        json!({"columns": ["c"], "data": [{"row": [0]}]})
                     } else if cypher.contains("count(*) AS cnt") {
                         json!({"columns": ["cnt"], "data": [{"row": [4]}]})
-                    } else if cypher.contains("target_name") {
-                        json!({"columns": ["c"], "data": [{"row": [0]}]})
-                    } else if cypher.contains("AS name") {
+                    } else if cypher.contains("DETACH DELETE m") {
+                        json!({"columns": ["deleted"], "data": [{"row": [1]}]})
+                    } else if cypher.contains("s.name = $new_name") {
                         json!({"columns": ["name"], "data": [{"row": ["田小娥（女主）"]}]})
+                    } else if cypher.contains("RETURN s.name AS name") {
+                        json!({"columns": ["name"], "data": [{"row": ["田小娥"]}]})
                     } else {
                         json!({"columns": [], "data": []})
                     }
@@ -1445,10 +1449,20 @@ async fn dedup_merge_happy_path_rename_and_errors_in_one_transaction() {
     }
     let write_tx = &tx_requests[tx_requests.len() - 1];
     let stmts = write_tx.body["statements"].as_array().unwrap();
-    assert!(stmts.len() >= 6);
-    assert!(stmts
+    assert_eq!(
+        stmts.len(),
+        5,
+        "single atomic write batch: out rels, in rels, aliases/desc, DETACH DELETE, rename"
+    );
+    let delete_pos = stmts
         .iter()
-        .any(|s| s["statement"].as_str().unwrap_or_default().contains("DETACH DELETE")));
+        .position(|s| s["statement"].as_str().unwrap_or_default().contains("DETACH DELETE m"))
+        .expect("DETACH DELETE m in write tx");
+    let rename_pos = stmts
+        .iter()
+        .position(|s| s["statement"].as_str().unwrap_or_default().contains("s.name = $new_name"))
+        .expect("rename in write tx");
+    assert!(delete_pos < rename_pos, "rename must run after m is deleted");
     assert!(stmts
         .iter()
         .any(|s| s["statement"].as_str().unwrap_or_default().contains("MERGE (")));
@@ -1474,8 +1488,40 @@ async fn dedup_merge_happy_path_rename_and_errors_in_one_transaction() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }
 
+static LEGACY_ADMIN_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct LegacyAdminEnvGuard {
+    prev_admin: Option<String>,
+    prev_allow: Option<String>,
+}
+
+impl LegacyAdminEnvGuard {
+    fn grant(username: &str) -> Self {
+        let prev_admin = std::env::var("BYRAG_ADMIN_USERS").ok();
+        let prev_allow = std::env::var("BYRAG_ALLOW_LEGACY_MIGRATION").ok();
+        std::env::set_var("BYRAG_ADMIN_USERS", username);
+        std::env::remove_var("BYRAG_ALLOW_LEGACY_MIGRATION");
+        Self { prev_admin, prev_allow }
+    }
+}
+
+impl Drop for LegacyAdminEnvGuard {
+    fn drop(&mut self) {
+        match self.prev_admin.take() {
+            Some(v) => std::env::set_var("BYRAG_ADMIN_USERS", v),
+            None => std::env::remove_var("BYRAG_ADMIN_USERS"),
+        }
+        match self.prev_allow.take() {
+            Some(v) => std::env::set_var("BYRAG_ALLOW_LEGACY_MIGRATION", v),
+            None => std::env::remove_var("BYRAG_ALLOW_LEGACY_MIGRATION"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn migrate_legacy_happy_path_and_empty_case_tenant_scoped() {
+    let _lock = LEGACY_ADMIN_ENV_LOCK.lock().await;
+    let _env_guard = LegacyAdminEnvGuard::grant("migrator_user");
     let app = TestApp::start(Options {
         neo4j: true,
         ..Options::default()

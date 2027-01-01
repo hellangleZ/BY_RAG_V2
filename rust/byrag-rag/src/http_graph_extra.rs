@@ -38,6 +38,8 @@ const MIN_SUGGEST_SAMPLE_CHARS: usize = 20;
 const MAX_SEARCH_KEYWORD_CHARS: usize = 200;
 /// Maximum characters for `from`/`to` on `/graph/path` (Python `max_length=200`).
 const MAX_PATH_ENDPOINT_CHARS: usize = 200;
+/// Maximum characters for `source` on `/graph/build` (Python `max_length=256`).
+const MAX_BUILD_SOURCE_CHARS: usize = 256;
 /// Maximum number of aliases accepted per entity on `/graph/dedup/confirm`.
 const MAX_CONFIRM_ALIASES: usize = 50;
 /// Maximum characters per alias on `/graph/dedup/confirm`.
@@ -443,6 +445,17 @@ fn validate_build_text_and_chunk(text: &str, chunk_size: Option<u32>) -> ApiResu
     bounded_i64(size, 100, 50_000, "chunk_size").map(|v| v as usize)
 }
 
+fn validate_build_source(source: Option<&str>) -> ApiResult<()> {
+    if let Some(raw) = source {
+        if char_len(raw) > MAX_BUILD_SOURCE_CHARS {
+            return Err(ApiError::unprocessable(format!(
+                "source must be at most {MAX_BUILD_SOURCE_CHARS} characters"
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn graph_build_endpoint(
     State(state): State<Arc<AppState>>,
     request: Request,
@@ -451,6 +464,7 @@ async fn graph_build_endpoint(
     let (parts, body) = request.into_parts();
     let payload: GraphBuildRequest = read_json(&parts.headers, body).await?;
     let chunk_size = validate_build_text_and_chunk(&payload.text, payload.chunk_size)?;
+    validate_build_source(payload.source.as_deref())?;
     crate::graph::ontology_prompt::enforce_graph_chunk_limit(
         &state,
         payload.text.trim(),
@@ -481,22 +495,8 @@ async fn graph_build_file_endpoint(
     State(state): State<Arc<AppState>>,
     request: Request,
 ) -> Response {
-    let is_multipart = request
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|raw| raw.split(';').next())
-        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("multipart/form-data"));
-    if is_multipart {
-        let limit = state.config.rate_limit.build_per_minute.min(10);
-        let check = caller(&request)
-            .and_then(|principal| {
-                require_tenant_rate_limit(&state, &principal.tenant_id, "rate:/graph/build-file", limit)
-            });
-        if let Err(error) = check {
-            return error.into_response();
-        }
-    }
+    // Rate limiting is owned solely by `build_file_extract::build_graph_from_file_endpoint`
+    // (`rate:/graph/build-file`, min(build_per_minute, 10)) so each request is charged once.
     crate::graph::build_file_extract::build_graph_from_file_endpoint(state, request).await
 }
 
@@ -744,6 +744,7 @@ async fn migrate_legacy_endpoint(
     request: Request,
 ) -> ApiResult<Json<Value>> {
     let principal = caller(&request)?;
+    migrate::require_legacy_migration_admin(&principal)?;
     let (parts, body) = request.into_parts();
     let payload: LegacyMigrateRequest = read_json(&parts.headers, body).await?;
     require_tenant_rate_limit(&state, &principal.tenant_id, "rate:migrate:legacy", 5)?;

@@ -2,6 +2,7 @@
 
 use serde_json::{json, Value};
 
+use crate::auth::Principal;
 use crate::error::{ApiError, ApiResult};
 use crate::graph::neo4j::Statement;
 use crate::graph::ontology_prompt::write_normalized_to_neo4j;
@@ -115,6 +116,55 @@ pub async fn write_migrated(
     }))
 }
 
+/// Client-safe error message when legacy migration authorization fails.
+pub const LEGACY_MIGRATION_FORBIDDEN_MESSAGE: &str =
+    "Legacy graph migration requires administrator privileges (BYRAG_ADMIN_USERS).";
+
+fn env_truthy(raw: Option<String>) -> bool {
+    raw.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Pure admin-gate decision over `BYRAG_ADMIN_USERS` / `BYRAG_ALLOW_LEGACY_MIGRATION` values.
+///
+/// - `BYRAG_ADMIN_USERS` is a comma-separated list of usernames; `"*"` allows any user
+///   (explicit opt-in used by test harnesses).
+/// - `BYRAG_ALLOW_LEGACY_MIGRATION` (`1`/`true`/`yes`/`on`) explicitly enables legacy
+///   migration for all callers on dedicated legacy-import deployments.
+/// - When neither is configured, nobody is authorized (safe default: cross-tenant
+///   `tenant_id IS NULL` reads are never exposed to ordinary tenants).
+pub fn is_legacy_migration_allowed(
+    username: &str,
+    admin_users: Option<&str>,
+    allow_all: Option<&str>,
+) -> bool {
+    if env_truthy(allow_all.map(str::to_string)) {
+        return true;
+    }
+    let Some(list) = admin_users.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    list.split(',').map(str::trim).any(|entry| {
+        !entry.is_empty() && (entry == "*" || (!username.is_empty() && entry == username))
+    })
+}
+
+/// Authorize a `/graph/migrate-legacy` caller (uses process environment configuration).
+pub fn require_legacy_migration_admin(principal: &Principal) -> ApiResult<()> {
+    let admin_users = std::env::var("BYRAG_ADMIN_USERS").ok();
+    let allow_all = std::env::var("BYRAG_ALLOW_LEGACY_MIGRATION").ok();
+    if is_legacy_migration_allowed(&principal.username, admin_users.as_deref(), allow_all.as_deref())
+    {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(LEGACY_MIGRATION_FORBIDDEN_MESSAGE))
+    }
+}
+
 /// Migrate legacy Graphiti data filtered by `from_group_id` into `tenant_id`.
 pub async fn migrate_legacy_graphiti_data(
     state: &AppState,
@@ -190,5 +240,18 @@ mod tests {
         assert!(stmts[1]
             .cypher
             .contains("COALESCE(a.group_id, '') = $group_id"));
+    }
+
+    #[test]
+    fn legacy_admin_gate_defaults_deny_and_honours_allowlists() {
+        assert!(!is_legacy_migration_allowed("alice", None, None));
+        assert!(!is_legacy_migration_allowed("alice", Some(""), None));
+        assert!(!is_legacy_migration_allowed("alice", Some("bob, carol"), None));
+        assert!(is_legacy_migration_allowed("bob", Some("alice, bob"), None));
+        assert!(is_legacy_migration_allowed("anyone", Some("*"), None));
+        assert!(is_legacy_migration_allowed("anyone", None, Some("1")));
+        assert!(is_legacy_migration_allowed("anyone", None, Some("TRUE")));
+        assert!(!is_legacy_migration_allowed("anyone", None, Some("0")));
+        assert!(!is_legacy_migration_allowed("", Some("bob"), None));
     }
 }
