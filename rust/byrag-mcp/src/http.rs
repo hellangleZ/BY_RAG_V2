@@ -5,18 +5,22 @@
 //! (`application/json`), whether or not the client also accepts
 //! `text/event-stream`; a notification is answered with `202` and no body.
 //!
-//! The port carries no authentication of its own: every credential is the
-//! adapter's own (the memory service key, the RAG JWT) and never comes from the
-//! caller. Bind it to loopback (the default) or put it behind your own gate.
+//! When callers send `X-Byrag-Tenant-Key` / `X-Tenant-Id` (checked against
+//! `BYRAG_MCP_TENANT_SERVICE_KEYS` or `BYRAG_MCP_RAG_PROJECTION_KEY`) or
+//! `Authorization: Bearer <jwt>` (checked against `byrag-rag` `/api/me`), the
+//! verified tenant/user identity governs every tool call. Requests without
+//! identity headers use the env-configured scope with `actor_role` override
+//! disabled by default (`BYRAG_MCP_ALLOW_ACTOR_OVERRIDE`).
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
+use crate::caller::resolve_http_caller;
 use crate::jsonrpc::PARSE_ERROR;
 use crate::schema::TOOLS;
 use crate::server::{SharedServer, PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION};
@@ -34,7 +38,31 @@ pub fn router(server: SharedServer) -> Router {
 }
 
 /// `POST /mcp`
-async fn handle(State(server): State<SharedServer>, body: Bytes) -> Response {
+async fn handle(State(server): State<SharedServer>, headers: HeaderMap, body: Bytes) -> Response {
+    // Verify per-request tenant keys / bearer tokens BEFORE any tool runs.
+    let caller = match resolve_http_caller(
+        server.config(),
+        server.upstream(),
+        server.jwt_cache(),
+        &headers,
+    )
+    .await
+    {
+        Ok(caller) => caller,
+        Err(failure) => {
+            let status = StatusCode::from_u16(failure.status).unwrap_or(StatusCode::UNAUTHORIZED);
+            return (
+                status,
+                Json(json!({
+                    "status": "error",
+                    "error": failure.message,
+                    "code": failure.status,
+                })),
+            )
+                .into_response();
+        }
+    };
+
     let message = match serde_json::from_slice::<Value>(&body) {
         Ok(message) => message,
         Err(error) => {
@@ -46,7 +74,7 @@ async fn handle(State(server): State<SharedServer>, body: Bytes) -> Response {
             .into_response()
         }
     };
-    match server.handle(message).await {
+    match server.handle_with_caller(message, &caller).await {
         Some(response) => Json(response).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }

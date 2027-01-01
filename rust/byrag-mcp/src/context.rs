@@ -28,8 +28,27 @@ const NO_HITS: &str = "(no hits)";
 /// the call has none. `actor_user_id` / `actor_role` on the call override the
 /// configured actor.
 pub fn retrieve_body(config: &Config, args: &Value, tenant_id: &str, workspace_id: &str) -> Value {
+    retrieve_body_with(
+        args,
+        tenant_id,
+        workspace_id,
+        text(args, "actor_user_id").or_else(|| config.actor_user_id.clone()),
+        &text(args, "actor_role")
+            .or_else(|| non_blank(&config.actor_role))
+            .unwrap_or_else(|| "user".to_string()),
+    )
+}
+
+/// The `POST /v1/memory/retrieve` body for explicit, already-authorized scope
+/// and actor values (never reads scope or role from `args`).
+pub fn retrieve_body_with(
+    args: &Value,
+    tenant_id: &str,
+    workspace_id: &str,
+    actor: Option<String>,
+    role: &str,
+) -> Value {
     let query = text(args, "query").unwrap_or_default();
-    let actor = text(args, "actor_user_id").or_else(|| config.actor_user_id.clone());
     let mut preferences = json!({
         "name": "preferences", "kind": "read", "tier": "preferences", "limit": 50
     });
@@ -54,15 +73,17 @@ pub fn retrieve_body(config: &Config, args: &Value, tenant_id: &str, workspace_i
         "tenant_id": tenant_id,
         "workspace_id": workspace_id,
         "queries": queries,
+        "actor_role": role,
     });
-    if let Some(actor) = text(args, "actor_user_id").or_else(|| config.actor_user_id.clone()) {
+    if let Some(actor) = actor {
         body["actor_user_id"] = json!(actor);
     }
-    let role = text(args, "actor_role")
-        .or_else(|| text(&json!({ "role": config.actor_role }), "role"))
-        .unwrap_or_else(|| "user".to_string());
-    body["actor_role"] = json!(role);
     body
+}
+
+fn non_blank(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// The `max_chars` of a call: the argument when it is a positive integer, else
@@ -297,15 +318,16 @@ mod tests {
         assert!(anonymous.get("actor_user_id").is_none());
         assert_eq!(anonymous["actor_role"], json!("user"));
 
-        // Per-call actor overrides win in retrieve mode too.
-        let overridden = retrieve_body(
-            &config(),
-            &json!({ "query": "rust", "actor_user_id": "bob", "actor_role": "admin" }),
+        // Explicit scope helper uses the passed actor & role; actor_role arg is never read.
+        let overridden = retrieve_body_with(
+            &json!({ "query": "rust", "actor_role": "admin" }),
             "t",
             "w",
+            Some("bob".to_string()),
+            "user",
         );
         assert_eq!(overridden["actor_user_id"], json!("bob"));
-        assert_eq!(overridden["actor_role"], json!("admin"));
+        assert_eq!(overridden["actor_role"], json!("user"));
     }
 
     #[test]

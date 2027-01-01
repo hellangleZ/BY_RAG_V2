@@ -174,6 +174,8 @@ pub enum Constraint {
     RagBuildSource,
     /// `graph_search` needs `query` or `name`.
     GraphSearchTarget,
+    /// `context_pack` needs a non-blank `query`.
+    ContextPackNonEmptyQuery,
 }
 
 /// One tool.
@@ -248,6 +250,28 @@ const RAG_TENANT: Param = Param::string(
 
 /// Every tool the adapter exposes.
 pub static TOOLS: &[ToolSpec] = &[
+    ToolSpec {
+        name: "context_pack",
+        description: "Fused context pack combining agent memory (byrag-mem /v1/memory/retrieve: preferences, stm, wm, semantic facts, graph relation triples) AND BY_RAG document evidence (/api/retrieve) concurrently in one non-LLM call. NEVER calls /api/query or any LLM generation. Both backends share the same tenant scope (verified per HTTP request via X-Byrag-Tenant-Key or Bearer JWT, else configured BYRAG_MCP_TENANT_ID; caller tool args cannot set tenant_id). Degrades gracefully: if one backend fails or times out, returns the other backend's results with degraded=true and warnings; if both fail, returns an error.",
+        params: &[
+            Param::string("query", "Search query for both memory retrieval and BY_RAG document retrieval (non-empty, 1–4000 characters)."),
+            Param::integer("top_k", "Maximum memory items per lane / preferences count (default 8, clamped to 1–50)."),
+            Param::integer("doc_top_k", "Requested document chunks (default 5, clamped to 1–50; sent to /api/retrieve as 1–20)."),
+            Param::string_array("tiers", "Optional memory tiers to include (subset of preferences, stm, wm, semantic, graph); default searches all supported tiers."),
+            Param::boolean("include_memory", "Include memory retrieval from byrag-mem /v1/memory/retrieve (default true)."),
+            Param::boolean("include_documents", "Include BY_RAG document retrieval from /api/retrieve (default true)."),
+            Param::integer("timeout_ms", "Overall retrieval budget per backend in milliseconds (default 2000, clamped to 50–10000)."),
+            Param::string("workspace_id", "Optional workspace_id passed to byrag-mem and projected BY_RAG documents (defaults to BYRAG_MCP_WORKSPACE_ID; never changes tenant_id)."),
+            Param::string("conversation_id", "Optional conversation id for an stm read lane; without it stm is searched lexically/vectorially."),
+            Param::integer("max_chars", "Maximum characters of the rendered text block (default 12000, minimum 200)."),
+            Param::boolean("use_bm25", "Optional pass-through to /api/retrieve: enable BM25 lexical channel."),
+            Param::boolean("use_graph", "Optional pass-through to /api/retrieve: enable Neo4j document-graph context."),
+            Param::boolean("use_rerank", "Optional pass-through to /api/retrieve: enable cross-encoder reranking."),
+            Param::boolean("auto_route", "Optional /api/retrieve channel auto-routing (default false so the remote Decision router is not called)."),
+        ],
+        required: &["query"],
+        constraint: Some(Constraint::ContextPackNonEmptyQuery),
+    },
     ToolSpec {
         name: "memory_context",
         description: "Assemble the memory context of a turn: preferences, short-term conversation memory, semantic facts and relation triples (memory graph tier). Pure retrieval — never calls an LLM.",
@@ -460,10 +484,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_table_declares_the_thirteen_documented_tools() {
+    fn the_table_declares_the_fourteen_documented_tools() {
         assert_eq!(
             names(),
             vec![
+                "context_pack",
                 "memory_context",
                 "memory_write",
                 "memory_search",

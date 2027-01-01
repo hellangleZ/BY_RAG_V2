@@ -13,12 +13,14 @@ use crate::upstream::UpstreamResponse;
 const MAX_ERROR_CHARS: usize = 2_000;
 
 /// The result of one tool call.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ToolOutcome {
     /// The text of the single content block.
     pub text: String,
     /// `true` when the call failed.
     pub is_error: bool,
+    /// Optional MCP `structuredContent` payload.
+    pub structured_content: Option<Value>,
 }
 
 impl ToolOutcome {
@@ -27,6 +29,7 @@ impl ToolOutcome {
         Self {
             text: text.into(),
             is_error: false,
+            structured_content: None,
         }
     }
 
@@ -35,6 +38,25 @@ impl ToolOutcome {
         Self {
             text: text.into(),
             is_error: true,
+            structured_content: None,
+        }
+    }
+
+    /// A successful result with structured content.
+    pub fn ok_with_structured(text: impl Into<String>, structured: Value) -> Self {
+        Self {
+            text: text.into(),
+            is_error: false,
+            structured_content: Some(structured),
+        }
+    }
+
+    /// A failed result with structured content.
+    pub fn error_with_data(text: impl Into<String>, structured: Value) -> Self {
+        Self {
+            text: text.into(),
+            is_error: true,
+            structured_content: Some(structured),
         }
     }
 }
@@ -208,14 +230,16 @@ mod tests {
             ToolOutcome::ok("a"),
             ToolOutcome {
                 text: "a".into(),
-                is_error: false
+                is_error: false,
+                structured_content: None,
             }
         );
         assert_eq!(
             ToolOutcome::error("b"),
             ToolOutcome {
                 text: "b".into(),
-                is_error: true
+                is_error: true,
+                structured_content: None,
             }
         );
     }

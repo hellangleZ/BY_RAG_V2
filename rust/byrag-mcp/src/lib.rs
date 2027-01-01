@@ -7,14 +7,16 @@
 //! * [`http`] — `POST /mcp`, answered with a single JSON document.
 //!
 //! The memory tools speak the AMF-compatible `/v1/memory/*` contract of
-//! `byrag-mem` and never call an LLM. `rag_query` is the one tool whose answer
-//! is written by an LLM (on `byrag-rag-server`).
+//! `byrag-mem` and never call an LLM. `context_pack` combines `byrag-mem`
+//! `/v1/memory/retrieve` with BY_RAG `/api/retrieve` concurrently — also with
+//! no LLM. `rag_query` is the one tool whose answer is written by an LLM.
 //!
 //! Configuration comes from the environment only ([`config::Config::from_env`]);
 //! secrets are masked in `Debug` output and redacted from every tool result.
 //!
 //! ```no_run
 //! use std::sync::Arc;
+
 //! use byrag_mcp::{config::Config, server::Server};
 //!
 //! # async fn example() -> std::io::Result<()> {
@@ -26,8 +28,10 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod caller;
 pub mod config;
 pub mod context;
+pub mod context_pack;
 pub mod http;
 pub mod jsonrpc;
 pub mod redact;

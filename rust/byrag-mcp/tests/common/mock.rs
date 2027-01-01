@@ -67,17 +67,27 @@ pub struct Reply {
     pub status: u16,
     /// JSON body.
     pub body: Value,
+    /// Artificial delay before answering, in milliseconds (0 = immediate).
+    pub delay_ms: u64,
 }
 
 impl Reply {
     /// A `200` with a JSON body.
     pub fn ok(body: Value) -> Self {
-        Self { status: 200, body }
+        Self {
+            status: 200,
+            body,
+            delay_ms: 0,
+        }
     }
 
     /// A status with a JSON body.
     pub fn status(status: u16, body: Value) -> Self {
-        Self { status, body }
+        Self {
+            status,
+            body,
+            delay_ms: 0,
+        }
     }
 
     /// A memory-service error envelope.
@@ -85,6 +95,7 @@ impl Reply {
         Self {
             status,
             body: json!({ "status": "error", "message": message, "code": status }),
+            delay_ms: 0,
         }
     }
 
@@ -93,12 +104,19 @@ impl Reply {
         Self {
             status,
             body: json!({ "detail": detail }),
+            delay_ms: 0,
         }
     }
 
     /// A success envelope wrapping `data`.
     pub fn success(data: Value) -> Self {
         Self::ok(json!({ "status": "success", "data": data }))
+    }
+
+    /// Same reply with an artificial response delay (milliseconds).
+    pub fn delayed(mut self, delay_ms: u64) -> Self {
+        self.delay_ms = delay_ms;
+        self
     }
 }
 
@@ -181,6 +199,9 @@ async fn handler(State(state): State<MockState>, request: Request<Body>) -> Resp
         .or_else(|| state.routes.get("DEFAULT"))
         .cloned()
         .unwrap_or_else(|| Reply::ok(json!({})));
+    if reply.delay_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(reply.delay_ms)).await;
+    }
     let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(reply.body)).into_response()
 }

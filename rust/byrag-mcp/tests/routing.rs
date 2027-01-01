@@ -227,7 +227,7 @@ async fn memory_context_uses_the_gateway_url_verbatim_when_configured() {
             "tenant_id": "tenant-b",
             "workspace_id": "workspace-b",
             "actor_user_id": "carol",
-            "actor_role": "admin"
+            "actor_role": "user"
         })
     );
 }
@@ -295,7 +295,7 @@ async fn retrieve_mode_actor_override_reaches_the_envelope() {
     assert!(!is_error(&response), "{}", text_of(&response));
     let body = memory.only().body;
     assert_eq!(body["actor_user_id"], json!("dave"));
-    assert_eq!(body["actor_role"], json!("service"));
+    assert_eq!(body["actor_role"], json!("user"));
     assert_eq!(body["queries"][0]["user_id"], json!("dave"));
     assert_eq!(
         body["queries"][1]["tiers"],
@@ -426,7 +426,7 @@ async fn memory_search_forwards_conversation_task_and_actor_arguments() {
             "conversation_id": "conv-9",
             "task_id": "task-7",
             "actor_user_id": "erin",
-            "actor_role": "owner",
+            "actor_role": "user",
             "tenant_id": TENANT,
             "workspace_id": WORKSPACE
         })
@@ -545,7 +545,7 @@ async fn memory_read_get_delete_and_stats_hit_their_paths() {
     assert_eq!(requests[1].form()["actor_user_id"], json!(ACTOR));
     // The third call (the first delete) overrode the actor; the rest use defaults.
     assert_eq!(requests[2].form()["actor_user_id"], json!("frank"));
-    assert_eq!(requests[2].form()["actor_role"], json!("admin"));
+    assert_eq!(requests[2].form()["actor_role"], json!("user"));
     assert_eq!(requests[3].form()["actor_user_id"], json!(ACTOR));
 
     assert_eq!(
@@ -621,7 +621,7 @@ async fn actor_overrides_reach_read_get_and_stats() {
     for request in memory.recorded() {
         assert_eq!(request.form()["actor_user_id"], json!("gina"));
     }
-    assert_eq!(memory.recorded()[0].form()["actor_role"], json!("service"));
+    assert_eq!(memory.recorded()[0].form()["actor_role"], json!("user"));
     // `actor_role` omitted on memory_get falls back to the configured role.
     assert_eq!(memory.recorded()[1].form()["actor_role"], json!("user"));
 }
@@ -665,7 +665,7 @@ async fn memory_status_is_a_get_without_required_scope() {
     assert_eq!(second.path, "/v1/memory/status");
     assert_eq!(second.query_param("tenant_id").as_deref(), Some("tenant-z"));
     assert_eq!(second.query_param("actor_user_id").as_deref(), Some("hank"));
-    assert_eq!(second.query_param("actor_role").as_deref(), Some("admin"));
+    assert_eq!(second.query_param("actor_role").as_deref(), Some("user"));
 }
 
 // --- scope ------------------------------------------------------------------

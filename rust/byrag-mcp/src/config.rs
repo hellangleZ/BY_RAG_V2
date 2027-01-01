@@ -5,6 +5,7 @@
 //! tests never touch the global environment. Secrets are never printed: the
 //! manual `Debug` impl masks the memory service key and the RAG JWT.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
@@ -32,6 +33,12 @@ pub const ENV_BIND: &str = "BYRAG_MCP_BIND";
 pub const ENV_MEMORY_TIMEOUT_MS: &str = "BYRAG_MCP_MEMORY_TIMEOUT_MS";
 /// Overall deadline of a RAG or graph call, in milliseconds.
 pub const ENV_RAG_TIMEOUT_MS: &str = "BYRAG_MCP_RAG_TIMEOUT_MS";
+/// Shared service-to-service tenant projection key for `byrag-rag` (`X-Byrag-Tenant-Key`).
+pub const ENV_RAG_PROJECTION_KEY: &str = "BYRAG_MCP_RAG_PROJECTION_KEY";
+/// JSON object mapping external `tenant_id` to its per-tenant MCP HTTP service key.
+pub const ENV_TENANT_SERVICE_KEYS: &str = "BYRAG_MCP_TENANT_SERVICE_KEYS";
+/// Allow tool arguments to override configured `tenant_id` / `workspace_id` / `actor_user_id` (stdio default true; HTTP default false).
+pub const ENV_ALLOW_ACTOR_OVERRIDE: &str = "BYRAG_MCP_ALLOW_ACTOR_OVERRIDE";
 
 /// Default memory base URL (`byrag-mem`).
 pub const DEFAULT_MEMORY_URL: &str = "http://127.0.0.1:8080";
@@ -78,6 +85,12 @@ pub struct Config {
     pub memory_timeout: Duration,
     /// Deadline of a RAG or graph call.
     pub rag_timeout: Duration,
+    /// Master tenant projection key sent as `X-Byrag-Tenant-Key` to `byrag-rag`.
+    pub rag_projection_key: Option<String>,
+    /// Per-tenant MCP HTTP service keys (`X-Byrag-Tenant-Key` -> tenant binding).
+    pub tenant_service_keys: BTreeMap<String, String>,
+    /// Whether unauthenticated callers may override configured tenant/workspace/actor via tool args.
+    pub allow_actor_override: bool,
 }
 
 impl Config {
@@ -104,7 +117,24 @@ impl Config {
             bind: or(&lookup, ENV_BIND, DEFAULT_BIND),
             memory_timeout: millis(&lookup, ENV_MEMORY_TIMEOUT_MS, DEFAULT_MEMORY_TIMEOUT_MS),
             rag_timeout: millis(&lookup, ENV_RAG_TIMEOUT_MS, DEFAULT_RAG_TIMEOUT_MS),
+            rag_projection_key: text(&lookup, ENV_RAG_PROJECTION_KEY),
+            tenant_service_keys: tenant_keys(&lookup),
+            allow_actor_override: bool_flag(&lookup, ENV_ALLOW_ACTOR_OVERRIDE).unwrap_or(true),
         }
+    }
+
+    /// Configuration for the HTTP transport: tool-argument scope/actor overrides
+    /// are disabled unless `BYRAG_MCP_ALLOW_ACTOR_OVERRIDE` was explicitly set.
+    pub fn from_env_http() -> Self {
+        let mut config = Self::from_env();
+        if std::env::var(ENV_ALLOW_ACTOR_OVERRIDE)
+            .ok()
+            .and_then(|raw| parse_bool(&raw))
+            .is_none()
+        {
+            config.allow_actor_override = false;
+        }
+        config
     }
 }
 
@@ -131,6 +161,19 @@ impl fmt::Debug for Config {
             .field("bind", &self.bind)
             .field("memory_timeout", &self.memory_timeout)
             .field("rag_timeout", &self.rag_timeout)
+            .field(
+                "rag_projection_key",
+                &self.rag_projection_key.as_deref().map(mask_secret),
+            )
+            .field(
+                "tenant_service_keys",
+                &self
+                    .tenant_service_keys
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<String>>(),
+            )
+            .field("allow_actor_override", &self.allow_actor_override)
             .finish()
     }
 }
@@ -162,6 +205,43 @@ fn millis(lookup: &impl Fn(&str) -> Option<String>, name: &str, default: u64) ->
         .filter(|value| *value > 0)
         .map(Duration::from_millis)
         .unwrap_or_else(|| Duration::from_millis(default))
+}
+
+fn parse_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn bool_flag(lookup: &impl Fn(&str) -> Option<String>, name: &str) -> Option<bool> {
+    lookup(name).as_deref().and_then(parse_bool)
+}
+
+fn tenant_keys(lookup: &impl Fn(&str) -> Option<String>) -> BTreeMap<String, String> {
+    let Some(raw) = text(lookup, ENV_TENANT_SERVICE_KEYS) else {
+        return BTreeMap::new();
+    };
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw) {
+        return map
+            .into_iter()
+            .filter_map(|(tenant, value)| {
+                let tenant = tenant.trim().to_string();
+                let key = value.as_str()?.trim().to_string();
+                (!tenant.is_empty() && !key.is_empty()).then_some((tenant, key))
+            })
+            .collect();
+    }
+    // Also accept `tenant-a=key1,tenant-b=key2` for convenience.
+    raw.split(',')
+        .filter_map(|pair| {
+            let (tenant, key) = pair.split_once('=')?;
+            let tenant = tenant.trim().to_string();
+            let key = key.trim().to_string();
+            (!tenant.is_empty() && !key.is_empty()).then_some((tenant, key))
+        })
+        .collect()
 }
 
 fn base_url(raw: &str) -> String {
@@ -200,6 +280,38 @@ mod tests {
         assert_eq!(config.context_url, None);
         assert_eq!(config.memory_timeout, Duration::from_millis(45_000));
         assert_eq!(config.rag_timeout, Duration::from_millis(1_200_000));
+        assert_eq!(config.rag_projection_key, None);
+        assert!(config.tenant_service_keys.is_empty());
+        assert!(config.allow_actor_override);
+    }
+
+    #[test]
+    fn tenant_keys_and_projection_key_are_parsed_and_masked() {
+        let config = Config::from_lookup(vars(&[
+            (ENV_RAG_PROJECTION_KEY, "master-projection-secret"),
+            (
+                ENV_TENANT_SERVICE_KEYS,
+                r#"{"acme-corp":"key-acme-secret","beta-corp":"key-beta-secret"}"#,
+            ),
+            (ENV_ALLOW_ACTOR_OVERRIDE, "false"),
+        ]));
+        assert_eq!(
+            config.rag_projection_key.as_deref(),
+            Some("master-projection-secret")
+        );
+        assert_eq!(
+            config
+                .tenant_service_keys
+                .get("acme-corp")
+                .map(String::as_str),
+            Some("key-acme-secret")
+        );
+        assert!(!config.allow_actor_override);
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("master-projection-secret"));
+        assert!(!debug.contains("key-acme-secret"));
+        assert!(!debug.contains("key-beta-secret"));
+        assert!(debug.contains("acme-corp"));
     }
 
     #[test]

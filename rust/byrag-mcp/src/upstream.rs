@@ -13,6 +13,9 @@ use reqwest::header::{HeaderValue, AUTHORIZATION};
 use reqwest::{Client, Method, Url};
 use serde_json::Value;
 
+use crate::caller::{
+    RagAuth, ACTOR_USER_ID_HEADER, TENANT_ID_HEADER, TENANT_KEY_HEADER, WORKSPACE_ID_HEADER,
+};
 use crate::config::Config;
 use crate::text::truncate_chars;
 
@@ -202,8 +205,139 @@ impl Upstream {
         if let Some(body) = body {
             request = request.json(&body);
         }
+        self.run_timed(request, method, url, timeout).await
+    }
+    /// `POST {rag_url}{path}` with explicit per-call [`RagAuth`] and timeout.
+    pub async fn rag_post_auth(
+        &self,
+        config: &Config,
+        path: &str,
+        body: Value,
+        auth: &RagAuth,
+        timeout: Duration,
+    ) -> Result<UpstreamResponse, UpstreamError> {
+        let url = build_url(&config.rag_url, &path_segments(path), &[])?;
+        let method = Method::POST;
+        let request =
+            self.request_with_rag_auth(config, method.clone(), url.clone(), Some(body), auth)?;
+        let effective_timeout = if timeout.is_zero() {
+            Duration::from_millis(1)
+        } else {
+            timeout
+        };
+        self.run_timed(request, method, url, effective_timeout)
+            .await
+    }
 
-        let method = method_label(&method);
+    /// `GET {rag_url}/{segments…}` with explicit per-call [`RagAuth`] and timeout.
+    pub async fn rag_get_auth(
+        &self,
+        config: &Config,
+        segments: &[&str],
+        query: &[(&str, &str)],
+        auth: &RagAuth,
+        timeout: Duration,
+    ) -> Result<UpstreamResponse, UpstreamError> {
+        let url = build_url(&config.rag_url, segments, query)?;
+        let method = Method::GET;
+        let request =
+            self.request_with_rag_auth(config, method.clone(), url.clone(), None, auth)?;
+        let effective = if timeout.is_zero() {
+            Duration::from_millis(1)
+        } else {
+            timeout
+        };
+        self.run_timed(request, method, url, effective).await
+    }
+
+    fn request_with_rag_auth(
+        &self,
+        config: &Config,
+        method: Method,
+        url: Url,
+        body: Option<Value>,
+        auth: &RagAuth,
+    ) -> Result<reqwest::RequestBuilder, UpstreamError> {
+        let mut request = self.client.request(method, url);
+        match auth {
+            RagAuth::ConfigJwt => {
+                if let Some(cred) = credential(Auth::RagJwt, config)? {
+                    request = request.header(cred.name, cred.value);
+                }
+            }
+            RagAuth::Bearer(token) => {
+                let mut value = header_value("bearer token", &format!("Bearer {token}"))?;
+                value.set_sensitive(true);
+                request = request.header(AUTHORIZATION, value);
+            }
+            RagAuth::Projection {
+                key,
+                tenant_id,
+                workspace_id,
+                actor_user_id,
+            } => {
+                for (name, val, sensitive) in [
+                    (TENANT_KEY_HEADER, key.as_str(), true),
+                    (TENANT_ID_HEADER, tenant_id.as_str(), false),
+                    (
+                        WORKSPACE_ID_HEADER,
+                        workspace_id.as_deref().unwrap_or(""),
+                        false,
+                    ),
+                    (
+                        ACTOR_USER_ID_HEADER,
+                        actor_user_id.as_deref().unwrap_or(""),
+                        false,
+                    ),
+                ] {
+                    if val.is_empty() {
+                        continue;
+                    }
+                    let mut hv = header_value(name, val)?;
+                    if sensitive {
+                        hv.set_sensitive(true);
+                    }
+                    request = request.header(name, hv);
+                }
+            }
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        Ok(request)
+    }
+
+    /// `GET {rag_url}{path}` with an explicit Bearer token (e.g. `/api/me` check).
+    pub async fn rag_get_bearer(
+        &self,
+        config: &Config,
+        path: &str,
+        query: &[(&str, &str)],
+        token: &str,
+    ) -> Result<UpstreamResponse, UpstreamError> {
+        let url = build_url(&config.rag_url, &path_segments(path), query)?;
+        let method = Method::GET;
+        let mut value = header_value("bearer token", &format!("Bearer {token}"))?;
+        value.set_sensitive(true);
+        let request = self
+            .client
+            .request(method.clone(), url.clone())
+            .header(AUTHORIZATION, value);
+        let timeout = config
+            .rag_timeout
+            .min(Duration::from_secs(5))
+            .max(Duration::from_millis(100));
+        self.run_timed(request, method, url, timeout).await
+    }
+
+    async fn run_timed(
+        &self,
+        request: reqwest::RequestBuilder,
+        method: Method,
+        url: Url,
+        timeout: Duration,
+    ) -> Result<UpstreamResponse, UpstreamError> {
+        let method_label = method_label(&method);
         let display = display_url(&url);
         let call = async {
             let response = request
@@ -223,7 +357,7 @@ impl Upstream {
         tokio::time::timeout(timeout, call)
             .await
             .map_err(|_| UpstreamError::Timeout {
-                method,
+                method: method_label,
                 url: display,
                 timeout_ms: timeout.as_millis(),
             })?
