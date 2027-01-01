@@ -45,6 +45,8 @@ pub mod config;
 pub mod consistency;
 pub mod corpus_extra;
 pub mod corpus;
+pub mod corpus_maintenance;
+pub mod corpus_store;
 pub mod decision_client;
 pub mod error;
 pub mod fusion;

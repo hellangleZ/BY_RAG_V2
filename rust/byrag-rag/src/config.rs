@@ -41,32 +41,48 @@ impl fmt::Display for Secret {
     }
 }
 
-/// Which LLM wire protocol to speak.
+/// Which LLM wire protocol to speak (`model_config.py`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LlmProvider {
-    /// Native OpenAI Responses API (`POST /v1/responses`).
+    /// Native OpenAI Responses API (`POST <base>/responses`).
     OpenAiResponses,
-    /// OpenAI-compatible Chat Completions (`POST /v1/chat/completions`).
+    /// OpenAI-compatible Chat Completions (`POST <base>/chat/completions`).
     OpenAiCompatible,
+    /// Anthropic Claude Messages (`POST <base>/messages`, `x-api-key` + `anthropic-version`).
+    Anthropic,
     /// Azure OpenAI Chat Completions (`POST <endpoint>/openai/deployments/<model>/chat/completions?api-version=...`, `api-key` header).
     AzureOpenAi,
 }
 
 impl LlmProvider {
-    /// Parse `LLM_PROVIDER`; unknown values fall back to the Responses API.
+    /// Parse `LLM_PROVIDER`; unknown values fall back to `openai_responses` for
+    /// callers that only want a display enum. Use [`LlmProvider::parse_strict`]
+    /// for configuration validation (Python never silently falls back).
     pub fn parse(raw: &str) -> Self {
+        Self::parse_strict(raw).unwrap_or(Self::OpenAiResponses)
+    }
+
+    /// Parse explicit `LLM_PROVIDER` aliases from `model_config._provider`.
+    pub fn parse_strict(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "openai_compatible" | "openai" | "chat" | "chat_completions" => Self::OpenAiCompatible,
-            "azure_openai" | "azure" => Self::AzureOpenAi,
-            _ => Self::OpenAiResponses,
+            "responses" | "response" | "openai_responses" => Ok(Self::OpenAiResponses),
+            "chat" | "chat_completions" | "openai_chat" | "openai_compatible" | "openai" => {
+                Ok(Self::OpenAiCompatible)
+            }
+            "claude" | "anthropic" | "anthropic_messages" | "claude_messages" => Ok(Self::Anthropic),
+            "azure" | "azure_openai" => Ok(Self::AzureOpenAi),
+            _ => Err(
+                "Invalid LLM_PROVIDER. Choose responses, chat, claude or azure_openai.".to_string(),
+            ),
         }
     }
 
-    /// Stable name used in health output.
+    /// Stable name used in health output (`LLMConfig.provider`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::OpenAiResponses => "openai_responses",
             Self::OpenAiCompatible => "openai_compatible",
+            Self::Anthropic => "anthropic",
             Self::AzureOpenAi => "azure_openai",
         }
     }
@@ -96,50 +112,339 @@ pub struct AuthConfig {
     pub bcrypt_cost: u32,
 }
 
-/// LLM settings.
+/// LLM settings (port of `model_config.LLMConfig` plus transport knobs).
 #[derive(Debug, Clone)]
 pub struct LlmConfig {
-    /// `LLM_PROVIDER`.
+    /// Resolved provider (`LLM_PROVIDER` and fallbacks).
     pub provider: LlmProvider,
-    /// `LLM_BASE_URL` (ends with `/v1`).
+    /// Normalized API root (`model_config._api_root` result for responses/chat/anthropic;
+    /// `AZURE_OPENAI_ENDPOINT` for Azure).
     pub base_url: Option<String>,
-    /// `LLM_API_KEY`.
+    /// `LLM_API_KEY` (or `ANTHROPIC_API_KEY` / `AZURE_OPENAI_API_KEY` / `OPENAI_API_KEY` fallback).
     pub api_key: Secret,
-    /// `LLM_MODEL`.
+    /// `LLM_MODEL` (or `ANTHROPIC_MODEL` / `DEPLOYMENT_NAME` fallback).
     pub model: Option<String>,
-    /// `LLM_TIMEOUT`.
+    /// `LLM_TIMEOUT` (default 1200s — PR #7/#8 timeout default preserved; `AZURE_OPENAI_TIMEOUT` overrides for Azure).
     pub timeout: Duration,
-    /// `LLM_REASONING_EFFORT`.
+    /// `LLM_REASONING_EFFORT` (`openai_responses` only; `"off"`/`"disabled"`/empty -> `None`).
     pub reasoning_effort: Option<String>,
     /// `LLM_MAX_RETRIES` (additional attempts after the first).
     pub max_retries: u32,
     /// `AZURE_OPENAI_API_VERSION` (default `2024-10-21`, used by `azure_openai`).
     pub azure_api_version: String,
-    /// `ANSWER_MAX_TOKENS`.
+    /// `ANSWER_MAX_TOKENS` (`0` means no application output budget, like Python `None`).
     pub answer_max_tokens: u32,
+    /// `ANTHROPIC_VERSION` (default `2023-06-01`).
+    pub anthropic_version: String,
+    /// `ANTHROPIC_MAX_TOKENS` (default 4096 — Messages API always requires `max_tokens`).
+    pub anthropic_max_tokens: u32,
+    /// `LLM_CHAT_TOKEN_FIELD` (`max_tokens` or `max_completion_tokens`).
+    pub chat_token_field: String,
+    /// Raw `LLM_SEND_TEMPERATURE` override (trimmed lowercase; `None` = protocol default).
+    pub send_temperature: Option<String>,
+    /// `LLM_MIN_OUTPUT_TOKENS` (default 1; Responses reasoning requests floor at max(1024, this) when set, else 1024).
+    pub min_output_tokens: Option<u32>,
+    /// Safe configuration error when `LLM_PROVIDER` or `LLM_BASE_URL` is invalid (no silent fallback).
+    pub config_error: Option<String>,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            provider: LlmProvider::OpenAiResponses,
+            base_url: None,
+            api_key: Secret::default(),
+            model: None,
+            timeout: Duration::from_secs(1200),
+            reasoning_effort: None,
+            max_retries: 2,
+            azure_api_version: "2024-10-21".to_string(),
+            answer_max_tokens: 0,
+            anthropic_version: "2023-06-01".to_string(),
+            anthropic_max_tokens: 4096,
+            chat_token_field: "max_tokens".to_string(),
+            send_temperature: None,
+            min_output_tokens: None,
+            config_error: None,
+        }
+    }
+}
+
+/// Port of `model_config._api_root(raw, endpoint)`.
+///
+/// Accepts a host, a versioned gateway prefix, or the full operation URL, and
+/// rejects non-HTTP(S) URLs, credentials, query strings, fragments, or a URL
+/// pointing at a different operation.
+pub fn normalize_api_root(raw: &str, endpoint: &str) -> Result<String, String> {
+    let raw = raw.trim_end_matches('/');
+    let parsed = reqwest::Url::parse(raw).map_err(|_| {
+        "LLM_BASE_URL requires an HTTP(S) API root without credentials, query or fragment.".to_string()
+    })?;
+    let host_ok = parsed.host_str().is_some_and(|h| !h.is_empty());
+    if (parsed.scheme() != "http" && parsed.scheme() != "https")
+        || !host_ok
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(
+            "LLM_BASE_URL requires an HTTP(S) API root without credentials, query or fragment."
+                .to_string(),
+        );
+    }
+    // Compute Python `urlsplit(raw).path` (raw string suffix after `scheme://authority`,
+    // excluding query/fragment — both already rejected above — and BEFORE stripping
+    // trailing '/', which we already trimmed above; bare-host input has path `""`).
+    let after_scheme = raw.split_once("://").map(|(_, rest)| rest).unwrap_or(raw);
+    let path: &str = after_scheme
+        .find('/')
+        .map(|idx| &after_scheme[idx..])
+        .unwrap_or("");
+    if !endpoint.is_empty() && raw.ends_with(endpoint) {
+        return Ok(raw[..raw.len() - endpoint.len()].to_string());
+    }
+    if path.ends_with("/responses")
+        || path.ends_with("/messages")
+        || path.ends_with("/chat/completions")
+    {
+        return Err("LLM_BASE_URL points to a different operation than LLM_PROVIDER.".to_string());
+    }
+    if path.is_empty() {
+        Ok(format!("{raw}/v1"))
+    } else {
+        Ok(raw.to_string())
+    }
 }
 
 impl LlmConfig {
-    /// The LLM can be called when a base URL and a model are known.
+    /// `model_config.LLMConfig.configured`: base URL and model present, and an
+    /// API key present when required (`azure_openai`, `api.openai.com`,
+    /// `api.anthropic.com`). Configuration errors make it unconfigured.
     pub fn is_configured(&self) -> bool {
-        if self.provider == LlmProvider::AzureOpenAi {
-            self.base_url.is_some() && self.model.is_some() && !self.api_key.is_empty()
-        } else {
-            self.base_url.is_some() && self.model.is_some()
+        if self.config_error.is_some() {
+            return false;
         }
+        let Some(base) = self.base_url.as_deref().filter(|b| !b.is_empty()) else {
+            return false;
+        };
+        if self.model.as_deref().is_none_or(|m| m.is_empty()) {
+            return false;
+        }
+        let host = reqwest::Url::parse(base)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+        let requires_key = self.provider == LlmProvider::AzureOpenAi
+            || matches!(host.as_deref(), Some("api.openai.com" | "api.anthropic.com"));
+        !self.api_key.is_empty() || !requires_key
+    }
+
+    /// Public model info (`LLMConfig.public_info()`): never includes URLs or keys.
+    pub fn public_info(&self) -> serde_json::Value {
+        serde_json::json!({
+            "provider": self.provider.as_str(),
+            "model": self.model.as_deref().filter(|m| !m.is_empty()),
+            "configured": self.is_configured(),
+            "reasoning_effort": self.reasoning_effort.as_deref().filter(|e| !e.is_empty()),
+        })
+    }
+
+    /// Whether to send `temperature` for a request (`azure_client._temperature_enabled`).
+    pub fn temperature_enabled(&self, default: bool) -> bool {
+        match self.send_temperature.as_deref() {
+            Some(raw) => matches!(raw, "true" | "1" | "yes"),
+            None => default,
+        }
+    }
+
+    /// Minimum output budget `_budget(max_tokens, minimum)`.
+    pub fn budget(&self, max_tokens: u32, default_minimum: u32) -> u32 {
+        max_tokens.max(self.min_output_tokens.unwrap_or(default_minimum))
+    }
+}
+
+/// Resolve `LlmConfig` from environment lookup following `model_config.llm_config()`
+/// and `model_config._provider`.
+pub fn resolve_llm_config<F>(lookup: &F) -> LlmConfig
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let text = |key: &str| {
+        lookup(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let number = |key: &str, default: f64| -> f64 {
+        text(key)
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(default)
+    };
+
+    let explicit = text("LLM_PROVIDER");
+    let mut config_error = None;
+    let provider = match explicit.as_deref() {
+        Some(raw) => match LlmProvider::parse_strict(raw) {
+            Ok(p) => p,
+            Err(msg) => {
+                config_error = Some(msg);
+                LlmProvider::OpenAiResponses
+            }
+        },
+        None => {
+            if text("LLM_BASE_URL").is_some() {
+                let use_responses = lookup("LLM_USE_RESPONSES_API")
+                    .map(|v| v.trim().to_string())
+                    .unwrap_or_else(|| "1".to_string())
+                    == "1";
+                if use_responses {
+                    LlmProvider::OpenAiResponses
+                } else {
+                    LlmProvider::OpenAiCompatible
+                }
+            } else if text("ANTHROPIC_API_KEY").is_some() {
+                LlmProvider::Anthropic
+            } else if text("AZURE_OPENAI_ENDPOINT").is_some() {
+                LlmProvider::AzureOpenAi
+            } else {
+                LlmProvider::OpenAiResponses
+            }
+        }
+    };
+
+    let timeout_secs = if provider == LlmProvider::AzureOpenAi {
+        number("AZURE_OPENAI_TIMEOUT", number("LLM_TIMEOUT", 1200.0))
+    } else {
+        number("LLM_TIMEOUT", 1200.0)
+    }
+    .max(0.05);
+
+    let llm_base = text("LLM_BASE_URL");
+    let llm_model = text("LLM_MODEL");
+    let llm_key = text("LLM_API_KEY");
+    let anthropic_version = text("ANTHROPIC_VERSION").unwrap_or_else(|| "2023-06-01".to_string());
+    let azure_api_version = text("AZURE_OPENAI_API_VERSION").unwrap_or_else(|| "2024-10-21".to_string());
+    let base_url;
+    let model;
+    let api_key;
+    let mut reasoning_effort = None;
+
+    match provider {
+        LlmProvider::Anthropic => {
+            let raw_base = llm_base
+                .or_else(|| text("ANTHROPIC_BASE_URL"))
+                .unwrap_or_else(|| "https://api.anthropic.com".to_string());
+            base_url = match normalize_api_root(&raw_base, "/messages") {
+                Ok(b) => Some(b),
+                Err(msg) => {
+                    config_error.get_or_insert(msg);
+                    None
+                }
+            };
+            model = llm_model.or_else(|| text("ANTHROPIC_MODEL"));
+            api_key = Secret::new(llm_key.or_else(|| text("ANTHROPIC_API_KEY")).unwrap_or_default());
+        }
+        LlmProvider::AzureOpenAi => {
+            base_url = text("AZURE_OPENAI_ENDPOINT").or_else(|| llm_base.clone());
+            model = llm_model.or_else(|| text("DEPLOYMENT_NAME"));
+            api_key = Secret::new(
+                text("AZURE_OPENAI_API_KEY")
+                    .or_else(|| text("LLM_API_KEY"))
+                    .unwrap_or_default(),
+            );
+        }
+        LlmProvider::OpenAiResponses | LlmProvider::OpenAiCompatible => {
+            let endpoint = if provider == LlmProvider::OpenAiResponses {
+                "/responses"
+            } else {
+                "/chat/completions"
+            };
+            let raw_base = llm_base.unwrap_or_else(|| "https://api.openai.com".to_string());
+            base_url = match normalize_api_root(&raw_base, endpoint) {
+                Ok(b) => Some(b),
+                Err(msg) => {
+                    config_error.get_or_insert(msg);
+                    None
+                }
+            };
+            model = llm_model;
+            api_key = Secret::new(
+                llm_key
+                    .or_else(|| text("OPENAI_API_KEY"))
+                    .unwrap_or_default(),
+            );
+            if provider == LlmProvider::OpenAiResponses {
+                if let Some(effort) = text("LLM_REASONING_EFFORT").map(|e| e.to_ascii_lowercase()) {
+                    if effort != "off" && effort != "disabled" {
+                        reasoning_effort = Some(effort);
+                    }
+                }
+            }
+        }
+    }
+
+    let chat_token_field = text("LLM_CHAT_TOKEN_FIELD").unwrap_or_else(|| "max_tokens".to_string());
+    let min_output_tokens = text("LLM_MIN_OUTPUT_TOKENS")
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|v| *v >= 0)
+        .map(|v| v.min(u32::MAX as i64) as u32);
+    let anthropic_max_tokens = text("ANTHROPIC_MAX_TOKENS")
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|v| *v >= 1)
+        .map(|v| v.min(u32::MAX as i64) as u32)
+        .unwrap_or(4096);
+    // `answer_generator._answer_limit`: empty/unset -> None (0 here = no budget sent).
+    let answer_max_tokens = match text("ANSWER_MAX_TOKENS") {
+        None => 0,
+        Some(raw) if raw.bytes().all(|b| b.is_ascii_digit()) => {
+            let parsed = raw.parse::<u64>().unwrap_or(0);
+            if parsed < 1 {
+                config_error.get_or_insert_with(|| {
+                    "ANSWER_MAX_TOKENS must be empty or a positive integer.".to_string()
+                });
+                1024
+            } else {
+                parsed.min(u32::MAX as u64) as u32
+            }
+        }
+        Some(_) => {
+            config_error.get_or_insert_with(|| {
+                "ANSWER_MAX_TOKENS must be empty or a positive integer.".to_string()
+            });
+            1024
+        }
+    };
+    let send_temperature = text("LLM_SEND_TEMPERATURE").map(|v| v.to_ascii_lowercase());
+
+    LlmConfig {
+        provider,
+        base_url,
+        api_key,
+        model,
+        timeout: Duration::from_secs_f64(timeout_secs),
+        reasoning_effort,
+        max_retries: number("LLM_MAX_RETRIES", 2.0).clamp(0.0, 10.0) as u32,
+        azure_api_version,
+        answer_max_tokens,
+        anthropic_version,
+        anthropic_max_tokens,
+        chat_token_field,
+        send_temperature,
+        min_output_tokens,
+        config_error,
     }
 }
 
 /// Embedding settings.
 #[derive(Debug, Clone)]
 pub struct EmbeddingConfig {
-    /// `EMBEDDING_BASE_URL`.
+    /// `EMBEDDING_BASE_URL` (or `AZURE_OPENAI_ENDPOINT` for `azure_openai`).
     pub base_url: Option<String>,
-    /// `EMBEDDING_API_KEY`.
+    /// `EMBEDDING_API_KEY` (or `AZURE_OPENAI_API_KEY` for `azure_openai`).
     pub api_key: Secret,
-    /// `EMBEDDING_MODEL`.
+    /// `EMBEDDING_MODEL` (or `AZURE_OPENAI_EMBEDDING_MODEL` for `azure_openai`).
     pub model: String,
-    /// `EMBEDDING_TIMEOUT`.
+    /// `EMBEDDING_TIMEOUT` (default 180s — PR #7/#8 timeout default preserved; `AZURE_OPENAI_TIMEOUT` for Azure).
     pub timeout: Duration,
     /// `EMBEDDING_BATCH_SIZE`.
     pub batch_size: usize,
@@ -147,12 +452,136 @@ pub struct EmbeddingConfig {
     pub query_prefix: String,
     /// `EMBEDDING_MAX_WORKERS` (concurrent batches).
     pub max_workers: usize,
+    /// Resolved `model_type`: `"openai_compatible"`, `"azure_openai"` or `"local"` (`model_config.embedding_params`).
+    pub provider: String,
+    /// `AZURE_OPENAI_API_VERSION` (default `2024-10-21`, used by `azure_openai` embeddings).
+    pub api_version: String,
+    /// Safe configuration error when `EMBEDDING_PROVIDER` is invalid.
+    pub config_error: Option<String>,
 }
 
 impl EmbeddingConfig {
-    /// Embeddings can be requested when a base URL is known.
+    /// Embeddings can be requested remotely when a base URL is known and configured.
     pub fn is_configured(&self) -> bool {
-        self.base_url.is_some()
+        self.config_error.is_none() && self.provider != "local" && self.base_url.is_some()
+    }
+
+    /// `model_config.embedding_info()`.
+    pub fn public_info(&self) -> serde_json::Value {
+        let model = if self.model.is_empty() { None } else { Some(self.model.as_str()) };
+        let ready = match self.provider.as_str() {
+            "local" => model.is_some(),
+            "azure_openai" => model.is_some() && self.base_url.is_some() && !self.api_key.is_empty(),
+            _ => model.is_some() && self.base_url.is_some(),
+        } && self.config_error.is_none();
+        serde_json::json!({
+            "provider": self.provider,
+            "model": model,
+            "configured": ready,
+        })
+    }
+
+    /// `model_config.embedding_params()` (`api_key` wrapped in `Secret`).
+    pub fn params_json(&self) -> serde_json::Value {
+        match self.provider.as_str() {
+            "azure_openai" => serde_json::json!({
+                "model_type": "azure_openai",
+                "api_key": self.api_key.expose(),
+                "api_base": self.base_url,
+                "api_version": self.api_version,
+                "embedding_model": if self.model.is_empty() { None } else { Some(&self.model) },
+            }),
+            "local" => serde_json::json!({
+                "model_type": "local",
+                "model_name": if self.model.is_empty() { None } else { Some(&self.model) },
+                "device": "cpu",
+            }),
+            _ => serde_json::json!({
+                "model_type": "openai_compatible",
+                "api_base": self.base_url,
+                "api_key": self.api_key.expose(),
+                "embedding_model": if self.model.is_empty() { None } else { Some(&self.model) },
+                "query_prefix": self.query_prefix,
+            }),
+        }
+    }
+}
+
+/// Port of `model_config.embedding_params` provider resolution into [`EmbeddingConfig`].
+pub fn resolve_embedding_config<F>(lookup: &F, max_workers: usize) -> EmbeddingConfig
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let text = |key: &str| {
+        lookup(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let raw_provider = text("EMBEDDING_PROVIDER").unwrap_or_default().to_ascii_lowercase();
+    let provider = if raw_provider.is_empty() {
+        if text("EMBEDDING_BASE_URL").is_some() {
+            "openai_compatible".to_string()
+        } else if text("AZURE_OPENAI_ENDPOINT").is_some() && text("AZURE_OPENAI_API_KEY").is_some() {
+            "azure_openai".to_string()
+        } else {
+            "local".to_string()
+        }
+    } else {
+        match raw_provider.as_str() {
+            "openai_compatible" | "openai" => "openai_compatible".to_string(),
+            "azure_openai" | "azure" => "azure_openai".to_string(),
+            "local" => "local".to_string(),
+            _ => raw_provider,
+        }
+    };
+    let mut config_error = None;
+    if !matches!(provider.as_str(), "openai_compatible" | "azure_openai" | "local") {
+        config_error = Some(
+            "Invalid EMBEDDING_PROVIDER. Choose openai_compatible, azure_openai or local.".to_string(),
+        );
+    }
+    let timeout_secs = match provider.as_str() {
+        "azure_openai" => text("AZURE_OPENAI_TIMEOUT")
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(180.0),
+        _ => text("EMBEDDING_TIMEOUT")
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(180.0),
+    };
+    let api_version = text("AZURE_OPENAI_API_VERSION").unwrap_or_else(|| "2024-10-21".to_string());
+    let (base_url, api_key, model) = match provider.as_str() {
+        "azure_openai" => (
+            text("AZURE_OPENAI_ENDPOINT"),
+            Secret::new(text("AZURE_OPENAI_API_KEY").unwrap_or_default()),
+            text("AZURE_OPENAI_EMBEDDING_MODEL").unwrap_or_else(|| "text-embedding-ada-002".to_string()),
+        ),
+        "local" => (
+            None,
+            Secret::default(),
+            text("DEFAULT_LOCAL_MODEL_NAME").unwrap_or_else(|| "all-MiniLM-L6-v2".to_string()),
+        ),
+        _ => (
+            text("EMBEDDING_BASE_URL"),
+            Secret::new(text("EMBEDDING_API_KEY").unwrap_or_default()),
+            text("EMBEDDING_MODEL").unwrap_or_else(|| "jinaai/jina-embeddings-v5-omni-small".to_string()),
+        ),
+    };
+    EmbeddingConfig {
+        base_url,
+        api_key,
+        model,
+        timeout: Duration::from_secs_f64(timeout_secs.max(0.05)),
+        batch_size: text("EMBEDDING_BATCH_SIZE")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(64.0)
+            .clamp(1.0, 512.0) as usize,
+        query_prefix: lookup("EMBEDDING_QUERY_PREFIX").unwrap_or_default(),
+        max_workers,
+        provider,
+        api_version,
+        config_error,
     }
 }
 
@@ -295,6 +724,155 @@ pub struct RateLimitConfig {
     pub build_per_minute: u32,
 }
 
+
+fn write_python_json(value: &serde_json::Value, out: &mut String) {
+    match value {
+        serde_json::Value::Null => out.push_str("null"),
+        serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        serde_json::Value::Number(n) => out.push_str(&n.to_string()),
+        serde_json::Value::String(s) => {
+            out.push_str(&serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string()));
+        }
+        serde_json::Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 { out.push_str(", "); }
+                write_python_json(item, out);
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            out.push('{');
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for (i, key) in keys.into_iter().enumerate() {
+                if i > 0 { out.push_str(", "); }
+                out.push_str(&serde_json::to_string(key).unwrap_or_default());
+                out.push_str(": ");
+                write_python_json(&map[key], out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// Port of `model_config.model_profile()`: 16-hex SHA-256 over the model/cache
+/// configuration without API keys or credential-bearing URLs. API and worker
+/// processes with identical model settings produce the same profile.
+pub fn model_profile<F>(lookup: &F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    use sha2::{Digest, Sha256};
+    let value = |key: &str| {
+        lookup(key)
+            .map(|v| v.trim().to_string())
+            .unwrap_or_default()
+    };
+    let llm = resolve_llm_config(lookup);
+    // Build `embedding_params()` dict directly like Python `model_config.embedding_params`.
+    let raw_ep = value("EMBEDDING_PROVIDER").to_ascii_lowercase();
+    let ep = if raw_ep.is_empty() {
+        if !value("EMBEDDING_BASE_URL").is_empty() {
+            "openai_compatible".to_string()
+        } else if !value("AZURE_OPENAI_ENDPOINT").is_empty() && !value("AZURE_OPENAI_API_KEY").is_empty() {
+            "azure_openai".to_string()
+        } else {
+            "local".to_string()
+        }
+    } else {
+        raw_ep
+    };
+    let emb_model_default = {
+        let m = value("EMBEDDING_MODEL");
+        if m.is_empty() { "jinaai/jina-embeddings-v5-omni-small".to_string() } else { m }
+    };
+    let azure_emb_model = {
+        let m = value("AZURE_OPENAI_EMBEDDING_MODEL");
+        if m.is_empty() { "text-embedding-ada-002".to_string() } else { m }
+    };
+    let emb_map = match ep.as_str() {
+        "openai_compatible" | "openai" => serde_json::json!({
+            "model_type": "openai_compatible",
+            "api_base": value("EMBEDDING_BASE_URL"),
+            "embedding_model": emb_model_default,
+            "query_prefix": lookup("EMBEDDING_QUERY_PREFIX").unwrap_or_default(),
+        }),
+        "azure_openai" | "azure" => {
+            let ver = {
+                let v = value("AZURE_OPENAI_API_VERSION");
+                if v.is_empty() { "2024-10-21".to_string() } else { v }
+            };
+            serde_json::json!({
+                "model_type": "azure_openai",
+                "api_base": value("AZURE_OPENAI_ENDPOINT"),
+                "api_version": ver,
+                "embedding_model": azure_emb_model,
+            })
+        }
+        "local" => {
+            let device = {
+                let d = value("DEFAULT_LOCAL_DEVICE");
+                if d.is_empty() { "cpu".to_string() } else { d }
+            };
+            serde_json::json!({
+                "model_type": "local",
+                "model_name": value("DEFAULT_LOCAL_MODEL_NAME"),
+                "device": device,
+            })
+        }
+        _ => serde_json::json!({ "model_type": ep }),
+    };
+
+    let version = match llm.provider {
+        LlmProvider::Anthropic => llm.anthropic_version.clone(),
+        _ => String::new(),
+    };
+    let cache_tag = serde_json::json!([
+        "routed-evidence-v2",
+        llm.provider.as_str(),
+        llm.model.clone().unwrap_or_default(),
+        llm.base_url.clone().unwrap_or_default(),
+        version,
+        llm.reasoning_effort.clone().unwrap_or_default(),
+        value("ANSWER_MAX_TOKENS"),
+        value("ANTHROPIC_MAX_TOKENS"),
+        value("LLM_MIN_OUTPUT_TOKENS"),
+        value("LLM_SEND_TEMPERATURE"),
+        value("LLM_CHAT_TOKEN_FIELD"),
+        value("RERANK_MODEL"),
+        value("RERANK_BASE_URL"),
+        value("DECISION_MODEL"),
+        value("DECISION_API_URL"),
+        value("QDRANT_URL"),
+        value("GROUNDING_MAX_CALLS"),
+        value("RERANK_BATCH_SIZE"),
+    ]);
+    let prefix = {
+        let p = value("QDRANT_COLLECTION_PREFIX");
+        if p.is_empty() { "byrag".to_string() } else { p }
+    };
+    let values = serde_json::json!([
+        cache_tag,
+        emb_map,
+        prefix,
+        value("GRAPH_MAX_TOKENS"),
+        value("QUESTION_GEN_MAX_TOKENS"),
+    ]);
+    let mut canonical = String::new();
+    write_python_json(&values, &mut canonical);
+    let digest = Sha256::digest(canonical.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    hex[..16].to_string()
+}
+
+impl Config {
+    /// Current process `model_profile()` from the environment.
+    pub fn model_profile_from_env(&self) -> String {
+        model_profile(&|k| std::env::var(k).ok())
+    }
+}
+
 /// Complete service configuration.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -354,6 +932,20 @@ pub struct CompatConfig {
     pub local_job_max_inflight_per_tenant: usize,
     /// `LOCAL_JOB_HISTORY_PER_TENANT` (default 200; never evicts queued/running jobs).
     pub local_job_history_per_tenant: usize,
+    /// `VECTOR_BACKEND` / `BYRAG_VECTOR_BACKEND` (`"qdrant"` default — Rust's vector store — or `"faiss"` / `"rust"`).
+    pub vector_backend: String,
+    /// `QDRANT_COLLECTION_PREFIX` (default `"byrag"`).
+    pub qdrant_collection_prefix: String,
+    /// `JOB_LEASE_SECONDS` (default 60, minimum 2).
+    pub job_lease_seconds: u64,
+    /// `JOB_HEARTBEAT_TTL` (default 20, minimum 2).
+    pub job_heartbeat_ttl: u64,
+    /// `JOB_MAX_ATTEMPTS` (default 3, minimum 1).
+    pub job_max_attempts: u32,
+    /// `JOB_STALE_AFTER_SECONDS` (stale `running` record age threshold when heartbeat missing; default `2 * JOB_LEASE_SECONDS`).
+    pub job_stale_after_seconds: u64,
+    /// `JOB_RECOVERY_INTERVAL_SECS` (periodic stale-job recovery scan interval; default 30, `0` disables periodic scan).
+    pub job_recovery_interval_secs: u64,
 }
 
 impl Config {
@@ -405,59 +997,11 @@ impl Config {
                 ),
                 bcrypt_cost: env.number("BYRAG_BCRYPT_COST", 12.0).clamp(4.0, 15.0) as u32,
             },
-            llm: {
-                // Python `azure_client._resolve_provider`:
-                // explicit LLM_PROVIDER wins; else LLM_BASE_URL selects openai_responses (or openai_compatible
-                // when LLM_USE_RESPONSES_API != "1"); else azure_openai when AZURE_OPENAI_ENDPOINT is set;
-                // else openai_responses (default unchanged from prior Rust default).
-                let explicit = env.text("LLM_PROVIDER");
-                let provider = if let Some(raw) = explicit {
-                    LlmProvider::parse(&raw)
-                } else if env.text("LLM_BASE_URL").is_some() {
-                    if env.text("LLM_USE_RESPONSES_API").as_deref() == Some("0") {
-                        LlmProvider::OpenAiCompatible
-                    } else {
-                        LlmProvider::OpenAiResponses
-                    }
-                } else if env.text("AZURE_OPENAI_ENDPOINT").is_some() {
-                    LlmProvider::AzureOpenAi
-                } else {
-                    LlmProvider::OpenAiResponses
-                };
-                let azure = provider == LlmProvider::AzureOpenAi;
-                let api_key = if azure {
-                    let k = env.text("AZURE_OPENAI_API_KEY").unwrap_or_default();
-                    Secret::new(k)
-                } else {
-                    secret("LLM_API_KEY")
-                };
-                LlmConfig {
-                provider,
-                base_url: if azure {
-                    env.text("AZURE_OPENAI_ENDPOINT").or_else(|| env.text("LLM_BASE_URL"))
-                } else {
-                    env.text("LLM_BASE_URL")
-                },
-                api_key,
-                model: env.text("LLM_MODEL").or_else(|| env.text("DEPLOYMENT_NAME")),
-                    azure_api_version: env.text("AZURE_OPENAI_API_VERSION").unwrap_or_else(|| "2024-10-21".to_string()),
-                timeout: env.seconds("LLM_TIMEOUT", 1200.0),
-                reasoning_effort: env.text("LLM_REASONING_EFFORT").or(Some("low".to_string())),
-                max_retries: env.number("LLM_MAX_RETRIES", 2.0).clamp(0.0, 5.0) as u32,
-                answer_max_tokens: env.number("ANSWER_MAX_TOKENS", 1024.0).clamp(64.0, 32768.0) as u32,
-            }
-            },
-            embedding: EmbeddingConfig {
-                base_url: env.text("EMBEDDING_BASE_URL"),
-                api_key: secret("EMBEDDING_API_KEY"),
-                model: env.text("EMBEDDING_MODEL")
-                    .unwrap_or_else(|| "jinaai/jina-embeddings-v5-omni-small".to_string()),
-                timeout: env.seconds("EMBEDDING_TIMEOUT", 180.0),
-                batch_size: env.number("EMBEDDING_BATCH_SIZE", 64.0).clamp(1.0, 512.0) as usize,
-                // Not trimmed: a trailing space is part of the prefix ("Query: ").
-                query_prefix: lookup("EMBEDDING_QUERY_PREFIX").unwrap_or_default(),
-                max_workers: env.number("EMBEDDING_MAX_WORKERS", 4.0).clamp(1.0, 32.0) as usize,
-            },
+            llm: resolve_llm_config(&lookup),
+            embedding: resolve_embedding_config(
+                &lookup,
+                env.number("EMBEDDING_MAX_WORKERS", 4.0).clamp(1.0, 32.0) as usize,
+            ),
             rerank: RerankConfig {
                 base_url: env.text("RERANK_BASE_URL"),
                 api_key: secret("RERANK_API_KEY"),
@@ -482,10 +1026,16 @@ impl Config {
                 }),
                 documents_collection: env
                     .text("QDRANT_DOCUMENTS_COLLECTION")
-                    .unwrap_or_else(|| "byrag_documents".to_string()),
+                    .unwrap_or_else(|| {
+                        let prefix = env.text("QDRANT_COLLECTION_PREFIX").unwrap_or_else(|| "byrag".to_string());
+                        format!("{prefix}_documents")
+                    }),
                 questions_collection: env
                     .text("QDRANT_QUESTIONS_COLLECTION")
-                    .unwrap_or_else(|| "byrag_questions".to_string()),
+                    .unwrap_or_else(|| {
+                        let prefix = env.text("QDRANT_COLLECTION_PREFIX").unwrap_or_else(|| "byrag".to_string());
+                        format!("{prefix}_questions")
+                    }),
                 vector_size: env.number("QDRANT_VECTOR_SIZE", 1024.0).clamp(1.0, 65536.0) as u32,
             },
             neo4j: Neo4jConfig {
@@ -532,6 +1082,23 @@ impl Config {
                 allow_legacy_migration: env.text("BYRAG_ALLOW_LEGACY_MIGRATION").map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")).unwrap_or(false),
                 local_job_max_inflight_per_tenant: env.number("LOCAL_JOB_MAX_INFLIGHT_PER_TENANT", 50.0).clamp(1.0, 1_000_000.0) as usize,
                 local_job_history_per_tenant: env.number("LOCAL_JOB_HISTORY_PER_TENANT", 200.0).clamp(1.0, 1_000_000.0) as usize,
+                vector_backend: {
+                    let raw = env.text("BYRAG_VECTOR_BACKEND").or_else(|| env.text("VECTOR_BACKEND")).unwrap_or_else(|| "qdrant".to_string());
+                    match raw.to_ascii_lowercase().as_str() {
+                        "faiss" | "local" => "faiss".to_string(),
+                        "rust" => "rust".to_string(),
+                        _ => "qdrant".to_string(),
+                    }
+                },
+                qdrant_collection_prefix: env.text("QDRANT_COLLECTION_PREFIX").unwrap_or_else(|| "byrag".to_string()),
+                job_lease_seconds: env.number("JOB_LEASE_SECONDS", 60.0).max(2.0) as u64,
+                job_heartbeat_ttl: env.number("JOB_HEARTBEAT_TTL", 20.0).max(2.0) as u64,
+                job_max_attempts: env.number("JOB_MAX_ATTEMPTS", 3.0).max(1.0) as u32,
+                job_stale_after_seconds: env.number(
+                    "JOB_STALE_AFTER_SECONDS",
+                    2.0 * env.number("JOB_LEASE_SECONDS", 60.0).max(2.0),
+                ).max(1.0) as u64,
+                job_recovery_interval_secs: env.number("JOB_RECOVERY_INTERVAL_SECS", 30.0).max(0.0) as u64,
             },
             rate_limit: RateLimitConfig {
                 query_per_minute: env.number("RATE_LIMIT_QUERY_PER_MINUTE", 60.0).clamp(1.0, 100000.0) as u32,
@@ -607,8 +1174,9 @@ mod tests {
         let config = config(&[]);
         assert_eq!(config.llm.provider, LlmProvider::OpenAiResponses);
         assert_eq!(config.llm.timeout, Duration::from_secs(1200));
-        assert_eq!(config.llm.reasoning_effort.as_deref(), Some("low"));
-        assert_eq!(config.embedding.model, "jinaai/jina-embeddings-v5-omni-small");
+        assert_eq!(config.llm.reasoning_effort, None);
+        assert_eq!(config.embedding.model, "all-MiniLM-L6-v2");
+        assert_eq!(config.embedding.provider, "local");
         assert_eq!(config.embedding.batch_size, 64);
         assert_eq!(config.embedding.query_prefix, "");
         assert_eq!(config.rerank.model, "jinaai/jina-reranker-v3.5");
@@ -646,7 +1214,10 @@ mod tests {
         assert_eq!(config.llm.provider, LlmProvider::OpenAiCompatible);
         assert_eq!(config.llm.base_url.as_deref(), Some("http://llm.invalid/v1"));
         assert!(config.llm.is_configured());
-        assert_eq!(config.llm.reasoning_effort.as_deref(), Some("high"));
+        // model_config.py only reads LLM_REASONING_EFFORT for `openai_responses`.
+        assert_eq!(config.llm.reasoning_effort, None);
+        let resp_cfg = Config::from_lookup(|k| [("LLM_PROVIDER", "responses"), ("LLM_BASE_URL", "http://llm.invalid/v1"), ("LLM_REASONING_EFFORT", "HIGH")].iter().find(|(key, _)| *key == k).map(|(_, v)| (*v).to_string()));
+        assert_eq!(resp_cfg.llm.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(config.embedding.query_prefix, "Query: ");
         assert_eq!(config.decision.timeout, Duration::from_millis(1500));
         assert_eq!(config.qdrant.documents_collection, "tenant_docs");
@@ -681,6 +1252,8 @@ mod tests {
         assert_eq!(LlmProvider::parse(" OpenAI_Compatible "), LlmProvider::OpenAiCompatible);
         assert_eq!(LlmProvider::parse("responses"), LlmProvider::OpenAiResponses);
         assert_eq!(LlmProvider::parse("something-else"), LlmProvider::OpenAiResponses);
+        assert!(LlmProvider::parse_strict("something-else").is_err());
+        assert_eq!(LlmProvider::parse_strict("claude").unwrap(), LlmProvider::Anthropic);
     }
 
     #[test]
@@ -701,6 +1274,10 @@ mod tests {
         assert_eq!(cfg2.llm.provider, LlmProvider::OpenAiCompatible);
         let cfg3 = config(&[("LLM_BASE_URL", "http://127.0.0.1:1/v1"), ("LLM_USE_RESPONSES_API", "1")]);
         assert_eq!(cfg3.llm.provider, LlmProvider::OpenAiResponses);
+        // Invalid provider is a config error, never silent fallback.
+        let bad = config(&[("LLM_PROVIDER", "custom-typo"), ("LLM_BASE_URL", "https://gateway.test/v1"), ("LLM_MODEL", "m")]);
+        assert!(bad.llm.config_error.is_some());
+        assert!(!bad.llm.is_configured());
         assert_eq!(LlmProvider::parse("azure"), LlmProvider::AzureOpenAi);
         assert_eq!(LlmProvider::parse("openai"), LlmProvider::OpenAiCompatible);
     }

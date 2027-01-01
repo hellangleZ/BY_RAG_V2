@@ -548,16 +548,31 @@ pub async fn cluster_status_handler(state: State<Arc<AppState>>, req: Request) -
     };
 
     let neo4j_reachable = state.neo4j.is_reachable().await;
-    let embedding_provider = if state.embedding.is_configured() {
-        "openai_compatible"
+    let neo4j_error = if state.config.neo4j.is_configured() && !neo4j_reachable {
+        Some("Neo4j is unreachable.")
     } else {
-        "local"
+        None
+    };
+    let qdrant_url = state.config.qdrant.url.clone();
+    let qdrant_reachable = if qdrant_url.is_some() {
+        state.qdrant.health().await
+    } else {
+        false
     };
     let corpus_version = state.corpus_versions.get_async(&principal.tenant_id).await;
+    let lookup = |key: &str| std::env::var(key).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let emb_model = if state.config.embedding.model.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::json!(state.config.embedding.model)
+    };
+    let emb_public = state.config.embedding.public_info();
+    let _ = emb_model;
 
     json_ok(json!({
         "node_id": crate::util::node_id(),
         "node_role": node_role(),
+        "model_profile": crate::config::model_profile(&lookup),
         "models": {
             "llm": {
                 "provider": state.llm.provider().as_str(),
@@ -565,11 +580,7 @@ pub async fn cluster_status_handler(state: State<Arc<AppState>>, req: Request) -
                 "configured": state.llm.is_configured(),
                 "reasoning_effort": state.config.llm.reasoning_effort,
             },
-            "embedding": {
-                "provider": embedding_provider,
-                "model": state.embedding.model(),
-                "configured": state.embedding.is_configured(),
-            },
+            "embedding": emb_public,
             "reranker": {
                 "configured": state.rerank.is_configured(),
                 "model": state.rerank.model(),
@@ -584,6 +595,9 @@ pub async fn cluster_status_handler(state: State<Arc<AppState>>, req: Request) -
         "job_queue_backend": state.jobs.active_backend(),
         "workers": crate::jobs::active_workers(&state).await,
         "vector_engine": {
+            "backend": state.config.compat.vector_backend,
+            "engine": "Qdrant",
+            "reachable": qdrant_reachable,
             "faiss_hnsw_threshold": env_usize("FAISS_HNSW_THRESHOLD", 5000),
             "embedding_batch_size": state.config.embedding.batch_size,
             "embedding_max_workers": state.config.embedding.max_workers,
@@ -592,6 +606,7 @@ pub async fn cluster_status_handler(state: State<Arc<AppState>>, req: Request) -
             "configured": state.neo4j.is_configured(),
             "reachable": neo4j_reachable,
             "available": neo4j_reachable,
+            "error": neo4j_error,
         },
     }))
 }
@@ -647,6 +662,16 @@ pub fn cors_layer(state: &Arc<AppState>) -> CorsLayer {
 pub fn bootstrap_background(state: &Arc<AppState>) {
     if state.config.compat.disable_rate_limit {
         state.rate_limiter.set_disabled(true);
+    }
+    // Startup stale-job recovery scan for the Redis backend (Python `job_queue` startup parity).
+    if state.jobs.active_backend() == "redis" {
+        state.jobs.bind_state(state);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let jobs = state.jobs.clone();
+            handle.spawn(async move {
+                let _ = jobs.run_startup_recovery().await;
+            });
+        }
     }
 }
 
