@@ -13,6 +13,10 @@ logger = logging.getLogger(__name__)
 # Reciprocal Rank Fusion smoothing constant (standard k=60)
 _RRF_K = 60
 
+# Upper bound for the first-stage candidate pool (per-channel depth and fused output).
+# The final cut to the user's ``top_k`` happens after reranking in core_logic.
+MAX_CANDIDATE_K = 100
+
 # Tokenization regexes: ASCII/Latin/digit words + CJK Unified Ideographs runs
 _LATIN_WORD_RE = re.compile(r"[A-Za-z0-9_]+")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]+")
@@ -87,9 +91,13 @@ def retrieve_documents(
 
     Results are deduplicated by ``doc_id`` and ranked using Reciprocal Rank
     Fusion (RRF), preserving per-channel scores and match provenance.
+
+    ``top_k`` is the size of the first-stage candidate pool: each channel is searched
+    to that depth and up to ``top_k`` fused candidates are returned, so a second-stage
+    reranker receives more candidates than the final number of results.
     """
     try:
-        top_k = max(1, min(int(top_k or 5), 20))
+        top_k = max(1, min(int(top_k or 5), MAX_CANDIDATE_K))
         channel_k = max(top_k, 5)
 
         if doc_by_id is None:
@@ -127,8 +135,6 @@ def retrieve_documents(
                         question = questions[idx]
                         mapped_ids = _resolve_mapped_doc_ids(question_to_doc_mapping.get(question))
                         for doc_id in mapped_ids:
-                            if doc_id.startswith("processed_"):
-                                continue
                             results["related_questions"].append({
                                 "question": question,
                                 "doc_id": doc_id,
@@ -165,13 +171,12 @@ def retrieve_documents(
                 for idx, distance in zip(I_d[0], D_d[0]):
                     if 0 <= idx < len(documents):
                         doc = documents[idx]
-                        if not doc["id"].startswith("processed_"):
-                            doc_vec_ranked.append({
-                                "doc_id": doc["id"],
-                                "text": doc["text"],
-                                "source": doc.get("source"),
-                                "distance": float(distance),
-                            })
+                        doc_vec_ranked.append({
+                            "doc_id": doc["id"],
+                            "text": doc["text"],
+                            "source": doc.get("source"),
+                            "distance": float(distance),
+                        })
                     elif idx >= 0:
                         logger.warning("文档索引超出范围: %s", idx)
         else:
@@ -193,13 +198,12 @@ def retrieve_documents(
                         continue
                     if 0 <= idx < len(documents):
                         doc = documents[idx]
-                        if not doc["id"].startswith("processed_"):
-                            bm25_ranked.append({
-                                "doc_id": doc["id"],
-                                "text": doc["text"],
-                                "source": doc.get("source"),
-                                "bm25_score": score,
-                            })
+                        bm25_ranked.append({
+                            "doc_id": doc["id"],
+                            "text": doc["text"],
+                            "source": doc.get("source"),
+                            "bm25_score": score,
+                        })
                     else:
                         logger.warning("BM25文档索引超出范围: %s", idx)
 

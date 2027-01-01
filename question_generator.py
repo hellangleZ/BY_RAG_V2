@@ -1,4 +1,4 @@
-"""Question generation using Azure OpenAI.
+"""Question generation using the configured LLM provider.
 
 This module generates questions from document chunks to enable
 question-to-question (doc2q2q) retrieval in the RAG system.
@@ -44,7 +44,7 @@ def generate_questions(document_chunks: List[dict]) -> List[str]:
         return []
 
     if not is_configured():
-        logger.warning("Azure OpenAI not configured, returning empty questions")
+        logger.warning("No LLM provider configured, returning empty questions")
         return []
 
     max_tokens = int(os.getenv("QUESTION_GEN_MAX_TOKENS", "300"))

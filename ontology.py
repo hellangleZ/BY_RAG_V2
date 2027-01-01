@@ -18,7 +18,10 @@ import logging
 import os
 import re
 import tempfile
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field, asdict
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
 
 from core_logic import get_tenant_paths
@@ -26,6 +29,10 @@ from core_logic import get_tenant_paths
 logger = logging.getLogger(__name__)
 
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+
+# Entity colors are interpolated into the graph SVG, so only strict #RRGGBB is accepted.
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+DEFAULT_ENTITY_COLOR = "#38bdf8"
 
 
 @dataclass
@@ -47,13 +54,18 @@ class EntityTypeDef:
         if not name:
             raise ValueError("Entity type name must not be empty.")
         label = str(data.get("label") or name).strip()
+        color = str(data.get("color") or DEFAULT_ENTITY_COLOR).strip() or DEFAULT_ENTITY_COLOR
+        if not _HEX_COLOR_RE.match(color):
+            raise ValueError(
+                f"Entity type '{name}' has invalid color {color[:64]!r}; expected #RRGGBB."
+            )
         return cls(
             name=name,
             label=label,
             description=str(data.get("description") or "").strip(),
             aliases=[str(a).strip() for a in (data.get("aliases") or []) if str(a).strip()],
             properties=[str(p).strip() for p in (data.get("properties") or []) if str(p).strip()],
-            color=str(data.get("color") or "#38bdf8").strip() or "#38bdf8",
+            color=color,
         )
 
 
@@ -475,12 +487,20 @@ def list_ontology_presets() -> List[dict]:
     ]
 
 
+@lru_cache(maxsize=16)
+def _cached_preset_ontology(key: str) -> Ontology:
+    """Return the pristine built-in preset (never handed out; see get_preset_ontology)."""
+    return ONTOLOGY_PRESETS[key]
+
+
 def get_preset_ontology(preset_name: str) -> Ontology:
     """Return a deep copy of a named built-in ontology preset."""
     key = (preset_name or "general").strip().lower()
     if key not in ONTOLOGY_PRESETS:
         raise ValueError(f"Unknown ontology preset '{preset_name}'. Available: {', '.join(ONTOLOGY_PRESETS)}")
-    return copy.deepcopy(ONTOLOGY_PRESETS[key])
+    # Copies are cheap for small dicts, but chunk-level calls add up: resolve the preset
+    # once per name and copy from it.
+    return copy.deepcopy(_cached_preset_ontology(key))
 
 
 def _ontology_file_path(tenant_id: str) -> str:
@@ -488,8 +508,19 @@ def _ontology_file_path(tenant_id: str) -> str:
     return os.path.join(paths.tenant_dir, "ontology.json")
 
 
+# filepath -> ((mtime_ns, size), Ontology); bounded so public signups cannot grow it forever.
+_ONTOLOGY_CACHE_LOCK = threading.Lock()
+_ONTOLOGY_CACHE: "OrderedDict[str, tuple]" = OrderedDict()
+_ONTOLOGY_CACHE_MAX_SIZE = 256
+
+
 def load_tenant_ontology(tenant_id: Optional[str]) -> Ontology:
-    """Load the tenant's saved ontology, falling back to the ``general`` preset."""
+    """Load the tenant's saved ontology, falling back to the ``general`` preset.
+
+    The parsed file is cached per path and revalidated against its mtime/size, so
+    per-request and per-chunk calls do not re-read and re-parse ``ontology.json``.
+    Callers get the shared instance and must treat it as read-only.
+    """
     if not tenant_id:
         return get_preset_ontology("general")
     try:
@@ -497,16 +528,32 @@ def load_tenant_ontology(tenant_id: Optional[str]) -> Ontology:
     except ValueError:
         return get_preset_ontology("general")
 
-    if not os.path.exists(filepath):
+    try:
+        st = os.stat(filepath)
+    except OSError:
+        with _ONTOLOGY_CACHE_LOCK:
+            _ONTOLOGY_CACHE.pop(filepath, None)
         return get_preset_ontology("general")
+
+    signature = (st.st_mtime_ns, st.st_size)
+    with _ONTOLOGY_CACHE_LOCK:
+        cached = _ONTOLOGY_CACHE.get(filepath)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
 
     try:
         with open(filepath, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return Ontology.from_dict(data)
+        ontology = Ontology.from_dict(data)
     except Exception as e:
         logger.warning("Failed to load ontology for tenant=%s, using general preset: %s", tenant_id, e)
         return get_preset_ontology("general")
+
+    with _ONTOLOGY_CACHE_LOCK:
+        _ONTOLOGY_CACHE[filepath] = (signature, ontology)
+        while len(_ONTOLOGY_CACHE) > _ONTOLOGY_CACHE_MAX_SIZE:
+            _ONTOLOGY_CACHE.popitem(next(iter(_ONTOLOGY_CACHE)))
+    return ontology
 
 
 def save_tenant_ontology(tenant_id: str, ontology: Ontology) -> Ontology:
@@ -548,7 +595,7 @@ def suggest_ontology_from_text(sample_text: str, domain_hint: str = "") -> Ontol
     if not cleaned:
         raise ValueError("Sample text must not be empty.")
     if not is_configured():
-        raise ValueError("Azure OpenAI is not configured; cannot auto-suggest ontology.")
+        raise ValueError("No LLM provider is configured; cannot auto-suggest ontology.")
 
     snippet = cleaned[:6000]
     hint_line = f"领域提示：{domain_hint}\n" if domain_hint else ""

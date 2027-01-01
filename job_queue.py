@@ -26,8 +26,11 @@ import socket
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional
+
+from runtime_cache import _RedisConnector
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +39,13 @@ _REDIS_QUEUE_KEY = "byrag:jobs:queue"
 _REDIS_JOB_PREFIX = "byrag:jobs:state:"
 _REDIS_TENANT_INDEX_PREFIX = "byrag:jobs:tenant:"
 _REDIS_WORKER_HEARTBEAT_PREFIX = "byrag:workers:hb:"
+
+# Job statuses that must never be evicted from the in-process store.
+_ACTIVE_STATUSES = ("queued", "running")
+
+
+class JobQueueFullError(RuntimeError):
+    """Raised when a tenant already has the maximum number of in-flight local jobs."""
 
 
 def _utc_now_iso() -> str:
@@ -71,7 +81,7 @@ def execute_job_payload(job_type: str, tenant_id: str, payload: dict, progress_c
             graph_summaries = []
             if also_build_graph:
                 progress_cb(70, "向量库构建完成，正在按本体同步抽取知识图谱...")
-                from data_loader import load_documents
+                from data_loader import enforce_graph_chunk_limit, load_documents
                 from graph_builder import GraphBuilder
 
                 uri = os.getenv("NEO4J_URI", "bolt://localhost:7687")
@@ -85,6 +95,12 @@ def execute_job_payload(job_type: str, tenant_id: str, payload: dict, progress_c
                 by_source: Dict[str, List[str]] = {}
                 for doc in loaded:
                     by_source.setdefault(doc.get("source") or "doc", []).append(doc["text"])
+
+                for src_name, texts in by_source.items():
+                    try:
+                        enforce_graph_chunk_limit("\n\n".join(texts), 4000)
+                    except ValueError as e:
+                        raise RuntimeError(f"{src_name}: {e}") from e
 
                 with GraphBuilder(uri, user, pwd, chunk_size=4000) as builder:
                     for src_name, texts in by_source.items():
@@ -157,10 +173,12 @@ class JobQueue:
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._local_jobs: Dict[str, dict] = {}
+        # tenant_id -> {job_id: record} (least-recently-updated first)
+        self._local_jobs: Dict[str, "OrderedDict[str, dict]"] = {}
+        self._max_jobs_per_tenant = max(1, int(os.getenv("LOCAL_JOB_HISTORY_PER_TENANT", "200")))
+        self._max_inflight_per_tenant = max(1, int(os.getenv("LOCAL_JOB_MAX_INFLIGHT_PER_TENANT", "50")))
         self._pool: Optional[ThreadPoolExecutor] = None
-        self._redis = None
-        self._redis_url_checked: Optional[str] = None
+        self._redis_conn = _RedisConnector("JobQueue", connect_timeout=2.0)
 
     def _get_pool(self) -> ThreadPoolExecutor:
         with self._lock:
@@ -170,48 +188,74 @@ class JobQueue:
             return self._pool
 
     def _get_redis(self):
+        """Return a live Redis client, or ``None`` (local mode / outage cooldown) without blocking."""
         if os.getenv("JOB_BACKEND", "local").strip().lower() != "redis":
             return None
-        url = os.getenv("REDIS_URL", "").strip()
-        if not url:
+        if not os.getenv("REDIS_URL", "").strip():
             return None
-        with self._lock:
-            if self._redis is not None and self._redis_url_checked == url:
-                return self._redis
-            self._redis_url_checked = url
-            try:
-                import redis
-                client = redis.Redis.from_url(url, decode_responses=True, socket_connect_timeout=2.0)
-                client.ping()
-                self._redis = client
-                logger.info("JobQueue connected to Redis distributed backend (%s)", url)
-            except Exception as e:
-                logger.warning("Redis JobQueue unavailable (%s); falling back to local pool", e)
-                self._redis = None
-            return self._redis
+        return self._redis_conn.get()
+
+    def _redis_call(self, op: Callable[[Any], Any], default: Any = None) -> Any:
+        """Run one Redis operation; on failure enter the backoff cooldown and return ``default``."""
+        r = self._get_redis()
+        if r is None:
+            return default
+        try:
+            return op(r)
+        except Exception as e:
+            self._redis_conn.mark_unavailable(e)
+            return default
 
     @property
     def active_backend(self) -> str:
         return "redis" if self._get_redis() is not None else "local"
 
     def _save_job(self, record: dict) -> None:
-        r = self._get_redis()
-        if r is not None:
-            key = f"{_REDIS_JOB_PREFIX}{record['job_id']}"
-            r.setex(key, 86400, json.dumps(record, ensure_ascii=False))
-            r.lrem(f"{_REDIS_TENANT_INDEX_PREFIX}{record['tenant_id']}", 0, record["job_id"])
-            r.lpush(f"{_REDIS_TENANT_INDEX_PREFIX}{record['tenant_id']}", record["job_id"])
-            r.ltrim(f"{_REDIS_TENANT_INDEX_PREFIX}{record['tenant_id']}", 0, 99)
-        else:
-            with self._lock:
-                self._local_jobs[record["job_id"]] = dict(record)
-                # Keep bounded in-memory job history (last 200 jobs)
-                if len(self._local_jobs) > 200:
-                    oldest_key = next(iter(self._local_jobs))
-                    self._local_jobs.pop(oldest_key, None)
+        if self._get_redis() is not None and self._redis_call(lambda r: self._save_job_redis(r, record)):
+            return
+        self._save_job_local(record)
+
+    @staticmethod
+    def _save_job_redis(r, record: dict) -> bool:
+        key = f"{_REDIS_JOB_PREFIX}{record['job_id']}"
+        r.setex(key, 86400, json.dumps(record, ensure_ascii=False))
+        r.lrem(f"{_REDIS_TENANT_INDEX_PREFIX}{record['tenant_id']}", 0, record["job_id"])
+        r.lpush(f"{_REDIS_TENANT_INDEX_PREFIX}{record['tenant_id']}", record["job_id"])
+        r.ltrim(f"{_REDIS_TENANT_INDEX_PREFIX}{record['tenant_id']}", 0, 99)
+        return True
+
+    def _save_job_local(self, record: dict) -> None:
+        with self._lock:
+            jobs = self._local_jobs.setdefault(record["tenant_id"], OrderedDict())
+            jobs[record["job_id"]] = dict(record)
+            jobs.move_to_end(record["job_id"])
+            # Bounded PER-TENANT history: evict only finished jobs, least-recently-updated
+            # first, and never a queued/running record (other tenants are never touched).
+            while len(jobs) > self._max_jobs_per_tenant:
+                victim = next(
+                    (jid for jid, j in jobs.items() if j.get("status") not in _ACTIVE_STATUSES),
+                    None,
+                )
+                if victim is None:
+                    break
+                jobs.pop(victim, None)
+
+    def _ensure_local_capacity(self, tenant_id: str) -> None:
+        with self._lock:
+            jobs = self._local_jobs.get(tenant_id) or {}
+            inflight = sum(1 for j in jobs.values() if j.get("status") in _ACTIVE_STATUSES)
+        if inflight >= self._max_inflight_per_tenant:
+            raise JobQueueFullError(
+                f"Too many in-flight jobs for this tenant ({inflight}); retry once some finish."
+            )
 
     def submit(self, job_type: str, tenant_id: str, payload: dict) -> dict:
-        """Enqueue a job for local or distributed worker execution."""
+        """Enqueue a job for local or distributed worker execution.
+
+        Raises ``JobQueueFullError`` when the tenant's local in-flight queue is full.
+        """
+        if self._get_redis() is None:
+            self._ensure_local_capacity(tenant_id)
         job_id = uuid.uuid4().hex[:16]
         record = {
             "job_id": job_id,
@@ -235,7 +279,10 @@ class JobQueue:
                 {"job_id": job_id, "job_type": job_type, "tenant_id": tenant_id, "payload": payload},
                 ensure_ascii=False,
             )
-            r.lpush(_REDIS_QUEUE_KEY, envelope)
+            if not self._redis_call(lambda client: client.lpush(_REDIS_QUEUE_KEY, envelope)):
+                # Redis failed after the record was saved -> run locally instead of losing the job.
+                self._save_job_local(record)
+                self._get_pool().submit(self._run_job_record, record, payload)
         else:
             self._get_pool().submit(self._run_job_record, record, payload)
 
@@ -273,51 +320,55 @@ class JobQueue:
             record["updated_at"] = _utc_now_iso()
             self._save_job(record)
 
+    def _get_local_job(self, job_id: str, tenant_id: str) -> Optional[dict]:
+        with self._lock:
+            rec = (self._local_jobs.get(tenant_id) or {}).get(job_id)
+        return dict(rec) if rec else None
+
     def get_job(self, job_id: str, tenant_id: str) -> Optional[dict]:
-        r = self._get_redis()
-        if r is not None:
-            raw = r.get(f"{_REDIS_JOB_PREFIX}{job_id}")
-            if not raw:
-                return None
-            rec = json.loads(raw)
-        else:
-            with self._lock:
-                rec = self._local_jobs.get(job_id)
-                rec = dict(rec) if rec else None
+        rec = None
+        if self._get_redis() is not None:
+            raw = self._redis_call(lambda r: r.get(f"{_REDIS_JOB_PREFIX}{job_id}"))
+            rec = json.loads(raw) if raw else None
+        if rec is None:
+            # Redis unavailable, or a job that ran in the local pool after a Redis failure.
+            rec = self._get_local_job(job_id, tenant_id)
 
         if rec is None or rec.get("tenant_id") != tenant_id:
             return None
         return rec
 
     def list_jobs(self, tenant_id: str, limit: int = 30) -> List[dict]:
-        r = self._get_redis()
-        if r is not None:
-            ids = r.lrange(f"{_REDIS_TENANT_INDEX_PREFIX}{tenant_id}", 0, limit - 1)
-            jobs = []
-            for jid in ids:
-                raw = r.get(f"{_REDIS_JOB_PREFIX}{jid}")
-                if raw:
-                    jobs.append(json.loads(raw))
-            return jobs
+        if self._get_redis() is not None:
+            ids = self._redis_call(lambda r: r.lrange(f"{_REDIS_TENANT_INDEX_PREFIX}{tenant_id}", 0, limit - 1))
+            if ids:
+                # One MGET instead of N sequential GETs.
+                raws = self._redis_call(lambda r: r.mget(*[f"{_REDIS_JOB_PREFIX}{jid}" for jid in ids])) or []
+                return [json.loads(raw) for raw in raws if raw]
+            if ids is not None:
+                return []  # Redis is healthy and this tenant has no jobs there
 
+        # Redis unavailable (cooldown) or failed mid-call -> local records, if any.
         with self._lock:
-            matched = [dict(j) for j in self._local_jobs.values() if j.get("tenant_id") == tenant_id]
+            matched = [dict(j) for j in (self._local_jobs.get(tenant_id) or {}).values()]
         matched.sort(key=lambda x: x.get("created_at", ""), reverse=True)
         return matched[:limit]
 
     def active_workers(self) -> List[dict]:
         """List active worker nodes (in Redis cluster mode via heartbeats, or local node)."""
-        r = self._get_redis()
-        if r is not None:
-            workers = []
-            for key in r.scan_iter(f"{_REDIS_WORKER_HEARTBEAT_PREFIX}*"):
-                raw = r.get(key)
-                if raw:
-                    try:
-                        workers.append(json.loads(raw))
-                    except Exception:
-                        pass
-            return workers
+        if self._get_redis() is not None:
+            keys = self._redis_call(lambda r: list(r.scan_iter(f"{_REDIS_WORKER_HEARTBEAT_PREFIX}*")))
+            if keys is not None:
+                # One MGET for every heartbeat instead of a GET per key.
+                raws = self._redis_call(lambda r: r.mget(*keys)) if keys else []
+                workers = []
+                for raw in raws or []:
+                    if raw:
+                        try:
+                            workers.append(json.loads(raw))
+                        except Exception:
+                            pass
+                return workers
         return [
             {
                 "worker_id": NODE_ID,
@@ -329,28 +380,40 @@ class JobQueue:
 
     def run_redis_worker_loop(self, stop_event: Optional[threading.Event] = None) -> None:
         """Blocking worker loop executed by standalone ``worker.py`` nodes."""
-        r = self._get_redis()
-        if r is None:
+        if self._get_redis() is None:
             raise RuntimeError("Redis backend is required to run standalone worker. Set JOB_BACKEND=redis and REDIS_URL.")
 
         logger.info("Worker %s started listening on Redis queue '%s'", NODE_ID, _REDIS_QUEUE_KEY)
         hb_key = f"{_REDIS_WORKER_HEARTBEAT_PREFIX}{NODE_ID}"
 
         while not (stop_event and stop_event.is_set()):
-            # Publish worker heartbeat with 20s TTL
-            r.setex(
-                hb_key,
-                20,
-                json.dumps(
-                    {
-                        "worker_id": NODE_ID,
-                        "mode": "redis_distributed_worker",
-                        "status": "online",
-                        "last_seen": _utc_now_iso(),
-                    }
-                ),
-            )
-            item = r.brpop(_REDIS_QUEUE_KEY, timeout=3)
+            r = self._get_redis()
+            if r is None:
+                # Redis is down: wait for the connector's cooldown instead of spinning.
+                if stop_event is not None:
+                    stop_event.wait(5.0)
+                else:
+                    time.sleep(5.0)
+                continue
+            try:
+                # Publish worker heartbeat with 20s TTL
+                r.setex(
+                    hb_key,
+                    20,
+                    json.dumps(
+                        {
+                            "worker_id": NODE_ID,
+                            "mode": "redis_distributed_worker",
+                            "status": "online",
+                            "last_seen": _utc_now_iso(),
+                        }
+                    ),
+                )
+                item = r.brpop(_REDIS_QUEUE_KEY, timeout=3)
+            except Exception as e:
+                self._redis_conn.mark_unavailable(e)
+                logger.warning("Worker %s lost its Redis connection (%s)", NODE_ID, e)
+                continue
             if not item:
                 continue
             _, raw_env = item
