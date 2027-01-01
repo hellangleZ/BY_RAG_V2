@@ -291,9 +291,14 @@ pub async fn build_ontology_graph(
             errors: Vec::new(),
         });
     }
-    if chunks.len() > MAX_ONTOLOGY_BUILD_CHUNKS {
+    let max_chunks = state
+        .config
+        .graph
+        .build_max_chunks
+        .clamp(1, MAX_ONTOLOGY_BUILD_CHUNKS);
+    if chunks.len() > max_chunks {
         return Err(ApiError::unprocessable(format!(
-            "text would be split into {} chunks, exceeding the limit of {MAX_ONTOLOGY_BUILD_CHUNKS}",
+            "text would be split into {} chunks, exceeding the limit of {max_chunks} (GRAPH_BUILD_MAX_CHUNKS); use a larger chunk_size or shorter text",
             chunks.len()
         )));
     }

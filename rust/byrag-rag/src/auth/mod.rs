@@ -343,6 +343,7 @@ impl AuthStore {
     pub fn authenticate(&self, token: &str) -> ApiResult<Principal> {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.validate_exp = true;
+        validation.validate_nbf = true;
         validation.leeway = 0;
         // PyJWT allows tokens without `exp` (validated only when present); `sub`
         // is required and checked against `payload.get("sub")` like Python.

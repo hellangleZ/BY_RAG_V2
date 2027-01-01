@@ -146,11 +146,18 @@ pub fn relation_from_row(row: &Value) -> Option<Relation> {
         .or_else(|| row.get("type"))
         .and_then(Value::as_str)
         .filter(|v| !v.is_empty())?;
+    let description = row
+        .get("description")
+        .or_else(|| row.get("rel_desc"))
+        .or_else(|| row.get("desc"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     Some(Relation {
         source: source.to_string(),
         relation: relation.to_string(),
         target: target.to_string(),
-        description: as_string(row, "description"),
+        description,
         confidence: as_f64(row, "confidence", DEFAULT_CONFIDENCE).clamp(0.0, 1.0),
     })
 }
@@ -195,13 +202,17 @@ pub fn relations_statement(name: &str) -> ApiResult<Statement> {
          WHERE other.tenant_id = $tenant_id AND r.tenant_id = $tenant_id
          RETURN e.name AS source, r.type AS relation, other.name AS target,
                 COALESCE(r.description, '') AS description,
-                COALESCE(r.confidence, 0.85) AS confidence
+                COALESCE(r.confidence, 0.85) AS confidence,
+                COALESCE(other.type, 'Concept') AS target_type,
+                'target_type' AS endpoint_kind
          UNION ALL
          MATCH (other:Entity)-[r:RELATES]->(e:Entity {tenant_id: $tenant_id, name: $name})
          WHERE other.tenant_id = $tenant_id AND r.tenant_id = $tenant_id
          RETURN other.name AS source, r.type AS relation, e.name AS target,
                 COALESCE(r.description, '') AS description,
-                COALESCE(r.confidence, 0.85) AS confidence
+                COALESCE(r.confidence, 0.85) AS confidence,
+                COALESCE(other.type, 'Concept') AS target_type,
+                'source_type' AS endpoint_kind
          LIMIT 500",
         json!({ "name": name }),
     ))
@@ -220,7 +231,7 @@ pub fn path_statement(from: &str, to: &str, max_depth: u32) -> ApiResult<Stateme
              WHERE ALL(n IN nodes(path) WHERE n.tenant_id = $tenant_id)
                AND ALL(r IN relationships(path) WHERE r.tenant_id = $tenant_id)
              RETURN [n IN nodes(path) | {{name: n.name, type: COALESCE(n.type, 'Concept')}}] AS nodes,
-                    [r IN relationships(path) | {{type: r.type, description: COALESCE(r.description, ''),
+                    [r IN relationships(path) | {{type: r.type, relation: r.type, desc: COALESCE(r.description, ''), description: COALESCE(r.description, ''),
                                                    confidence: COALESCE(r.confidence, 0.85)}}] AS relations
              LIMIT 1"
         ),
@@ -462,8 +473,46 @@ impl<'a> GraphService<'a> {
     /// Incoming and outgoing relations of one entity.
     pub async fn relations(&self, tenant_id: &str, name: &str) -> ApiResult<Vec<Relation>> {
         let statement = relations_statement(name)?;
-        let rows = self.client.query_for_tenant(tenant_id, &statement.cypher, statement.parameters).await?;
+        let rows = self
+            .client
+            .query_for_tenant(tenant_id, &statement.cypher, statement.parameters)
+            .await?;
         Ok(rows.iter().filter_map(relation_from_row).collect())
+    }
+
+    /// Incoming and outgoing relations serialized with both Rust (`relation`,
+    /// `description`) and Python (`rel_desc`, `target_type`/`source_type`) keys.
+    pub async fn relation_items(&self, tenant_id: &str, name: &str) -> ApiResult<Vec<Value>> {
+        let statement = relations_statement(name)?;
+        let rows = self
+            .client
+            .query_for_tenant(tenant_id, &statement.cypher, statement.parameters)
+            .await?;
+        let mut items = Vec::new();
+        for row in &rows {
+            if let Some(rel) = relation_from_row(row) {
+                let mut obj = serde_json::Map::new();
+                obj.insert("source".to_string(), json!(rel.source));
+                obj.insert("relation".to_string(), json!(rel.relation));
+                obj.insert("target".to_string(), json!(rel.target));
+                obj.insert("description".to_string(), json!(rel.description));
+                obj.insert("rel_desc".to_string(), json!(rel.description));
+                obj.insert("confidence".to_string(), json!(rel.confidence));
+                if let Some(endpoint_type) = row
+                    .get("target_type")
+                    .or_else(|| row.get("source_type"))
+                    .and_then(Value::as_str)
+                {
+                    if row.get("endpoint_kind").and_then(Value::as_str) == Some("source_type") {
+                        obj.insert("source_type".to_string(), json!(endpoint_type));
+                    } else {
+                        obj.insert("target_type".to_string(), json!(endpoint_type));
+                    }
+                }
+                items.push(Value::Object(obj));
+            }
+        }
+        Ok(items)
     }
 
     /// Shortest path between two entities: `Ok(None)` when there is none.
@@ -638,13 +687,32 @@ fn path_from_row(row: &Value) -> Option<Path> {
             .iter()
             .enumerate()
             .filter_map(|(index, relation)| {
-                let source = nodes.get(index)?.get("name")?.as_str()?.to_string();
-                let target = nodes.get(index + 1)?.get("name")?.as_str()?.to_string();
+                let fallback_source = nodes.get(index)?.get("name")?.as_str()?.to_string();
+                let fallback_target = nodes.get(index + 1)?.get("name")?.as_str()?.to_string();
+                let source = relation
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or(fallback_source);
+                let target = relation
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or(fallback_target);
                 Some(Relation {
                     source,
-                    relation: relation.get("type")?.as_str()?.to_string(),
+                    relation: relation
+                        .get("type")
+                        .or_else(|| relation.get("relation"))
+                        .and_then(Value::as_str)?
+                        .to_string(),
                     target,
-                    description: as_string(relation, "description"),
+                    description: relation
+                        .get("description")
+                        .or_else(|| relation.get("desc"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
                     confidence: as_f64(relation, "confidence", DEFAULT_CONFIDENCE).clamp(0.0, 1.0),
                 })
             })

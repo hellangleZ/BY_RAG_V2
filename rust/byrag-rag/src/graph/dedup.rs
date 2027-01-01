@@ -26,6 +26,10 @@ pub const DEFAULT_MIN_SIMILARITY: f64 = 0.78;
 pub const DEFAULT_MAX_RESULTS: usize = 50;
 /// Conservative fallback threshold when no LLM is available.
 pub const SIMILARITY_CONFIRM_THRESHOLD: f64 = 0.92;
+/// Maximum characters of a normalized name considered by the quadratic LCS/DP.
+pub const MAX_SIMILARITY_KEY_CHARS: usize = 512;
+/// Maximum number of aliases considered per entity during similarity scoring.
+pub const MAX_SIMILARITY_ALIASES: usize = 50;
 
 const DEDUP_LLM_FALLBACK_REASONING: &str = "Azure OpenAI 未配置，基于保守相似度阈值给出判定。";
 
@@ -48,11 +52,16 @@ fn round_digits(value: f64, digits: i32) -> f64 {
 }
 
 /// Longest common contiguous substring length over Unicode code points.
+///
+/// Row-rolling DP with O(min(N, M)) auxiliary space (the shorter string indexes columns).
 fn longest_common_substring_len(a: &str, b: &str) -> usize {
-    let a_chars: Vec<char> = a.chars().collect();
-    let b_chars: Vec<char> = b.chars().collect();
+    let mut a_chars: Vec<char> = a.chars().collect();
+    let mut b_chars: Vec<char> = b.chars().collect();
     if a_chars.is_empty() || b_chars.is_empty() {
         return 0;
+    }
+    if b_chars.len() > a_chars.len() {
+        std::mem::swap(&mut a_chars, &mut b_chars);
     }
     let mut prev = vec![0usize; b_chars.len() + 1];
     let mut curr = vec![0usize; b_chars.len() + 1];
@@ -72,6 +81,18 @@ fn longest_common_substring_len(a: &str, b: &str) -> usize {
         std::mem::swap(&mut prev, &mut curr);
     }
     best
+}
+
+fn capped_key(key: &str) -> String {
+    crate::util::truncate_chars(key, MAX_SIMILARITY_KEY_CHARS).to_string()
+}
+
+fn capped_alias_set(keys: &[String]) -> HashSet<String> {
+    keys.iter()
+        .take(MAX_SIMILARITY_ALIASES)
+        .map(|alias| capped_key(&normalize_entity_key(alias)))
+        .filter(|key| !key.is_empty())
+        .collect()
 }
 
 /// Conservative bilingual entity name similarity.
@@ -94,28 +115,22 @@ pub fn compute_entity_similarity(
         return (1.0, "exact".to_string());
     }
 
-    let mut set1: HashSet<String> = aliases1
-        .iter()
-        .filter(|a| !a.is_empty())
-        .map(|a| normalize_entity_key(a))
-        .filter(|k| !k.is_empty())
-        .collect();
-    let mut set2: HashSet<String> = aliases2
-        .iter()
-        .filter(|a| !a.is_empty())
-        .map(|a| normalize_entity_key(a))
-        .filter(|k| !k.is_empty())
-        .collect();
+    let mut set1 = capped_alias_set(aliases1);
+    let mut set2 = capped_alias_set(aliases2);
     if !k1.is_empty() {
-        set1.insert(k1.clone());
+        set1.insert(capped_key(&k1));
     }
     if !k2.is_empty() {
-        set2.insert(k2.clone());
+        set2.insert(capped_key(&k2));
     }
     if set1.iter().any(|key| set2.contains(key)) {
         return (0.98, "alias".to_string());
     }
 
+    // Defensive cap: internal direct callers (e.g. DB entity scans) must never trigger
+    // unbounded O(N*M) DP work on arbitrarily long names or aliases.
+    let k1 = capped_key(&k1);
+    let k2 = capped_key(&k2);
     let c1: HashSet<char> = k1.chars().collect();
     let c2: HashSet<char> = k2.chars().collect();
     let union_len = c1.union(&c2).count();
@@ -282,7 +297,8 @@ pub fn dedup_scan_statement() -> Statement {
                 COALESCE(e.description, '') AS description,
                 COALESCE(e.aliases, []) AS aliases,
                 count(r) AS rel_count
-         ORDER BY rel_count DESC, e.name ASC",
+         ORDER BY rel_count DESC, e.name ASC
+         LIMIT 5000",
         json!({}),
     )
 }
@@ -466,12 +482,15 @@ pub async fn confirm_duplicate(state: &AppState, entity1: &Value, entity2: &Valu
         return verdict;
     }
 
-    let (score, _) = compute_entity_similarity(
-        &entity_field_str(entity1, "name"),
-        &entity_field_str(entity2, "name"),
-        &aliases_of(entity1),
-        &aliases_of(entity2),
-    );
+    let name1 = entity_field_str(entity1, "name");
+    let name2 = entity_field_str(entity2, "name");
+    let alias1 = aliases_of(entity1);
+    let alias2 = aliases_of(entity2);
+    let (score, _) = tokio::task::spawn_blocking(move || {
+        compute_entity_similarity(&name1, &name2, &alias1, &alias2)
+    })
+    .await
+    .unwrap_or((0.0, "none".to_string()));
     let suggested = suggested_default_name(entity1, entity2);
     if !state.llm.is_configured() {
         return json!({
@@ -570,6 +589,32 @@ mod tests {
         assert_eq!(candidates[0]["entity2"]["name"], "小娥");
         assert_eq!(candidates[0]["match_type"], "alias");
         assert_eq!(candidates[0]["similarity_score"], 0.98);
+    }
+
+    #[test]
+    fn similarity_caps_long_inputs_to_512_chars() {
+        let start = std::time::Instant::now();
+        let (score, kind) = compute_entity_similarity(
+            &"a".repeat(50_000),
+            &"b".repeat(50_000),
+            &["alias-one".to_string()],
+            &["alias-two".to_string()],
+        );
+        assert!(start.elapsed().as_millis() < 2_000);
+        assert_eq!(kind, "fuzzy");
+        assert_eq!(score, 0.0);
+
+        // Normalized keys longer than 512 chars that agree in their first 512
+        // characters share their capped key in the alias set.
+        let prefix = "x".repeat(600);
+        let (score_cap, kind_cap) = compute_entity_similarity(
+            &format!("{prefix}A"),
+            &format!("{prefix}B"),
+            &[],
+            &[],
+        );
+        assert_eq!(kind_cap, "alias");
+        assert_eq!(score_cap, 0.98);
     }
 
     #[test]

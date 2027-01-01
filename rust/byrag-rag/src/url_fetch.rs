@@ -18,7 +18,7 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::chunking::parse_chunk_sizes;
+use crate::chunking::{parse_chunk_sizes, MAX_CHUNK_SIZES};
 use crate::error::{ApiError, ApiResult};
 use crate::graph::ontology_prompt::{build_ontology_graph, OntologyGraphBuildOutcome};
 use crate::ingest_files::decode_with_charset;
@@ -114,7 +114,7 @@ fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
     if ip.is_loopback() || ip.is_multicast() || ip.is_unspecified() {
         return true;
     }
-    // Check IPv4-mapped / compatible addresses by their embedded IPv4.
+    // Check IPv4-mapped (`::ffff:a.b.c.d`) addresses by their embedded IPv4.
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_forbidden_ipv4(v4);
     }
@@ -122,14 +122,55 @@ fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
         return is_forbidden_ipv4(v4);
     }
     let segments = ip.segments();
-    // fc00::/7 (unique local), fe80::/10 (link-local), 2001:db8::/32 (documentation),
-    // 100::/64 (discard-only), 2001:0000::/32 (Teredo), 2002::/16 (6to4).
-    (segments[0] & 0xfe00) == 0xfc00
-        || (segments[0] & 0xffc0) == 0xfe80
-        || (segments[0] == 0x2001 && segments[1] == 0x0db8)
-        || (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0)
-        || (segments[0] == 0x2001 && segments[1] == 0x0000)
-        || segments[0] == 0x2002
+    // IPv4-translated IPv6 (`::ffff:0:a.b.c.d` = `::ffff:0:0/96`) and NAT64
+    // (`64:ff9b::/96`) carry an embedded IPv4 in the trailing 32 bits; both are
+    // IANA-reserved prefixes (Python `is_reserved == True`) and MUST be rejected
+    // outright — embedded 127.0.0.1/169.254.169.254 would otherwise bypass checks.
+    if segments[0..5] == [0, 0, 0, 0, 0xffff] && segments[5] == 0 {
+        return true;
+    }
+    if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6].iter().all(|&s| s == 0) {
+        return true;
+    }
+    let s0 = segments[0];
+    let s1 = segments[1];
+    // fc00::/7 (unique local), fe80::/10 (link-local), fec0::/10 (site-local, deprecated).
+    if (s0 & 0xfe00) == 0xfc00 || (s0 & 0xffc0) == 0xfe80 || (s0 & 0xffc0) == 0xfec0 {
+        return true;
+    }
+    // 2002::/16 (6to4 — carries an IPv4 in segments 1..2, never a safe direct peer).
+    if s0 == 0x2002 {
+        return true;
+    }
+    // Outside 2000::/3 (`2000::` .. `3fff:ffff:...`): `::/8`, `100::/8` (incl. discard-only
+    // `100::/64` and IPv4-compatible `::a.b.c.d`), `200::/7`, `400::/6`, `800::/5`,
+    // `1000::/4`, `4000::/3`, etc. — all `is_reserved` / `is_private` in Python.
+    if !(0x2000..0x4000).contains(&s0) {
+        return true;
+    }
+    // 2001::/23 reserved (IANA protocol assignments, Teredo `2001:0::/32`, benchmarking
+    // `2001:2::/48`, etc.) with Python's narrow public exceptions carved out.
+    if s0 == 0x2001 && s1 <= 0x01ff {
+        let allowed_exception = (s1 == 0x0001
+            && segments[2..7].iter().all(|&s| s == 0)
+            && (segments[7] == 1 || segments[7] == 2))
+            || s1 == 0x0003
+            || (s1 == 0x0004 && segments[2] == 0x0112)
+            || (s1 & 0xfff0) == 0x0020
+            || (s1 & 0xfff0) == 0x0030;
+        if !allowed_exception {
+            return true;
+        }
+    }
+    // 2001:db8::/32 (documentation).
+    if s0 == 0x2001 && s1 == 0x0db8 {
+        return true;
+    }
+    // 3fff::/20 (documentation, Python 3.12+ `is_private`).
+    if (s0 & 0xfff0) == 0x3ff0 {
+        return true;
+    }
+    false
 }
 
 fn parse_integer_ip(host: &str) -> Option<IpAddr> {
@@ -188,7 +229,7 @@ fn parse_integer_ip(host: &str) -> Option<IpAddr> {
     None
 }
 
-fn validate_host_port(host: &str, port: u16) -> Result<(), String> {
+fn validate_host(host: &str) -> Result<(), String> {
     let host_lower = host.to_ascii_lowercase();
     if host_lower == "localhost"
         || host_lower == "localhost.localdomain"
@@ -196,12 +237,43 @@ fn validate_host_port(host: &str, port: u16) -> Result<(), String> {
     {
         return Err("Localhost / private network URLs are not allowed.".to_string());
     }
+    Ok(())
+}
 
-    // Direct IP literal (strip IPv6 brackets that `Url::host_str` may include).
-    let unbracketed = host_lower
-        .strip_prefix('[')
+fn unbracket_host(host: &str) -> &str {
+    host.strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(&host_lower);
+        .unwrap_or(host)
+}
+
+fn resolve_public_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    validate_host(host)?;
+    let unbracketed = unbracket_host(host);
+    let addrs: Vec<SocketAddr> = (unbracketed, port)
+        .to_socket_addrs()
+        .map_err(|err| format!("Unable to resolve host '{unbracketed}': {err}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!(
+            "Unable to resolve host '{unbracketed}': no addresses found"
+        ));
+    }
+    for addr in &addrs {
+        if is_forbidden_ip(addr.ip()) {
+            return Err(format!(
+                "Refusing to fetch non-public IP address ({}).",
+                addr.ip()
+            ));
+        }
+    }
+    Ok(addrs)
+}
+
+fn validate_host_port(host: &str, port: u16) -> Result<(), String> {
+    validate_host(host)?;
+    // Direct IP literal (strip IPv6 brackets that `Url::host_str` may include).
+    let host_lower = host.to_ascii_lowercase();
+    let unbracketed = unbracket_host(&host_lower);
     let literal_ip = unbracketed
         .parse::<IpAddr>()
         .ok()
@@ -214,24 +286,52 @@ fn validate_host_port(host: &str, port: u16) -> Result<(), String> {
     }
 
     // Hostname: resolve via DNS and verify EVERY resolved address is public.
-    let addrs: Vec<SocketAddr> = (unbracketed, port)
-        .to_socket_addrs()
-        .map_err(|err| format!("Unable to resolve host '{unbracketed}': {err}"))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(format!(
-            "Unable to resolve host '{unbracketed}': no addresses found"
-        ));
+    resolve_public_addrs(host, port).map(|_| ())
+}
+
+/// Custom reqwest DNS resolver that validates every resolved IP is public and
+/// returns only those vetted `SocketAddr`s to the connector (no second unchecked
+/// resolution, so a short-TTL DNS rebinding cannot swap in `127.0.0.1` at connect).
+#[derive(Debug)]
+struct PublicOnlyResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = tokio::task::spawn_blocking(move || resolve_public_addrs(&host, 0))
+                .await
+                .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> {
+                    Box::new(std::io::Error::other(format!(
+                        "resolver task failed: {err}"
+                    )))
+                })?
+                .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> {
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        err,
+                    ))
+                })?;
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
     }
-    for addr in addrs {
-        if is_forbidden_ip(addr.ip()) {
-            return Err(format!(
-                "Refusing to fetch non-public IP address ({}).",
-                addr.ip()
-            ));
-        }
+}
+
+fn build_fetch_client(allow_private_for_test: bool) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(15))
+        .user_agent(USER_AGENT)
+        // Never honor ambient HTTP_PROXY / HTTPS_PROXY / ALL_PROXY, which could
+        // forward requests (including redirects) to internal targets unchecked.
+        .no_proxy();
+    if !allow_private_for_test {
+        builder = builder.dns_resolver(Arc::new(PublicOnlyResolver));
     }
-    Ok(())
+    builder
+        .build()
+        .map_err(|err| format!("Unable to build HTTP client: {err}"))
 }
 
 /// Validate URL scheme and block private/loopback/link-local/reserved addresses (DNS-resolved).
@@ -273,13 +373,7 @@ pub async fn fetch_url_inner(
             .map_err(|err| format!("URL validation failed: {err}"))??;
     }
 
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(15))
-        .user_agent(USER_AGENT)
-        .build()
-        .map_err(|err| format!("Unable to build HTTP client: {err}"))?;
+    let client = build_fetch_client(allow_private_for_test)?;
 
     let mut current =
         reqwest::Url::parse(&first_url).map_err(|err| format!("Invalid URL: {err}"))?;
@@ -298,6 +392,18 @@ pub async fn fetch_url_inner(
             .send()
             .await
             .map_err(|err| format!("Failed to fetch URL: {err}"))?;
+        // TOCTOU DNS-rebinding guard: verify the actual peer IP we connected to
+        // BEFORE reading status/headers/body on every hop (incl. redirects).
+        if !allow_private_for_test {
+            if let Some(remote) = response.remote_addr() {
+                if is_forbidden_ip(remote.ip()) {
+                    return Err(format!(
+                        "Refusing to fetch from non-public peer IP address ({}).",
+                        remote.ip()
+                    ));
+                }
+            }
+        }
         let status = response.status();
         if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
             redirects += 1;
@@ -478,6 +584,12 @@ pub(crate) fn parse_python_chunk_sizes(raw: &str) -> ApiResult<Vec<usize>> {
         if !deduped.contains(&size) {
             deduped.push(size);
         }
+    }
+    if deduped.len() > MAX_CHUNK_SIZES {
+        return Err(ApiError::unprocessable(format!(
+            "At most {MAX_CHUNK_SIZES} chunk sizes are allowed (got {}).",
+            deduped.len()
+        )));
     }
     Ok(deduped)
 }
@@ -684,6 +796,15 @@ mod tests {
             "http://0x7f000001/",
             "http://017700000001/",
             "http://[::ffff:127.0.0.1]/",
+            "http://[64:ff9b::a9fe:a9fe]/",
+            "http://[64:ff9b::7f00:1]/",
+            "http://[::ffff:0:7f00:1]/",
+            "http://[::ffff:0:a9fe:a9fe]/",
+            "http://[::7f00:1]/",
+            "http://[::a9fe:a9fe]/",
+            "http://[fec0::1]/",
+            "http://[2001:2::1]/",
+            "http://[2001::1]/",
             "file:///etc/passwd",
             "not a url",
         ] {
@@ -700,9 +821,74 @@ mod tests {
             "http://93.184.216.34/page",
             "https://1.1.1.1/dns",
             "http://8.8.8.8/",
+            "http://[2001:4860:4860::8888]/",
+            "http://[2001:20::1]/",
         ] {
             assert!(validate_public_url(ok).is_ok(), "{ok} should be accepted");
         }
+    }
+
+    #[tokio::test]
+    async fn ssrf_nat64_and_translated_ipv6_fail_closed_without_network_leak() {
+        for bad in [
+            "http://[64:ff9b::a9fe:a9fe]/",
+            "http://[64:ff9b::7f00:1]/",
+            "http://[::ffff:0:7f00:1]/",
+        ] {
+            assert!(
+                fetch_url_inner(bad, false).await.is_err(),
+                "{bad} must fail"
+            );
+        }
+    }
+
+    #[test]
+    fn ipv6_forbidden_ranges_match_python_ipaddress_reserved_and_private() {
+        let blocked = [
+            "::ffff:0:7f00:1",
+            "::ffff:0:a9fe:a9fe",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::7f00:1",
+            "::7f00:1",
+            "::a9fe:a9fe",
+            "2001:2::1",
+            "2001:0::1",
+            "2001:db8::1",
+            "3fff::1",
+            "fec0::1",
+            "4000::1",
+        ];
+        for s in blocked {
+            let ip: Ipv6Addr = s.parse().unwrap();
+            assert!(is_forbidden_ipv6(ip), "{s} should be forbidden");
+        }
+        let public = ["2001:4860:4860::8888", "2001:20::1", "2606:4700:4700::1111"];
+        for s in public {
+            let ip: Ipv6Addr = s.parse().unwrap();
+            assert!(!is_forbidden_ipv6(ip), "{s} should be public");
+        }
+    }
+
+    #[test]
+    fn parse_python_chunk_sizes_caps_at_20_distinct_sizes() {
+        let twenty = (1..=20)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(parse_python_chunk_sizes(&twenty).unwrap().len(), 20);
+
+        let twenty_one = (1..=21)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let err = parse_python_chunk_sizes(&twenty_one).unwrap_err();
+        assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Repeating the same 20 sizes many times stays 20 distinct (allowed).
+        let repeated = std::iter::repeat_n(twenty.as_str(), 100)
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(parse_python_chunk_sizes(&repeated).unwrap().len(), 20);
     }
 
     #[test]

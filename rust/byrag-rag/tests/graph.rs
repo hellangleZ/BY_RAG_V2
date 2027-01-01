@@ -384,17 +384,28 @@ async fn graph_health_reports_configuration_without_the_uri() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(health["configured"], true);
     assert_eq!(health["neo4j_available"], true);
-    // No endpoint, credential or URI is returned.
+    // Python `graph_health_endpoint` returns `uri` and `error` alongside availability;
+    // credentials must never appear in `uri` or `error`.
+    assert!(health.get("uri").is_some(), "{health}");
+    assert!(health.get("error").is_some(), "{health}");
+    assert!(health["error"].is_null(), "{health}");
     let rendered = health.to_string();
-    assert!(!rendered.contains("127.0.0.1"), "{rendered}");
     assert!(!rendered.contains("bW9jay1uZW80ajp0ZXN0"), "{rendered}");
-    assert_eq!(health.as_object().unwrap().len(), 2, "{health}");
+    assert!(!rendered.contains("super-secret-password"), "{rendered}");
+    assert!(!rendered.contains("secret-host"), "{rendered}");
+    if let Some(uri) = health["uri"].as_str() {
+        assert!(!uri.contains('@'), "{uri}");
+    }
+    assert_eq!(health.as_object().unwrap().len(), 4, "{health}");
 
     let without = TestApp::start(Options::default()).await;
     let (_, token) = without.register("alice").await;
     let (_, health) = without.get("/graph/health", Some(&token)).await;
     assert_eq!(health["configured"], false);
     assert_eq!(health["neo4j_available"], false);
+    assert!(health.get("uri").is_some(), "{health}");
+    assert!(health.get("error").is_some(), "{health}");
+    assert!(health["error"].is_string(), "{health}");
 }
 
 #[tokio::test]
@@ -606,11 +617,65 @@ async fn graph_build_validates_its_input() {
     }
     let (status, _) = app.post("/graph/build", Some(&token), json!({})).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    let (status, _) = app
-        .post("/graph/build", Some(&token), json!({ "text": "x", "tenant_id": "other" }))
-        .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(app.mock.total_requests(), 0);
+
+    // Python Pydantic ignores extra fields (`tenant_id` in body is never read;
+    // tenant always comes from the caller's JWT).
+    let app2 = TestApp::start(Options {
+        neo4j: true,
+        ..Options::default()
+    })
+    .await;
+    let (user2, token2) = app2.register("alice").await;
+    let tenant2 = TestApp::tenant_of(&user2);
+    app2.mock.always(
+        "llm.responses",
+        responses_reply("{\"entities\":[{\"name\":\"Alice\",\"type\":\"Person\"}],\"relations\":[]}"),
+    );
+    let (status, response) = app2
+        .post(
+            "/graph/build",
+            Some(&token2),
+            json!({ "text": "x", "tenant_id": "other", "source": "test" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["status"], "success", "{response}");
+    let neo4j_statements: Vec<(String, Value)> = app2
+        .mock
+        .all_requests()
+        .into_iter()
+        .filter(|request| request.path.ends_with("/tx/commit"))
+        .flat_map(|request| {
+            request.body["statements"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|statement| {
+                    (
+                        statement["statement"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                        statement["parameters"].clone(),
+                    )
+                })
+        })
+        .collect();
+    assert!(!neo4j_statements.is_empty(), "expected Neo4j upsert calls");
+    for (_, parameters) in &neo4j_statements {
+        assert_eq!(
+            parameters["tenant_id"],
+            json!(tenant2),
+            "Cypher tenant_id must always come from the caller JWT: {parameters}"
+        );
+        assert_ne!(
+            parameters["tenant_id"],
+            json!("other"),
+            "spoofed body tenant_id must never be used"
+        );
+    }
 }
 
 #[tokio::test]

@@ -1424,15 +1424,34 @@ async fn dedup_merge_happy_path_rename_and_errors_in_one_transaction() {
         .into_iter()
         .filter(|r| r.path.ends_with("/tx/commit"))
         .collect();
+    // H-3: one read-only existence pre-check tx + one atomic write tx.
     assert_eq!(
         tx_requests.len() - before_tx,
-        1,
-        "all merge statements in one tx"
+        2,
+        "one read-only existence pre-check tx + one atomic write tx"
     );
-    let stmts = tx_requests.last().unwrap().body["statements"]
+    let pre_check_stmts = tx_requests[tx_requests.len() - 2].body["statements"]
         .as_array()
         .unwrap();
+    assert!(!pre_check_stmts.is_empty());
+    for s in pre_check_stmts {
+        let cypher = s["statement"].as_str().unwrap_or_default();
+        assert!(
+            !cypher.contains("DETACH DELETE")
+                && !cypher.contains("MERGE (")
+                && !cypher.contains(" SET "),
+            "pre-check must be read-only: {cypher}"
+        );
+    }
+    let write_tx = &tx_requests[tx_requests.len() - 1];
+    let stmts = write_tx.body["statements"].as_array().unwrap();
     assert!(stmts.len() >= 6);
+    assert!(stmts
+        .iter()
+        .any(|s| s["statement"].as_str().unwrap_or_default().contains("DETACH DELETE")));
+    assert!(stmts
+        .iter()
+        .any(|s| s["statement"].as_str().unwrap_or_default().contains("MERGE (")));
     for s in stmts {
         assert_eq!(s["parameters"]["tenant_id"], tenant);
         assert!(s["statement"].as_str().unwrap().contains("tenant_id"));
@@ -1674,15 +1693,20 @@ async fn cross_tenant_user_input_cannot_spoof_tenant_id_and_errors_are_sanitized
     .await;
     let (tenant_a, token_a) = user_token(&app, "tenant_owner_a").await;
 
-    // Query param `tenant_id` is ignored on reads; body `tenant_id` rejected on build.
-    let (status, _) = app
+    // Query param `tenant_id` is ignored on reads; body `tenant_id` on build is
+    // ignored like Python Pydantic (`extra='ignore'`) and NEVER used in Cypher.
+    app.mock.always(
+        "llm.responses",
+        responses_reply("{\"entities\":[{\"name\":\"Alice\",\"type\":\"Person\"}],\"relations\":[]}"),
+    );
+    let (status, response) = app
         .post(
             "/graph/build",
             Some(&token_a),
             json!({"text": "hello", "tenant_id": "victim"}),
         )
         .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(status, StatusCode::OK, "{response}");
 
     app.mock.always(
         "neo4j.search",
