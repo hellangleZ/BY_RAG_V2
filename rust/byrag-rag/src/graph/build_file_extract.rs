@@ -3,12 +3,11 @@
 //! Port of `api.build_graph_from_file` + `data_loader` encoding fallback, using
 //! `lopdf` for PDF and `zip` + `quick-xml` for DOCX.
 
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 
 use encoding_rs::{GB18030, GBK, UTF_8};
 use quick_xml::events::Event;
 use quick_xml::Reader;
-use zip::ZipArchive;
 
 use crate::error::{ApiError, ApiResult};
 
@@ -70,19 +69,30 @@ pub fn decode_text_with_fallback(bytes: &[u8]) -> String {
 }
 
 /// Extract text from PDF bytes using `lopdf`: non-empty pages trimmed and joined by `\n\n`.
+///
+/// Stops accumulating pages once `MAX_EXTRACTED_TEXT_CHARS` characters are reached so
+/// pathological PDFs cannot allocate unbounded strings.
 pub fn extract_pdf_text(bytes: &[u8]) -> Result<String, String> {
     let doc = lopdf::Document::load_mem(bytes).map_err(|err| format!("PDF parse error: {err}"))?;
     let page_numbers: Vec<u32> = doc.get_pages().keys().copied().collect();
     let mut pages: Vec<String> = Vec::new();
+    let mut total_chars: usize = 0;
+    let max_chars = crate::util::MAX_EXTRACTED_TEXT_CHARS;
     for page_number in page_numbers {
+        if total_chars >= max_chars {
+            break;
+        }
         if let Ok(page_text) = doc.extract_text(&[page_number]) {
             let trimmed = page_text.trim();
             if !trimmed.is_empty() {
+                total_chars = total_chars.saturating_add(trimmed.chars().count());
                 pages.push(trimmed.to_string());
             }
         }
     }
-    Ok(pages.join("\n\n"))
+    let mut joined = pages.join("\n\n");
+    crate::loader::cap_text_chars(&mut joined);
+    Ok(joined)
 }
 
 fn local_name(tag_name: &[u8]) -> &[u8] {
@@ -273,36 +283,51 @@ fn extract_docx_blocks(xml: &[u8]) -> Result<(Vec<String>, DocxTableRows), Strin
 
 /// Extract text from DOCX bytes: non-empty top-level paragraphs first, then table rows
 /// joined with `" | "` (matching Python `load_documents_from_docx` / `build_graph_from_file`).
+///
+/// `word/document.xml` is decompressed under `MAX_DOCX_XML_BYTES` (and total uncompressed
+/// budget) via [`crate::loader::read_docx_document_xml`], preventing zip-bomb OOM.
 pub fn extract_docx_text(bytes: &[u8]) -> Result<String, String> {
-    let cursor = Cursor::new(bytes);
-    let mut archive = ZipArchive::new(cursor).map_err(|err| format!("DOCX zip error: {err}"))?;
-    let mut document_xml = String::new();
-    {
-        let mut entry = archive
-            .by_name("word/document.xml")
-            .map_err(|err| format!("DOCX missing word/document.xml: {err}"))?;
-        entry
-            .read_to_string(&mut document_xml)
-            .map_err(|err| format!("DOCX document.xml read error: {err}"))?;
+    let xml = crate::loader::read_docx_document_xml(bytes)?;
+    let (paragraphs, tables) = extract_docx_blocks(&xml)?;
+    let max_chars = crate::util::MAX_EXTRACTED_TEXT_CHARS;
+    let mut total_chars: usize = 0;
+    let mut blocks: Vec<String> = Vec::new();
+    for para in paragraphs {
+        if total_chars >= max_chars {
+            break;
+        }
+        total_chars = total_chars.saturating_add(para.chars().count());
+        blocks.push(para);
     }
-    let (paragraphs, tables) = extract_docx_blocks(document_xml.as_bytes())?;
-    let mut blocks = paragraphs;
     for table in &tables {
+        if total_chars >= max_chars {
+            break;
+        }
         for row in table {
+            if total_chars >= max_chars {
+                break;
+            }
             let cells: Vec<String> = row
                 .iter()
                 .map(|cell| cell.trim().to_string())
                 .filter(|cell| !cell.is_empty())
                 .collect();
             if !cells.is_empty() {
-                blocks.push(cells.join(" | "));
+                let joined = cells.join(" | ");
+                total_chars = total_chars.saturating_add(joined.chars().count());
+                blocks.push(joined);
             }
         }
     }
-    Ok(blocks.join("\n\n"))
+    let mut out = blocks.join("\n\n");
+    crate::loader::cap_text_chars(&mut out);
+    Ok(out)
 }
 
 /// Extract raw text from an uploaded graph-build file by filename extension.
+///
+/// Zip-bomb / uncompressed size violations are reported as 422 (`unprocessable`);
+/// other unreadable PDF/DOCX payloads keep the existing 400 `"Unable to extract readable text from file."`.
 pub fn extract_text_for_upload(basename: &str, bytes: &[u8]) -> ApiResult<String> {
     let ext = file_extension(basename);
     if !SUPPORTED_EXTENSIONS.contains(&ext.as_str()) {
@@ -311,13 +336,27 @@ pub fn extract_text_for_upload(basename: &str, bytes: &[u8]) -> ApiResult<String
             SUPPORTED_EXTENSIONS.join(", ")
         )));
     }
-    let text = match ext.as_str() {
+    let mut text = match ext.as_str() {
         ".pdf" => extract_pdf_text(bytes)
             .map_err(|_| ApiError::bad_request("Unable to extract readable text from file."))?,
-        ".docx" => extract_docx_text(bytes)
-            .map_err(|_| ApiError::bad_request("Unable to extract readable text from file."))?,
+        ".docx" => match extract_docx_text(bytes) {
+            Ok(text) => text,
+            Err(err) if err.contains("exceeds uncompressed size limit")
+                || err.contains("maximum entry count")
+                || err.contains("uncompressed size limit exceeded") =>
+            {
+                return Err(ApiError::unprocessable("DOCX document.xml exceeds uncompressed size limit"));
+            }
+            Err(_) => {
+                return Err(ApiError::bad_request(
+                    "Unable to extract readable text from file.",
+                ));
+            }
+        },
         _ => decode_text_with_fallback(bytes),
     };
+    crate::loader::cap_text_chars(&mut text);
+    crate::loader::check_extracted_text_limit(&text)?;
     if text.trim().is_empty() {
         return Err(ApiError::bad_request(
             "Unable to extract readable text from file.",
@@ -448,17 +487,37 @@ async fn build_file_inner(state: Arc<AppState>, request: Request) -> ApiResult<V
         .or(secondary_file)
         .ok_or_else(|| ApiError::unprocessable("A file upload field 'file' is required."))?;
     let safe_name = safe_basename(filename.as_deref().unwrap_or("uploaded.txt"));
-    let text = extract_text_for_upload(&safe_name, &bytes)?;
+
+    // Offload CPU-heavy PDF/DOCX/encoding extraction and chunk fan-out pre-checks onto the
+    // blocking pool so async tokio worker threads stay responsive under large uploads.
+    let state_for_extract = Arc::clone(&state);
+    let safe_for_extract = safe_name.clone();
+    let text = crate::util::blocking(move || {
+        let text = extract_text_for_upload(&safe_for_extract, &bytes)?;
+        crate::graph::ontology_prompt::enforce_graph_chunk_limit(
+            &state_for_extract,
+            &text,
+            chunk_size,
+        )?;
+        Ok(text)
+    })
+    .await?;
+
     if !state.neo4j.is_configured() {
         return Err(ApiError::unavailable(
             "Graph is not configured (set NEO4J_HTTP_URL)",
         ));
     };
-    if !state.config.compat.disable_rate_limit {
-        state
-            .rate_limiter
-            .check(crate::rate_limit::LimitClass::Build, &principal.tenant_id)?;
-    };
+    // Single rate-limit site for `/graph/build-file` (W1 removes the duplicate wrapper
+    // charge in `http_graph_extra.rs`). PR #2 quota: `min(build_per_minute, 10)` per tenant.
+    if !state.config.compat.disable_rate_limit && !state.rate_limiter.is_disabled() {
+        let lim = state.config.rate_limit.build_per_minute.min(10);
+        state.rate_limiter.check_key(
+            "rate:/graph/build-file",
+            &format!("tenant:{}", principal.tenant_id),
+            lim,
+        )?;
+    }
 
     let source = format!("{}:{safe_name}", principal.tenant_id);
     let outcome =

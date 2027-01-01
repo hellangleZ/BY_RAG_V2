@@ -408,7 +408,11 @@ pub async fn run_query(state: &AppState, tenant_id: &str, request: &QueryRequest
     };
 
     let mut body = response_body(answer, &prepared, groundedness);
-    if let (Some(key), Some(object)) = (cache_key, body.as_object_mut()) {
+    // Only cache complete answers: a fail-open answer produced while Qdrant or the
+    // embedding service was degraded (`channel_errors` non-empty) is returned to the
+    // caller but must NOT be served from L1/L2 for the full TTL once upstream recovers.
+    let cacheable = prepared.retrieval.channel_errors.is_empty();
+    if let (Some(key), Some(object)) = (cache_key.filter(|_| cacheable), body.as_object_mut()) {
         object.insert(
             "latency_ms".to_string(),
             serde_json::json!(round_ms(started.elapsed().as_secs_f64() * 1000.0)),

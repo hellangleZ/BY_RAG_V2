@@ -24,6 +24,17 @@ const MISSING_TENANT_ARTIFACTS: [(&str, &str); 5] = [
 /// * Present corpus → `Info:` lines with row counts, plus `Warning:` only when
 ///   the lexical FTS index disagrees with the documents table or no chunks exist.
 pub fn consistency_report(state: &AppState, tenant_id: &str) -> (String, Value) {
+    // Keep the synchronous `(String, Value)` signature required by `http_compat.rs`,
+    // while moving SQLite queries and filesystem checks off the tokio worker thread.
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| consistency_report_inner(state, tenant_id))
+        }
+        _ => consistency_report_inner(state, tenant_id),
+    }
+}
+
+fn consistency_report_inner(state: &AppState, tenant_id: &str) -> (String, Value) {
     if let Err(err) = validate_tenant_id(tenant_id) {
         return (
             "Tenant data reported consistency issues.".to_string(),
@@ -146,11 +157,17 @@ pub async fn clear_tenant_corpus(state: &AppState, tenant_id: &str) -> ApiResult
     // Advance the version FIRST so cross-process workers fence before Qdrant delete runs.
     let _ = state.corpus_versions.bump_async(tenant_id).await;
 
-    // Drop pooled SQLite handles before unlinking files so the next reader opens a fresh store.
-    state.corpus.remove(tenant_id);
-
-    let dir_for_removal = tenant_dir.clone();
-    let removed = blocking(move || remove_corpus_artifacts(&dir_for_removal)).await?;
+    // Drop pooled SQLite handles AND run all SQLite/FS teardown on the blocking pool
+    // so dropping the last `Arc<TenantCorpus>` (which closes 5 SQLite connections)
+    // never runs on an async tokio worker thread.
+    let tenant_dir_for_blocking = tenant_dir.clone();
+    let corpus_registry = state.corpus.clone();
+    let tenant_for_blocking = tenant_id.to_string();
+    let removed = blocking(move || {
+        corpus_registry.remove(&tenant_for_blocking);
+        remove_corpus_artifacts(&tenant_dir_for_blocking)
+    })
+    .await?;
 
     // External vector store is cleared on a best-effort, tenant-scoped basis so
     // local data is never left half-cleared by an unavailable Qdrant node.
