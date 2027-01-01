@@ -23,7 +23,6 @@ use crate::ontology::{
     apply_preset_to_tenant, get_preset_ontology, list_ontology_presets, load_tenant_ontology,
     save_tenant_ontology, suggest_ontology_from_text, Ontology,
 };
-use crate::rate_limit::LimitClass;
 use crate::state::AppState;
 use crate::util::{char_len, validate_tenant_id};
 
@@ -123,11 +122,22 @@ fn caller(request: &Request) -> ApiResult<Principal> {
     crate::http::principal_from_extensions(request.extensions())
 }
 
-fn require_build_rate_limit(state: &AppState, tenant_id: &str) -> ApiResult<()> {
+/// Per-tenant rate limit keyed by `tenant:<tenant_id>` (PR #2 `_rate_limit_key` for JWT callers).
+///
+/// Honours `state.rate_limiter.is_disabled()` (covers `set_disabled`, `DISABLE_RATE_LIMIT`)
+/// as well as `config.compat.disable_rate_limit` without `bootstrap_background`.
+fn require_tenant_rate_limit(
+    state: &AppState,
+    tenant_id: &str,
+    scope: &str,
+    limit: u32,
+) -> ApiResult<()> {
     if state.config.compat.disable_rate_limit {
         return Ok(());
     }
-    state.rate_limiter.check(LimitClass::Build, tenant_id)
+    state
+        .rate_limiter
+        .check_key(scope, &format!("tenant:{tenant_id}"), limit)
 }
 
 /// Starlette-style 307 redirect to `location` (preserves HTTP method when followed).
@@ -317,6 +327,7 @@ async fn put_ontology_endpoint(
     let (parts, body) = request.into_parts();
     let value: Value = read_json(&parts.headers, body).await?;
     let ont = Ontology::from_value(&value).map_err(ApiError::unprocessable)?;
+    require_tenant_rate_limit(&state, &principal.tenant_id, "rate:ontology:put", 30)?;
     let saved = save_tenant_ontology(&state, &principal.tenant_id, &ont)?;
     Ok(Json(saved.to_value()))
 }
@@ -353,7 +364,7 @@ async fn suggest_ontology_endpoint(
     State(state): State<Arc<AppState>>,
     request: Request,
 ) -> ApiResult<Json<Value>> {
-    let _principal = caller(&request)?;
+    let principal = caller(&request)?;
     let (parts, body) = request.into_parts();
     let payload: OntologySuggestRequest = read_json(&parts.headers, body).await?;
     let len = char_len(&payload.sample_text);
@@ -362,6 +373,7 @@ async fn suggest_ontology_endpoint(
             "sample_text must be between {MIN_SUGGEST_SAMPLE_CHARS} and {MAX_SUGGEST_SAMPLE_CHARS} characters"
         )));
     }
+    require_tenant_rate_limit(&state, &principal.tenant_id, "rate:ontology:suggest", 10)?;
     let ont =
         suggest_ontology_from_text(&state, &payload.sample_text, &payload.domain_hint).await?;
     Ok(Json(ont.to_value()))
@@ -439,8 +451,14 @@ async fn graph_build_endpoint(
     let (parts, body) = request.into_parts();
     let payload: GraphBuildRequest = read_json(&parts.headers, body).await?;
     let chunk_size = validate_build_text_and_chunk(&payload.text, payload.chunk_size)?;
+    crate::graph::ontology_prompt::enforce_graph_chunk_limit(
+        &state,
+        payload.text.trim(),
+        chunk_size,
+    )?;
+    let build_limit = state.config.rate_limit.build_per_minute.min(10);
+    require_tenant_rate_limit(&state, &principal.tenant_id, "rate:/graph/build", build_limit)?;
     require_neo4j(&state)?;
-    require_build_rate_limit(&state, &principal.tenant_id)?;
     let source_input = payload
         .source
         .as_deref()
@@ -463,6 +481,22 @@ async fn graph_build_file_endpoint(
     State(state): State<Arc<AppState>>,
     request: Request,
 ) -> Response {
+    let is_multipart = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| raw.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("multipart/form-data"));
+    if is_multipart {
+        let limit = state.config.rate_limit.build_per_minute.min(10);
+        let check = caller(&request)
+            .and_then(|principal| {
+                require_tenant_rate_limit(&state, &principal.tenant_id, "rate:/graph/build-file", limit)
+            });
+        if let Err(error) = check {
+            return error.into_response();
+        }
+    }
     crate::graph::build_file_extract::build_graph_from_file_endpoint(state, request).await
 }
 
@@ -504,6 +538,12 @@ async fn delete_graph_document_endpoint(
     request: Request,
 ) -> ApiResult<Json<Value>> {
     let principal = caller(&request)?;
+    require_tenant_rate_limit(
+        &state,
+        &principal.tenant_id,
+        "rate:graph:documents:delete",
+        30,
+    )?;
     Ok(Json(
         govern::delete_source(&state, &principal.tenant_id, &source).await?,
     ))
@@ -514,6 +554,12 @@ async fn delete_graph_document_root_endpoint(
     request: Request,
 ) -> ApiResult<Json<Value>> {
     let principal = caller(&request)?;
+    require_tenant_rate_limit(
+        &state,
+        &principal.tenant_id,
+        "rate:graph:documents:delete",
+        30,
+    )?;
     Ok(Json(
         govern::delete_source(&state, &principal.tenant_id, "").await?,
     ))
@@ -524,6 +570,7 @@ async fn clear_graph_endpoint(
     request: Request,
 ) -> ApiResult<Json<Value>> {
     let principal = caller(&request)?;
+    require_tenant_rate_limit(&state, &principal.tenant_id, "rate:graph:clear", 10)?;
     Ok(Json(
         govern::clear_tenant_graph(&state, &principal.tenant_id).await?,
     ))
@@ -557,6 +604,7 @@ async fn dedup_candidates_endpoint(
         200,
         "max_results",
     )? as usize;
+    require_tenant_rate_limit(&state, &principal.tenant_id, "rate:dedup:candidates", 10)?;
     let tenant_id = &principal.tenant_id;
 
     if !govern::neo4j_available(&state).await {
@@ -638,9 +686,8 @@ async fn dedup_confirm_endpoint(
     let payload: DedupConfirmRequest = read_json(&parts.headers, body).await?;
     validate_confirm_entity(&payload.entity1, "entity1")?;
     validate_confirm_entity(&payload.entity2, "entity2")?;
-    // Per-tenant rate limit keyed by caller JWT tenant (shared Build bucket, honoring
-    // DISABLE_RATE_LIMIT just like `/graph/build`); checked AFTER input validation.
-    require_build_rate_limit(&state, &principal.tenant_id)?;
+    // PR #2 `20/minute` per-tenant limit (checked AFTER input validation).
+    require_tenant_rate_limit(&state, &principal.tenant_id, "rate:dedup:confirm", 20)?;
     Ok(Json(
         dedup::confirm_duplicate(&state, &payload.entity1, &payload.entity2).await,
     ))
@@ -672,6 +719,7 @@ async fn dedup_merge_endpoint(
         &payload.merged_name,
         payload.new_name.as_deref(),
     )?;
+    require_tenant_rate_limit(&state, &principal.tenant_id, "rate:dedup:merge", 20)?;
     require_neo4j(&state)?;
     let value = crate::graph::merge::merge_entities(
         &state,
@@ -698,6 +746,7 @@ async fn migrate_legacy_endpoint(
     let principal = caller(&request)?;
     let (parts, body) = request.into_parts();
     let payload: LegacyMigrateRequest = read_json(&parts.headers, body).await?;
+    require_tenant_rate_limit(&state, &principal.tenant_id, "rate:migrate:legacy", 5)?;
     let value =
         migrate::migrate_legacy_graphiti_data(&state, &principal.tenant_id, &payload.from_group_id)
             .await?;

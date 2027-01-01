@@ -25,10 +25,133 @@ use crate::util::validate_tenant_id;
 pub const MAX_ONTOLOGY_BUILD_TEXT_CHARS: usize = 200_000;
 /// Hard cap on chunk count for a single build (a 200k-char input with chunk_size 100 stays below this).
 pub const MAX_ONTOLOGY_BUILD_CHUNKS: usize = 2_500;
+/// Overlap characters used by Python `GraphBuilder` and `enforce_graph_chunk_limit`.
+pub const GRAPH_CHUNK_OVERLAP: usize = 200;
 /// Per-chunk warnings cap (Python `extraction.warnings[:10]`).
 pub const PER_CHUNK_WARNING_LIMIT: usize = 10;
 /// Total warnings cap per build (Python `result.ontology_warnings[:50]`).
 pub const TOTAL_WARNING_LIMIT: usize = 50;
+
+const SENTENCE_SEPARATORS: [&str; 8] =
+    ["\n\n", "。", "！", "？", "\n", ". ", "! ", "? "];
+
+/// Mirror of Python `_SECTION_BOUNDARY_RE` (`\n(?=\s*(?:...))`), matching without lookahead.
+/// Python `re` `\s` additionally includes U+001C..=U+001F (Rust regex `\s` omits them).
+fn section_boundary_re() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)^[\s\x{1C}-\x{1F}]*(?:#{1,6}[\s\x{1C}-\x{1F}]+|第[一二三四五六七八九十百千0-9]+[章节条款回]|Chapter[\s\x{1C}-\x{1F}]+\d+|Section[\s\x{1C}-\x{1F}]+\d+)")
+            .expect("valid section heading regex")
+    })
+}
+
+fn is_py_whitespace(ch: char) -> bool {
+    ch.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&ch)
+}
+
+fn py_strip(text: &str) -> &str {
+    text.trim_matches(is_py_whitespace)
+}
+
+/// Split `text` like `data_loader.chunk_text` with an explicit `overlap` (mirrors Python).
+///
+/// Differs from `crate::chunking::chunk_text` (default overlap `min(size/10, 200)`) because
+/// Python `GraphBuilder` and PR #2 `enforce_graph_chunk_limit` pass `overlap=200`
+/// (clamped to `0..=chunk_size/2`) for both counting and extraction.
+pub fn chunk_text_with_overlap(text: &str, chunk_size: usize, overlap: usize) -> Vec<String> {
+    if chunk_size == 0 || py_strip(text).is_empty() {
+        return Vec::new();
+    }
+    if text.chars().count() <= chunk_size {
+        return vec![py_strip(text).to_string()];
+    }
+    let overlap = overlap.min(chunk_size / 2);
+    let char_indices: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
+    let char_to_byte =
+        |chars: usize| -> usize { char_indices.get(chars).copied().unwrap_or(text.len()) };
+    let char_len = char_indices.len();
+    let re = section_boundary_re();
+
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while start < char_len {
+        let mut end = (start + chunk_size).min(char_len);
+        if end < char_len {
+            let window_start = char_to_byte(start);
+            let window_end = char_to_byte(end);
+            let window = &text[window_start..window_end];
+            let half = chunk_size / 2;
+            let mut snapped = false;
+
+            for (index, _) in window.match_indices('\n').rev() {
+                let pos_chars = char_indices.partition_point(|offset| *offset < window_start + index);
+                if pos_chars <= start + half {
+                    continue;
+                }
+                if re.is_match(&window[index + 1..]) {
+                    end = pos_chars;
+                    snapped = true;
+                    break;
+                }
+            }
+
+            if !snapped {
+                for separator in SENTENCE_SEPARATORS {
+                    if let Some(position) = window.rfind(separator) {
+                        let position_chars = char_indices
+                            .partition_point(|offset| *offset < window_start + position);
+                        if position_chars > start + half {
+                            end = position_chars + separator.chars().count();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let chunk = py_strip(&text[char_to_byte(start)..char_to_byte(end)]);
+        if !chunk.is_empty() {
+            chunks.push(chunk.to_string());
+        }
+        if end >= char_len {
+            break;
+        }
+        let next = end.saturating_sub(overlap);
+        start = if next > start { next } else { end };
+    }
+    chunks
+}
+
+/// Effective graph fan-out chunk cap: `min(GRAPH_BUILD_MAX_CHUNKS, MAX_GRAPH_CHUNKS)` clamped to `1..=2500`.
+pub fn effective_graph_chunk_limit(state: &AppState) -> usize {
+    state
+        .config
+        .graph
+        .build_max_chunks
+        .min(state.config.graph.max_graph_chunks)
+        .clamp(1, MAX_ONTOLOGY_BUILD_CHUNKS)
+}
+
+/// Exact count of chunks Python `GraphBuilder` yields (`overlap=200`).
+pub fn count_graph_chunks(text: &str, chunk_size: usize) -> usize {
+    chunk_text_with_overlap(text, chunk_size, GRAPH_CHUNK_OVERLAP).len()
+}
+
+/// Enforce `enforce_graph_chunk_limit` before any LLM or Neo4j work (returns 422 on overrun).
+pub fn enforce_graph_chunk_limit(
+    state: &AppState,
+    text: &str,
+    chunk_size: usize,
+) -> ApiResult<usize> {
+    let effective_limit = effective_graph_chunk_limit(state);
+    let count = count_graph_chunks(text, chunk_size);
+    if count > effective_limit {
+        return Err(ApiError::unprocessable(format!(
+            "Graph build would create {count} chunks, exceeding the limit of {effective_limit}. Use a larger chunk_size or shorter text."
+        )));
+    }
+    Ok(count)
+}
 
 /// Result of an ontology-guided graph build (wire keys match Python `GraphBuildResponse`).
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -263,6 +386,8 @@ pub async fn build_ontology_graph(
     } else {
         chunk_size
     };
+    // PR #2 fan-out cap: enforce before any Neo4j/LLM work (mirrors enforce_graph_chunk_cap).
+    enforce_graph_chunk_limit(state, text, chunk_size)?;
     if !state.neo4j.is_configured() {
         return Err(ApiError::unavailable(
             "Graph is not configured (set NEO4J_HTTP_URL)",
@@ -275,7 +400,7 @@ pub async fn build_ontology_graph(
     }
 
     let ontology = load_tenant_ontology(state, tenant_id);
-    let chunks = crate::chunking::chunk_text(text, chunk_size);
+    let chunks = chunk_text_with_overlap(text, chunk_size, GRAPH_CHUNK_OVERLAP);
     if chunks.is_empty() {
         return Ok(OntologyGraphBuildOutcome {
             status: "success".to_string(),
@@ -290,17 +415,6 @@ pub async fn build_ontology_graph(
             ontology_warnings: Vec::new(),
             errors: Vec::new(),
         });
-    }
-    let max_chunks = state
-        .config
-        .graph
-        .build_max_chunks
-        .clamp(1, MAX_ONTOLOGY_BUILD_CHUNKS);
-    if chunks.len() > max_chunks {
-        return Err(ApiError::unprocessable(format!(
-            "text would be split into {} chunks, exceeding the limit of {max_chunks} (GRAPH_BUILD_MAX_CHUNKS); use a larger chunk_size or shorter text",
-            chunks.len()
-        )));
     }
 
     let options = CompletionOptions {
@@ -510,5 +624,26 @@ mod tests {
         assert_eq!(value["ontology_name"], "general");
         assert_eq!(value["ontology_version"], "2.0");
         assert_eq!(value.as_object().unwrap().len(), 11);
+    }
+
+    #[test]
+    fn graph_chunk_count_uses_overlap_200_and_clamps_overlap_to_half() {
+        assert_eq!(
+            count_graph_chunks(&"word ".repeat(20_000), 100),
+            1999,
+            "100k chars at size 100 overlap 50 yields 1999 chunks (Python reference)"
+        );
+        assert_eq!(
+            count_graph_chunks(&"a".repeat(200_000), 4000),
+            53,
+            "200k chars at size 4000 overlap 200 yields 53 chunks"
+        );
+        // overlap=200 is clamped to chunk_size // 2 = 50 for chunk_size=100.
+        let text = "x".repeat(500);
+        assert_eq!(
+            chunk_text_with_overlap(&text, 100, 200).len(),
+            chunk_text_with_overlap(&text, 100, 50).len()
+        );
+        assert!(chunk_text_with_overlap("   \n\t ", 100, 200).is_empty());
     }
 }
