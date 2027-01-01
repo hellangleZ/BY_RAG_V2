@@ -544,10 +544,16 @@ impl<'a> GraphService<'a> {
         // Neo4j `shortestPath` throws when start and end nodes are identical;
         // a path from an entity to itself is the 0-hop path (found iff entity exists).
         if from == to {
-            let rows = self.search(tenant_id, from, 50).await?;
+            // Exact lookup by canonical name (never fuzzy substring search).
+            let cypher = format!("MATCH (e:Entity {{tenant_id: $tenant_id, name: $exact_name}}) RETURN {ENTITY_RETURN} LIMIT 1");
+            let rows = self
+                .client
+                .query_for_tenant(tenant_id, &cypher, json!({ "exact_name": from }))
+                .await?;
             return Ok(rows
-                .into_iter()
-                .find(|entity| entity.name == from)
+                .iter()
+                .filter_map(entity_from_row)
+                .next()
                 .map(|entity| Path {
                     nodes: vec![entity],
                     relations: Vec::new(),
