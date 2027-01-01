@@ -21,10 +21,8 @@ pub const NO_RESULTS_ANSWER: &str = "No relevant documents found for your query.
 
 /// `POST /api/query` body.
 ///
-/// Unknown fields are rejected (`deny_unknown_fields`): the embedding endpoint
-/// and other retrieval parameters are server-side configuration only.
+/// Extra fields are ignored (Python Pydantic default); tenant scope always comes from JWT, never body.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct QueryRequest {
     /// The question, 1–4000 characters, not blank.
     pub question: String,
@@ -489,9 +487,9 @@ mod tests {
         let with_vp = r#"{"question":"q","vectorizer_params":{"query_prefix":"Query: "}}"#;
         let parsed_vp: QueryRequest = serde_json::from_str(with_vp).unwrap();
         assert!(parsed_vp.vectorizer_params.is_some(), "Python accepts vectorizer_params");
-        let body = r#"{"question":"q","unexpected_param":1}"#;
-        let error = serde_json::from_str::<QueryRequest>(body).unwrap_err();
-        assert!(error.to_string().contains("unexpected_param"), "{error}");
+        let extra = r#"{"question":"q","unexpected_param":1,"tenant_id":"spoof"}"#;
+        let parsed_extra: QueryRequest = serde_json::from_str(extra).unwrap();
+        assert_eq!(parsed_extra.question, "q", "extra fields are ignored like Python Pydantic");
 
         let ok = r#"{"question":"q","use_bm25":true,"top_k":3}"#;
         let parsed: QueryRequest = serde_json::from_str(ok).unwrap();

@@ -541,11 +541,16 @@ async fn jwt_edge_cases_rejected_like_python() {
     let (user, _) = app.register("alice").await;
     let tid = user["tenant_id"].as_str().unwrap();
 
+    // Python `get_current_user` ignores `tenant_id` claim and uses DB row's tenant_id.
+    let ignored_claim = sign("mock-signing-secret", &json!({"sub": "alice", "tenant_id": "0123456789abcdef0123456789abcdef", "exp": 4_102_444_800u64}));
+    let (st_ok, _, body_ok) = raw_request(&app.router, "GET", "/api/me", None, Vec::new(), Some(&ignored_claim)).await;
+    assert_eq!(st_ok, StatusCode::OK, "tenant_id claim mismatch must be ignored like Python: {}", String::from_utf8_lossy(&body_ok));
+    assert!(String::from_utf8_lossy(&body_ok).contains(tid), "DB tenant_id must win: {}", String::from_utf8_lossy(&body_ok));
+
     for bad_claims in [
         json!({"tenant_id": tid, "exp": 4_102_444_800u64}), // missing sub
         json!({"sub": "", "exp": 4_102_444_800u64}),        // empty sub
         json!({"sub": "ghost-user", "exp": 4_102_444_800u64}), // unknown user
-        json!({"sub": "alice", "tenant_id": "0123456789abcdef0123456789abcdef", "exp": 4_102_444_800u64}), // forged tenant
         json!({"sub": "alice", "exp": 1_000_000_000u64}), // expired
     ] {
         let token = sign("mock-signing-secret", &bad_claims);

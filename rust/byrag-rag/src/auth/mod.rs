@@ -337,9 +337,9 @@ impl AuthStore {
     /// Decode and verify a token, then confirm the user still exists and is active.
     ///
     /// Matches Python `get_current_user`: only `sub` is required in claims;
-    /// `exp` is validated when present (PyJWT default allows tokens without
-    /// `exp`), `tenant_id` falls back to the database row, and an explicitly
-    /// presented `tenant_id` must match the user's database tenant.
+    /// `exp` is validated when present (PyJWT default allows tokens without `exp`);
+    /// `tenant_id` always comes from the database row (a `tenant_id` claim in the
+    /// token is ignored, matching Python `get_current_user`).
     pub fn authenticate(&self, token: &str) -> ApiResult<Principal> {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.validate_exp = true;
@@ -368,11 +368,9 @@ impl AuthStore {
         if !user.is_active {
             return Err(ApiError::forbidden("Inactive user"));
         }
-        if let Some(claim_tenant) = claims.tenant_id {
-            if claim_tenant != user.tenant_id {
-                return Err(ApiError::unauthorized("Could not validate credentials"));
-            }
-        }
+        // Python `get_current_user` (`auth.py`) resolves `tenant_id` from the DB row
+        // looked up by `sub`; any `tenant_id` in the signed JWT payload is ignored
+        // (it cannot change which tenant the caller belongs to).
         Ok(Principal {
             username: user.username,
             tenant_id: user.tenant_id,

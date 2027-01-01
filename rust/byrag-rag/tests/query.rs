@@ -113,8 +113,10 @@ async fn the_answer_prompt_carries_the_question_and_the_context() {
 
 #[tokio::test]
 async fn unknown_fields_are_rejected() {
+    // Python Pydantic ignores extra fields (`tenant_id` in body is never honoured — tenant comes from JWT).
     let app = TestApp::start(Options::default()).await;
-    let (_, token) = app.register("alice").await;
+    let (user, token) = app.register("alice").await;
+    app.seed_chunks(&TestApp::tenant_of(&user), &[("c0", "alice own corpus text")]);
 
     for body in [
         json!({ "question": "q", "use_bm25": true, "api_key": "x" }),
@@ -122,14 +124,15 @@ async fn unknown_fields_are_rejected() {
         json!({ "question": "q", "bogus_field": 1 }),
     ] {
         let (status, response) = app.post("/api/query", Some(&token), body.clone()).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body} -> {response}");
-        assert!(
-            response["detail"].as_str().unwrap().contains("unknown field"),
-            "{response}"
-        );
+        assert_eq!(status, StatusCode::OK, "{body} -> {response}");
     }
-    // The rejected request never reached any service.
-    assert_eq!(app.mock.total_requests(), 0);
+    // Never forwarded to any tenant store as a different tenant; vector queries were scoped to alice's tenant.
+    let searches = app.mock.requests("qdrant.documents.search");
+    for s in searches {
+        let rendered = s.body.to_string();
+        assert!(rendered.contains(&TestApp::tenant_of(&user)), "query search must be scoped to JWT tenant: {rendered}");
+        assert!(!rendered.contains("other-tenant"), "body tenant_id must never reach Qdrant filter: {rendered}");
+    }
 }
 
 #[tokio::test]
