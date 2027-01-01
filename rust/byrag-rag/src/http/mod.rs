@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, Query, Request, State};
+use axum::extract::{Query, Request, State};
 use axum::http::{header, HeaderMap};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -25,17 +25,9 @@ use crate::stream;
 
 /// Largest JSON body accepted on the ordinary routes.
 pub(crate) const MAX_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
-/// Largest multipart upload accepted by `/api/build`.
-pub(crate) const MAX_UPLOAD_BODY_BYTES: usize = 64 * 1024 * 1024;
-
 /// The request extension carrying the authenticated caller.
 #[derive(Clone, Debug)]
 struct Caller(Principal);
-
-/// Request bodies with the standard JSON limit.
-fn json_body_limit() -> DefaultBodyLimit {
-    DefaultBodyLimit::max(MAX_JSON_BODY_BYTES)
-}
 
 /// Resolve the caller principal from request extensions.
 pub fn principal_from_extensions(extensions: &axum::http::Extensions) -> ApiResult<Principal> {
@@ -49,9 +41,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/query", post(query))
         .route("/api/query/stream", post(query_stream))
         .route("/api/build", post(crate::ingest_pipeline::build_endpoint))
-        .route("/api/build/upload", post(crate::ingest_pipeline::build_endpoint).layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES)))
-        .route("/api/build-url", post(crate::url_fetch::build_url_endpoint).layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES)))
-        .route("/api/jobs/build", post(crate::jobs::submit_build_endpoint).layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES)))
+        .route("/api/build/upload", post(crate::ingest_pipeline::build_endpoint))
+        .route("/api/build-url", post(crate::url_fetch::build_url_endpoint))
+        .route("/api/jobs/build", post(crate::jobs::submit_build_endpoint))
         .route("/api/jobs/graph-build", post(crate::jobs::submit_graph_build_endpoint))
         .route("/api/jobs", get(crate::jobs::list_jobs_endpoint))
         .route("/api/jobs/{job_id}", get(crate::jobs::get_job_endpoint))
@@ -59,7 +51,6 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/questions", get(questions))
         .merge(crate::http_graph_extra::graph_routes(&state))
         .merge(crate::http_compat::protected_compat_routes(&state))
-        .layer(json_body_limit())
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     Router::new()
