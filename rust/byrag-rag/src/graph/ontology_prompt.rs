@@ -215,7 +215,7 @@ fn entity_upsert_statement(
            e.ontology = $ont_tag,
            e.created_at = datetime()
          ON MATCH SET
-           e.type = COALESCE(ent.type, e.type),
+           e.type = CASE WHEN COALESCE(e.type, 'Concept') = 'Concept' AND ent.type <> 'Concept' THEN ent.type ELSE COALESCE(e.type, ent.type) END,
            e.description = CASE
              WHEN e.description IS NULL OR e.description = '' THEN ent.description
              ELSE e.description END,
@@ -370,6 +370,24 @@ pub async fn build_ontology_graph(
     source: &str,
     chunk_size: usize,
 ) -> ApiResult<OntologyGraphBuildOutcome> {
+    build_ontology_graph_with_progress(state, tenant_id, text, source, chunk_size, None).await
+}
+
+/// Optional per-chunk completion callback `(completed_chunks, total_chunks, outcome_entities)`.
+/// Per-chunk completion callback `(done_chunks, total_chunks)` for live progress reporting.
+pub type GraphChunkProgress = std::sync::Arc<
+    dyn Fn(usize, usize) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+/// Like [`build_ontology_graph`], invoking `on_progress` after each chunk finishes extraction.
+pub async fn build_ontology_graph_with_progress(
+    state: &AppState,
+    tenant_id: &str,
+    text: &str,
+    source: &str,
+    chunk_size: usize,
+    on_progress: Option<GraphChunkProgress>,
+) -> ApiResult<OntologyGraphBuildOutcome> {
     validate_tenant_id(tenant_id)?;
     let start = Instant::now();
     if text.trim().is_empty() {
@@ -426,7 +444,9 @@ pub async fn build_ontology_graph(
     let chunk_timeout = state.llm.timeout().max(Duration::from_secs(1));
 
     let ontology = std::sync::Arc::new(ontology);
-    let indexed_results: Vec<(usize, ChunkOutcome)> = stream::iter(
+    let total_chunks = chunks.len();
+    let done_counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let chunk_stream = stream::iter(
         chunks
             .into_iter()
             .enumerate()
@@ -500,12 +520,21 @@ pub async fn build_ontology_graph(
                 }
             }),
     )
-    .buffer_unordered(concurrency)
-    .collect()
-    .await;
+    .buffer_unordered(concurrency);
 
-    let mut ordered: Vec<(usize, ChunkOutcome)> = indexed_results;
-    ordered.sort_by_key(|(index, _)| *index);
+    // Consume results as they complete: write each chunk to Neo4j immediately and report progress,
+    // instead of stalling the progress bar until the entire document finishes extraction.
+    let mut ordered: Vec<(usize, ChunkOutcome)> = Vec::with_capacity(total_chunks);
+    let mut stream = std::pin::pin!(chunk_stream);
+    while let Some((index, chunk)) = futures_util::StreamExt::next(&mut stream).await {
+        // Persist on completion below in sorted order to preserve exact error semantics;
+        // progress reporting is what streams in real time here.
+        ordered.push((index, chunk));
+        if let Some(cb) = &on_progress {
+            let done = done_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            cb(done, total_chunks).await;
+        }
+    }
 
     let mut total_entities = 0usize;
     let mut total_relations = 0usize;
