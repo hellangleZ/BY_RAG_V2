@@ -324,7 +324,11 @@ async fn write_validation_per_tier() {
             "subject/relation/obj",
         ),
         (
-            json!({"tier": "semantic", "content": "x", "scope": "global"}),
+            json!({"tier": "semantic", "content": "x", "scope": "bad\nscope"}),
+            "scope",
+        ),
+        (
+            json!({"tier": "semantic", "content": "x", "scope": "x".repeat(200)}),
             "scope",
         ),
         (
@@ -2242,4 +2246,70 @@ async fn simple_mode_runs_fts_only_without_any_vector_configuration() {
     assert_eq!(health["checks"]["store"], true);
     assert_eq!(health["checks"]["retrieve"], true);
     assert_eq!(health["degraded"], false);
+}
+
+#[tokio::test]
+async fn scope_accepts_open_labels_including_distill_conversation_and_orchestration() {
+    let harness = harness();
+    // Exact payload shape written by AMF amf-distill-worker for STM summaries:
+    // scope = "conversation" (Python FileFirstWriteRequest.scope is plain `str`).
+    let stm = harness
+        .write(scope(json!({
+            "tier": "stm",
+            "scope": "conversation",
+            "conversation_id": "conv_distill_1",
+            "actor_user_id": "alice",
+            "content": "STM distilled checkpoint: team chose microservices architecture"
+        })))
+        .await;
+    assert_eq!(stm["path"], "stm/alice/conv_distill_1.md");
+
+    let orch = harness
+        .write(scope(json!({
+            "tier": "semantic",
+            "scope": "orchestration",
+            "content": "orchestration_plan_tagged: parallel worker delegation rules"
+        })))
+        .await;
+    assert!(orch["entry_id"].is_string());
+
+    // Stored and searchable with exact scope tag round-trip
+    let read = harness
+        .post(
+            "/v1/memory/read",
+            Some(KEY),
+            scope(json!({"tier": "stm", "conversation_id": "conv_distill_1", "actor_user_id": "alice", "scopes": ["conversation"]})),
+        )
+        .await;
+    assert_eq!(read.0, StatusCode::OK, "{read:?}");
+
+    let hits = harness
+        .search(scope(json!({"query": "distilled checkpoint microservices", "scopes": ["conversation"], "actor_user_id": "alice"})))
+        .await;
+    assert_eq!(hits.len(), 1, "scope=conversation filter must find the STM entry: {hits:?}");
+    assert_eq!(hits[0]["scope"], "conversation");
+    assert_eq!(hits[0]["tier"], "stm");
+
+    let orch_hits = harness
+        .search(scope(json!({"query": "orchestration_plan_tagged", "scopes": ["orchestration"]})))
+        .await;
+    assert_eq!(orch_hits.len(), 1, "{orch_hits:?}");
+    assert_eq!(orch_hits[0]["scope"], "orchestration");
+
+    // Filtering by another scope must not leak the entry
+    let wrong_scope = harness
+        .search(scope(json!({"query": "orchestration_plan_tagged", "scopes": ["project"]})))
+        .await;
+    assert_eq!(wrong_scope.len(), 0);
+
+    // Default omitted scope still becomes "project" and equals Scope::Project on wire
+    let def = harness
+        .write(scope(json!({"tier": "semantic", "content": "default_scope_probe"})))
+        .await;
+    assert!(def["entry_id"].is_string());
+    let def_hits = harness
+        .search(scope(json!({"query": "default_scope_probe", "scopes": ["project"]})))
+        .await;
+    assert_eq!(def_hits.len(), 1);
+    assert_eq!(def_hits[0]["scope"], "project");
 }

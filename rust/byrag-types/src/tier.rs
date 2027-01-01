@@ -98,17 +98,98 @@ wire_enum! {
     }
 }
 
-wire_enum! {
-    /// Visibility scope recorded on every entry. Defaults to `project`.
-    #[derive(Default)]
-    Scope {
-        /// Personal scope.
-        User => "user",
-        /// Project scope (default).
-        #[default]
-        Project => "project",
-        /// Workspace scope.
-        Workspace => "workspace",
+/// Visibility/organizational scope label recorded on every entry.
+///
+/// Like the original Python `FileFirstWriteRequest` (`scope: str`), the wire value
+/// is an open string label, not a closed enum: AMF uses `"user"`, `"project"` and
+/// `"workspace"` as the common scopes and also writes labels such as
+/// `"conversation"` (distilled STM) or `"orchestration"` (multi-agent scopes).
+/// Well-known labels (`user`, `project`, `workspace`) normalize to their canonical
+/// lowercase wire form and compare equal to [`Scope::User`], [`Scope::Project`],
+/// [`Scope::Workspace`]; any other non-blank label is preserved verbatim.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Scope(std::borrow::Cow<'static, str>);
+
+impl Scope {
+    /// Personal scope label (`"user"`).
+    #[allow(non_upper_case_globals)]
+    pub const User: Self = Self(std::borrow::Cow::Borrowed("user"));
+    /// Project scope label (`"project"`, the default).
+    #[allow(non_upper_case_globals)]
+    pub const Project: Self = Self(std::borrow::Cow::Borrowed("project"));
+    /// Workspace scope label (`"workspace"`).
+    #[allow(non_upper_case_globals)]
+    pub const Workspace: Self = Self(std::borrow::Cow::Borrowed("workspace"));
+
+    /// Maximum accepted scope label length (characters).
+    pub const MAX_LEN: usize = 128;
+
+    /// Canonical wire string for this scope label.
+    pub fn as_str(&self) -> &str {
+        self.0.as_ref()
+    }
+
+    /// Validate and construct a [`Scope`] from a wire label.
+    pub fn parse_label(raw: &str) -> Result<Self, ParseEnumError> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("user") {
+            return Ok(Self::User);
+        }
+        if trimmed.eq_ignore_ascii_case("project") {
+            return Ok(Self::Project);
+        }
+        if trimmed.eq_ignore_ascii_case("workspace") {
+            return Ok(Self::Workspace);
+        }
+        if trimmed.is_empty()
+            || trimmed.chars().count() > Self::MAX_LEN
+            || trimmed.chars().any(|c| c.is_control())
+        {
+            return Err(ParseEnumError {
+                kind: "Scope",
+                value: raw.to_string(),
+            });
+        }
+        Ok(Self(std::borrow::Cow::Owned(trimmed.to_string())))
+    }
+}
+
+impl Default for Scope {
+    fn default() -> Self {
+        Self::Project
+    }
+}
+
+impl fmt::Display for Scope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for Scope {
+    type Err = ParseEnumError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse_label(value)
+    }
+}
+
+impl From<&str> for Scope {
+    fn from(value: &str) -> Self {
+        Self::parse_label(value).unwrap_or_else(|_| Self(std::borrow::Cow::Owned(value.trim().to_string())))
+    }
+}
+
+impl Serialize for Scope {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Scope {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
     }
 }
 
@@ -187,5 +268,18 @@ mod tests {
     fn parsing_is_case_insensitive_and_trimmed() {
         assert_eq!(" STM ".parse::<Tier>().unwrap(), Tier::Stm);
         assert_eq!("Project".parse::<Scope>().unwrap(), Scope::Project);
+    }
+
+    #[test]
+    fn scope_accepts_open_labels_like_python_and_normalizes_known_ones() {
+        assert_eq!("conversation".parse::<Scope>().unwrap().as_str(), "conversation");
+        assert_eq!("orchestration".parse::<Scope>().unwrap(), Scope::from("orchestration"));
+        assert_eq!("USER".parse::<Scope>().unwrap(), Scope::User);
+        assert_eq!(serde_json::to_string(&Scope::from("conversation")).unwrap(), "\"conversation\"");
+        assert_eq!(serde_json::from_str::<Scope>("\"conversation\"").unwrap().as_str(), "conversation");
+        assert!("".parse::<Scope>().is_err());
+        assert!("   ".parse::<Scope>().is_err());
+        assert!("bad\nlabel".parse::<Scope>().is_err());
+        assert!("x".repeat(129).parse::<Scope>().is_err());
     }
 }

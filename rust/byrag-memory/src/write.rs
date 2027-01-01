@@ -5,7 +5,7 @@
 
 use byrag_types::{
     coerce_state_object, fold_write_metadata, paths, utc_date, ApiError, ApiResult, MemoryKind,
-    Metadata, Scope, Tier, WriteRequest, WRITE_SCOPES,
+    Metadata, Scope, Tier, WriteRequest,
 };
 use serde_json::Value;
 
@@ -100,13 +100,8 @@ fn parse_scope(raw: Option<&str>) -> ApiResult<Scope> {
     let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(Scope::Project);
     };
-    let scope: Scope = raw
-        .parse()
-        .map_err(|_| ApiError::unprocessable(format!("Unsupported scope: {raw}")))?;
-    if !WRITE_SCOPES.contains(&scope) {
-        return Err(ApiError::unprocessable(format!("Unsupported scope: {raw}")));
-    }
-    Ok(scope)
+    raw.parse::<Scope>()
+        .map_err(|_| ApiError::unprocessable(format!("Unsupported scope: {raw}")))
 }
 
 fn validate_target(tier: Tier, target: Option<&str>) -> ApiResult<()> {
@@ -458,11 +453,25 @@ mod tests {
                 .code,
             422
         );
+        // Like Python `scope: str`, non-standard labels are accepted; invalid labels are 422.
         assert_eq!(
             plan_write(
                 &request(
                     "semantic",
                     &[("content", json!("x")), ("scope", json!("global"))]
+                ),
+                &alice()
+            )
+            .unwrap()
+            .scope
+            .as_str(),
+            "global"
+        );
+        assert_eq!(
+            plan_write(
+                &request(
+                    "semantic",
+                    &[("content", json!("x")), ("scope", json!("bad\nlabel"))]
                 ),
                 &alice()
             )

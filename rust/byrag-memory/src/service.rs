@@ -102,7 +102,7 @@ impl MemoryService {
         // text an index rebuild would re-embed.
         let indexed = IndexedEntry {
             tier: plan.tier,
-            scope: plan.scope,
+            scope: plan.scope.clone(),
             memory_kind: plan.memory_kind(),
             owner: plan.owner.clone(),
             content: plan.content.clone(),
@@ -440,7 +440,7 @@ impl MemoryService {
             path: response.path.clone(),
             line: response.line_start,
             tier: indexed.tier,
-            scope: indexed.scope,
+            scope: indexed.scope.clone(),
             memory_kind: indexed.memory_kind,
             owner_user_id: indexed.owner.clone(),
             created_at: response.created_at.clone(),

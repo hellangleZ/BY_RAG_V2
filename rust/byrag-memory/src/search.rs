@@ -52,7 +52,7 @@ pub fn parse_search(request: &SearchRequest, actor: &Actor) -> ApiResult<SearchP
         top_k,
         filters: SearchFilters {
             tiers: parse_tiers(request.tiers.as_deref())?,
-            scopes: parse_enum_list(request.scopes.as_deref(), "scopes")?,
+            scopes: normalize_scopes(request.scopes.as_deref())?,
             memory_kinds: parse_enum_list(request.memory_kinds.as_deref(), "memory_kinds")?,
             path_prefixes: normalize_path_prefixes(request.path_prefixes.as_deref())?,
             viewer: Some(actor.viewer()),
@@ -354,7 +354,29 @@ fn build_snippet(row: &IndexRow, query: &str, snippet_chars: usize) -> String {
 
 /// Parse a scope filter list (empty entries dropped, unknown values rejected).
 pub fn normalize_scopes(raw: Option<&[String]>) -> ApiResult<Option<Vec<Scope>>> {
-    parse_enum_list(raw, "scopes")
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let mut parsed = Vec::with_capacity(raw.len());
+    for value in raw {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match trimmed.parse::<Scope>() {
+            Ok(item) => {
+                if !parsed.contains(&item) {
+                    parsed.push(item);
+                }
+            }
+            Err(_) => {
+                return Err(ApiError::unprocessable(format!(
+                    "Unsupported value in scopes: {trimmed}"
+                )))
+            }
+        }
+    }
+    Ok((!parsed.is_empty()).then_some(parsed))
 }
 
 /// Convenience: the fixed filter set used by `read` on the `graph` tier.
@@ -474,6 +496,8 @@ mod tests {
         assert_eq!(parse_search(&req, &actor("a")).unwrap_err().code, 422);
         req.tiers = None;
         req.scopes = Some(vec!["global".into()]);
+        assert!(parse_search(&req, &actor("a")).is_ok());
+        req.scopes = Some(vec!["bad\nscope".into()]);
         assert_eq!(parse_search(&req, &actor("a")).unwrap_err().code, 422);
         req.scopes = None;
         req.memory_kinds = Some(vec!["x".into()]);
