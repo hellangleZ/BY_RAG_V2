@@ -69,6 +69,9 @@ pub struct Metrics {
     pub graph_context_total: AtomicU64,
     /// Requests rejected by the rate limiter.
     pub rate_limited_total: AtomicU64,
+    /// Completed HTTP requests observed for duration histogram (microseconds sum).
+    pub request_duration_count: AtomicU64,
+    pub request_duration_sum_us: AtomicU64,
 }
 
 impl Metrics {
@@ -133,6 +136,17 @@ impl Metrics {
             "decision_failures_total": value(&self.decision_failures_total),
             "graph_context_total": value(&self.graph_context_total),
             "rate_limited_total": value(&self.rate_limited_total),
+            "rag_request_total": {"type": "counter", "value": value(&self.requests_total)},
+            "rag_request_errors_total": {"type": "counter", "value": value(&self.request_errors_total)},
+            "rag_active_requests": {"type": "gauge", "value": value(&self.active_requests)},
+            "rag_request_duration_seconds": {
+                "type": "histogram",
+                "count": value(&self.request_duration_count),
+                "sum": (value(&self.request_duration_sum_us) as f64) / 1_000_000.0,
+                "mean": if value(&self.request_duration_count) > 0 {
+                    (value(&self.request_duration_sum_us) as f64) / 1_000_000.0 / value(&self.request_duration_count) as f64
+                } else { 0.0 },
+            },
         })
     }
 }

@@ -28,6 +28,75 @@ pub fn public_compat_routes(_state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/static/{*path}", get(crate::static_web::serve_static))
         .route("/api/auth/register", post(register_handler))
         .route("/api/auth/token", post(token_handler))
+        .route("/docs", get(docs_page))
+        .route("/openapi.json", get(openapi_json))
+}
+
+/// Offline-capable API documentation page linked from the Web Console (`/docs`).
+async fn docs_page() -> impl IntoResponse {
+    let html = r##"<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>BY_RAG_V2 API Docs</title>
+<style>
+body{font-family:system-ui,-apple-system,sans-serif;background:#0b1220;color:#e2e8f0;margin:0;padding:32px;line-height:1.6}
+h1{font-size:24px;margin-top:0} h2{font-size:16px;color:#38bdf8;margin:24px 0 8px;border-bottom:1px solid #1e293b;padding-bottom:4px}
+code{font-family:ui-monospace,monospace;background:#1e293b;padding:2px 6px;border-radius:4px;color:#7dd3fc}
+table{border-collapse:collapse;width:100%;font-size:13px} td,th{border-bottom:1px solid #1e293b;padding:8px;text-align:left}
+.badge{display:inline-block;padding:2px 8px;border-radius:6px;font-size:11px;font-weight:600}
+.get{background:#064e3b;color:#6ee7b7}.post{background:#1e3a8a;color:#93c5fd}.del{background:#7f1d1d;color:#fca5a5}.put{background:#713f12;color:#fde047}
+a{color:#38bdf8}
+</style></head><body>
+<h1>BY_RAG_V2 · API Documentation</h1>
+<p>Interactive service endpoints. Full machine-readable spec: <a href="/openapi.json">/openapi.json</a> · Prometheus: <a href="/metrics">/metrics</a></p>
+<p>Protected endpoints require <code>Authorization: Bearer &lt;token&gt;</code> (obtain via <code>POST /api/auth/token</code> or <code>/api/auth/register</code>).</p>
+<h2>认证与租户</h2><table><tr><th>方法</th><th>路径</th><th>说明</th></tr>
+<tr><td><span class="badge post">POST</span></td><td><code>/api/auth/register</code></td><td>注册用户并返回 201 UserPublic</td></tr>
+<tr><td><span class="badge post">POST</span></td><td><code>/api/auth/token</code></td><td>OAuth2 表单或 JSON 登录换取 JWT</td></tr>
+<tr><td><span class="badge get">GET</span></td><td><code>/api/me</code></td><td>当前用户信息</td></tr>
+<tr><td><span class="badge get">GET</span></td><td><code>/api/tenant/users</code></td><td>租户用户列表（POST 新增同租户用户）</td></tr></table>
+<h2>文档检索与问答</h2><table><tr><th>方法</th><th>路径</th><th>说明</th></tr>
+<tr><td><span class="badge post">POST</span></td><td><code>/api/retrieve</code></td><td>混合检索证据与溯源（不生成回答）</td></tr>
+<tr><td><span class="badge post">POST</span></td><td><code>/api/query</code></td><td>混合检索问答（支持 groundedness 忠实度校验与 routing_decision）</td></tr>
+<tr><td><span class="badge post">POST</span></td><td><code>/api/query/stream</code></td><td>SSE 流式问答（meta → delta → verifying → done）</td></tr></table>
+<h2>语料入库与管理</h2><table><tr><th>方法</th><th>路径</th><th>说明</th></tr>
+<tr><td><span class="badge post">POST</span></td><td><code>/api/build</code></td><td>上传文件（.txt/.md/.pdf/.docx/.csv）或 JSON 构建索引（增量 hash + Q2Q）</td></tr>
+<tr><td><span class="badge post">POST</span></td><td><code>/api/build-url</code></td><td>抓取公网网页入库</td></tr>
+<tr><td><span class="badge get">GET</span></td><td><code>/api/corpus/stats</code></td><td>语料统计（DELETE /api/corpus 清空）</td></tr>
+<tr><td><span class="badge get">GET</span></td><td><code>/api/consistency</code></td><td>一致性校验</td></tr>
+<tr><td><span class="badge post">POST</span></td><td><code>/api/jobs/build</code></td><td>提交异步构建任务（GET /api/jobs 查询进度）</td></tr></table>
+<h2>知识图谱与本体</h2><table><tr><th>方法</th><th>路径</th><th>说明</th></tr>
+<tr><td><span class="badge post">POST</span></td><td><code>/graph/build</code> · <code>/graph/build-file</code></td><td>按 Ontology 抽取实体关系入 Neo4j</td></tr>
+<tr><td><span class="badge get">GET</span></td><td><code>/graph/data</code> · <code>/graph/search</code> · <code>/graph/path</code> · <code>/graph/stats</code></td><td>全图/邻居/路径查询</td></tr>
+<tr><td><span class="badge get">GET</span></td><td><code>/graph/ontology</code></td><td>本体查询 / PUT 更新 / presets / suggest / audit</td></tr>
+<tr><td><span class="badge get">GET</span></td><td><code>/graph/dedup/candidates</code> · <code>preview</code></td><td>重复候选 / 去重预览（POST merge / apply / undo / dismiss）</td></tr></table>
+</body></html>"##;
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html)
+}
+
+async fn openapi_json() -> Json<Value> {
+    Json(json!({
+        "openapi": "3.0.3",
+        "info": {"title": "BY_RAG_V2 API", "version": "2.0.0", "description": "Hybrid RAG, Ontology & Knowledge Graph API (Rust)"},
+        "paths": {
+            "/api/health": {"get": {"summary": "Health check"}},
+            "/api/auth/register": {"post": {"summary": "Register user"}},
+            "/api/auth/token": {"post": {"summary": "Obtain JWT token"}},
+            "/api/me": {"get": {"summary": "Current user"}},
+            "/api/retrieve": {"post": {"summary": "Hybrid retrieval evidence"}},
+            "/api/query": {"post": {"summary": "RAG query"}},
+            "/api/query/stream": {"post": {"summary": "Streaming RAG query (SSE)"}},
+            "/api/build": {"post": {"summary": "Ingest documents"}},
+            "/api/build-url": {"post": {"summary": "Ingest URL"}},
+            "/graph/data": {"get": {"summary": "Graph visualization data"}},
+            "/graph/build": {"post": {"summary": "Build graph from text"}},
+            "/graph/ontology": {"get": {"summary": "Get ontology"}, "put": {"summary": "Update ontology"}},
+            "/graph/dedup/candidates": {"get": {"summary": "Duplicate candidates"}},
+            "/graph/dedup/merge": {"post": {"summary": "Merge entities (preview or commit)"}},
+            "/graph/dedup/preview": {"post": {"summary": "Auto-resolution preview"}},
+            "/graph/dedup/apply": {"post": {"summary": "Apply reviewed proposals"}},
+            "/graph/dedup/undo": {"post": {"summary": "Undo merge batch"}}
+        }
+    }))
 }
 
 /// Protected compatibility routes, mounted inside `require_auth`.

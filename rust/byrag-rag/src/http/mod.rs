@@ -81,7 +81,11 @@ async fn count_requests(State(state): State<Arc<AppState>>, request: Request, ne
     metrics.requests_total.inc();
     metrics.active_requests.inc();
     let _active = ActiveRequest(metrics.clone());
+    let started = std::time::Instant::now();
     let response = next.run(request).await;
+    let micros = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+    metrics.request_duration_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    metrics.request_duration_sum_us.fetch_add(micros, std::sync::atomic::Ordering::Relaxed);
     if response.status().is_client_error() || response.status().is_server_error() {
         metrics.request_errors_total.inc();
     }
