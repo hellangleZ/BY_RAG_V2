@@ -439,6 +439,9 @@ fn with_reader_pool_never_exceeds_max_readers() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .len();
-    assert!(pooled <= 2, "reader pool must stay capped at pool_size, got {pooled}");
+    assert!(
+        pooled <= 2,
+        "reader pool must stay capped at pool_size, got {pooled}"
+    );
     assert!(index.fts_available());
 }

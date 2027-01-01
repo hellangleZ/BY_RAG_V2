@@ -649,7 +649,7 @@ async fn append_writes_do_not_delete_any_vector_point() {
 }
 
 #[tokio::test]
-async fn overwrite_keeps_the_new_point_when_the_caller_reuses_metadata_id() {
+async fn overwrite_ignores_caller_metadata_id_and_keeps_only_the_new_point() {
     let server = MockServer::start().await;
     server.state.honour_deletes(true);
     let dir = tempfile::tempdir().unwrap();
@@ -663,15 +663,23 @@ async fn overwrite_keeps_the_new_point_when_the_caller_reuses_metadata_id() {
         .write(wm(json!({"step": 2}), Some("fixed-id")))
         .await
         .unwrap();
-    assert_eq!(first.entry_id, "fixed-id");
-    assert_eq!(second.entry_id, "fixed-id");
-    assert_eq!(second.superseded_entry_ids, vec!["fixed-id"]);
+    assert_ne!(
+        first.entry_id, "fixed-id",
+        "caller metadata.id is not trusted"
+    );
+    assert_ne!(second.entry_id, "fixed-id");
+    assert_ne!(first.entry_id, second.entry_id);
+    assert_eq!(second.superseded_entry_ids, vec![first.entry_id.clone()]);
 
-    assert_eq!(server.state.entry_ids(TENANT, WORKSPACE), vec!["fixed-id"]);
     assert_eq!(
-        server.state.point_of("fixed-id").unwrap()["payload"]["text"],
+        server.state.entry_ids(TENANT, WORKSPACE),
+        vec![second.entry_id.clone()],
+        "the superseded point was deleted and only the new entry remains"
+    );
+    assert_eq!(
+        server.state.point_of(&second.entry_id).unwrap()["payload"]["text"],
         json!("```json\n{\"step\":2}\n```"),
-        "the new point survived and carries the new state"
+        "the new point carries the new state"
     );
 }
 

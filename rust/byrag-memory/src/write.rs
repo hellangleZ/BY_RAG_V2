@@ -151,7 +151,7 @@ fn requested_owner(metadata: &Metadata) -> Option<String> {
 }
 
 fn owner_path_part(owner: &str) -> ApiResult<String> {
-    paths::validate_path_part(owner, "actor_user_id")
+    crate::path_id::encode_dir_component(owner, "actor_user_id")
 }
 
 fn plan_preferences(

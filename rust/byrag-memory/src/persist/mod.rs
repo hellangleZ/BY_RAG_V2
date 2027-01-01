@@ -40,13 +40,11 @@ pub struct PreparedWrite {
 
 /// Assign `entry_id` / `created_at` and complete the header metadata.
 pub fn prepare_write(plan: WritePlan) -> PreparedWrite {
-    let entry_id = plan
-        .metadata
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+    // Always server-generated: a caller-supplied `metadata.id` is never reused
+    // as `entry_id`, so it cannot hijack another entry's SQLite row (via
+    // ON CONFLICT(entry_id)), misdirect an entry_id delete, or overwrite
+    // another tenant's Qdrant point (`point_id` hashes `entry_id`).
+    let entry_id = Uuid::new_v4().simple().to_string();
     let created_at = plan
         .metadata
         .get("created_at")
@@ -111,6 +109,9 @@ pub fn persist_entry(
     );
     if let Some(owner) = &plan.owner {
         metadata.insert("user_id".to_string(), Value::String(owner.clone()));
+    } else if !plan.tier.is_private() {
+        // Shared tiers are not owned by a single user; drop spoofed attribution.
+        metadata.remove("user_id");
     }
 
     let entry_text = format_entry(&metadata, &plan.content);
@@ -326,7 +327,37 @@ pub fn rows_from_markdown(relative: &str, text: &str) -> Vec<IndexRow> {
             if entry.content.is_empty() {
                 return None;
             }
-            let tier = tier_from_metadata(&entry.metadata);
+            // Tier and owner come from the storage path first: an entry under a
+            // private tier directory (`stm/`, `wm/`, `preferences/`) can never be
+            // made shared by a forged `metadata.tier` header in an external file.
+            let path_tier = relative
+                .split('/')
+                .next()
+                .and_then(|seg| seg.parse::<byrag_types::Tier>().ok());
+            let tier = match path_tier {
+                Some(by_tier) => by_tier,
+                None if relative.starts_with("memory/") => byrag_types::Tier::Semantic,
+                None => tier_from_metadata(&entry.metadata),
+            };
+            let path_owner = crate::path_id::owner_from_private_path(relative);
+            let metadata_owner = entry
+                .metadata
+                .get("user_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            let owner_user_id = if tier.is_private() {
+                match (&path_owner, &metadata_owner) {
+                    // Both must agree; disagreement hides the entry from
+                    // unprivileged users instead of trusting metadata.
+                    (Some(p), Some(m)) if p == m => Some(p.clone()),
+                    (Some(p), None) => Some(p.clone()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let scope = entry
                 .metadata
                 .get("scope")
@@ -340,12 +371,7 @@ pub fn rows_from_markdown(relative: &str, text: &str) -> Vec<IndexRow> {
                 tier,
                 scope,
                 memory_kind: tier.memory_kind(),
-                owner_user_id: entry
-                    .metadata
-                    .get("user_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .filter(|value| !value.is_empty()),
+                owner_user_id: owner_user_id.clone(),
                 created_at: entry
                     .metadata
                     .get("created_at")
@@ -363,7 +389,18 @@ pub fn rows_from_markdown(relative: &str, text: &str) -> Vec<IndexRow> {
                             .map(str::to_string)
                     })
                     .flatten(),
-                logical_key: logical_key_for(tier, &entry.metadata),
+                logical_key: {
+                    let mut logical_meta = entry.metadata.clone();
+                    match &owner_user_id {
+                        Some(owner) => {
+                            logical_meta.insert("user_id".into(), Value::String(owner.clone()));
+                        }
+                        None => {
+                            logical_meta.remove("user_id");
+                        }
+                    }
+                    logical_key_for(tier, &logical_meta)
+                },
             })
         })
         .collect()

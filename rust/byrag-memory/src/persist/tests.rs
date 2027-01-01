@@ -543,7 +543,11 @@ fn assert_path_lines_match_disk(
             row.pref_key,
             disk_lines.get(&row.entry_id)
         );
-        assert!(seen_lines.insert(row.line), "two rows share line {}", row.line);
+        assert!(
+            seen_lines.insert(row.line),
+            "two rows share line {}",
+            row.line
+        );
         let header_line = text.lines().nth((row.line - 1) as usize).unwrap();
         assert!(byrag_types::parse_entry_header(header_line).is_some());
     }
@@ -557,15 +561,11 @@ fn assert_path_lines_match_disk(
 
 #[tokio::test]
 async fn memory_service_search_reports_shifted_lines_after_replace_in_file() {
-    use byrag_types::{SearchRequest, WriteRequest};
     use crate::{MemoryService, TenantAllowList};
+    use byrag_types::{SearchRequest, WriteRequest};
 
     let dir = tempfile::tempdir().unwrap();
-    let config = MemoryConfig::new(
-        dir.path(),
-        Some("k".into()),
-        TenantAllowList::parse("*"),
-    );
+    let config = MemoryConfig::new(dir.path(), Some("k".into()), TenantAllowList::parse("*"));
     let service = MemoryService::new(config);
 
     let write_pref = |key: &str, body: &str| -> WriteRequest {

@@ -85,7 +85,10 @@ fn priming_timeout(deadline: Duration) -> Duration {
         return Duration::from_millis(ms.max(50)).min(deadline.max(Duration::from_millis(50)));
     }
     let share = deadline.saturating_mul(3) / 5;
-    share.max(PRIMING_TIMEOUT_MIN).min(PRIMING_TIMEOUT_MAX).min(deadline)
+    share
+        .max(PRIMING_TIMEOUT_MIN)
+        .min(PRIMING_TIMEOUT_MAX)
+        .min(deadline)
 }
 
 /// The distinct query texts of the batch, in first-seen order.

@@ -119,7 +119,7 @@ impl MemoryService {
             self.index_vector(&request, &response, &indexed).await;
             // A replaced entry no longer exists in the index; its vector point
             // must not outlive it. The new point is written first, and the new
-            // id is never deleted (a caller may reuse `metadata.id`).
+            // id is never deleted (every write assigns a fresh `entry_id`).
             let superseded: Vec<String> = response
                 .superseded_entry_ids
                 .iter()
@@ -551,7 +551,8 @@ fn require_scope_part(value: &str, field: &str) -> ApiResult<String> {
     if trimmed.is_empty() {
         return Err(ApiError::bad_request(format!("Missing {field}")));
     }
-    byrag_types::paths::validate_path_part(trimmed, field)
+    crate::path_id::encode_dir_component(trimmed, field)?;
+    Ok(trimmed.to_string())
 }
 
 #[cfg(test)]
@@ -607,16 +608,20 @@ mod tests {
                 .code,
             403
         );
-        assert_eq!(
-            service
-                .write(write_request("../etc", "w1"))
-                .await
-                .unwrap_err()
-                .code,
-            422
-        );
+        // Traversal-shaped ids are stored under encoded directories INSIDE data_root.
+        service
+            .write(write_request("tenant-a", "../w1"))
+            .await
+            .unwrap();
+        assert!(service
+            .config
+            .data_root
+            .join("tenant-a")
+            .join("%2E%2E%2Fw1")
+            .is_dir());
+        assert!(!service.config.data_root.join("w1").exists());
         assert!(service.write(write_request("tenant-a", "w1")).await.is_ok());
-        assert_eq!(service.workspaces().len(), 1);
+        assert_eq!(service.workspaces().len(), 2);
     }
 
     #[test]
