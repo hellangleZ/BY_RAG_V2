@@ -8,6 +8,8 @@ BY_RAG_V2 combines **Hybrid Retrieval (Q2Q question matching + Vector search + B
 
 ---
 
+> **Enterprise IAM / Tenant Integration?** See the [**Enterprise Account Integration Guide**](docs/ENTERPRISE_ACCOUNT_INTEGRATION.md) ([中文](docs/ENTERPRISE_ACCOUNT_INTEGRATION.zh-CN.md)) — native accounts vs external tenant projection vs binding external tenants to an existing BY_RAG corpus (master-key or one-time invite code), lifecycle SOPs, AMF fanout, and `context_pack`.
+
 ## Highlights
 
 - **Pure Rust, production-grade**: `byrag-rag-server` (Axum HTTP API + Web Console), `byrag-worker` (distributed Redis-queue worker), `byrag-mem` (agent memory service), and `byrag-mcp` (MCP adapter with 14 tools). Full test suite (1,250+ tests) and zero `clippy -D warnings` warnings.
@@ -310,6 +312,15 @@ Full reference: [`rust/byrag-mcp/README.md`](rust/byrag-mcp/README.md).
        -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"context_pack","arguments":{"query":"What is the gRPC client timeout?","top_k":5,"doc_top_k":5,"timeout_ms":2000}}}'
      ```
    - **Security warning — header-free default scope**: requests **without** identity headers are accepted and run under the env default scope (`BYRAG_MCP_TENANT_ID`=`tenant`, `BYRAG_MCP_WORKSPACE_ID`=`workspace`), using `BYRAG_MCP_RAG_PROJECTION_KEY` for documents and `BYRAG_MCP_MEMORY_KEY` for memory. `byrag-mcp-http` has **no built-in auth for header-free requests** — always keep `BIND_ADDR=127.0.0.1` (loopback only) when default scope is configured, and never expose it on a LAN/public interface except behind your own authenticating gateway. Compose never maps MCP to host port `8000`.
+
+---
+
+### Enterprise Account Integration
+
+Integrating an existing identity system (AMF, Entra ID, Okta, Keycloak, custom IAM) or sharing an **existing BY_RAG document corpus** with an external tenant? Read the bilingual guides:
+
+- **[Enterprise Account Integration Guide](docs/ENTERPRISE_ACCOUNT_INTEGRATION.md)** ([简体中文](docs/ENTERPRISE_ACCOUNT_INTEGRATION.zh-CN.md)) — architecture & identity mapping, 3 integration patterns compared (native accounts, tenant projection, binding external tenants to an existing corpus), account lifecycle/deactivation SOPs, AMF docs fanout, `context_pack`, security best practices, parameter tables and troubleshooting.
+- **[Tenant Projection, Sync & Explicit Binding](docs/TENANT_PROJECTION_AND_SYNC.md)** ([简体中文](docs/TENANT_PROJECTION_AND_SYNC.zh-CN.md)) — service-key and OIDC projection details plus **explicit corpus binding** (`POST/GET /api/tenant/bindings` master-key bind & unbind, and native one-time invite codes via `POST /api/tenant/bindings/invites` → `POST /api/tenant/bindings/redeem`). Auto-projection never auto-claims native `tenants` IDs; only an explicit master-key binding or redeemed invite can attach an external tenant to an existing native corpus, and unbinding never deletes data.
 
 ---
 
