@@ -139,7 +139,10 @@ async fn me(State(state): State<Arc<AppState>>, request: Request) -> ApiResult<J
             is_active: true,
         }));
     }
-    Ok(Json(state.auth.user_public(&principal.username)?))
+    let auth = state.auth.clone();
+    let username = principal.username.clone();
+    let user = crate::util::blocking(move || auth.user_public(&username)).await?;
+    Ok(Json(user))
 }
 
 // --- health and metrics -----------------------------------------------------

@@ -188,7 +188,25 @@ async fn embed_query(state: &AppState, question: &str, query_prefix: Option<&str
     if !state.qdrant.is_configured() || !state.embedding.is_configured() {
         return Ok(None);
     }
-    state.embedding.embed_query_with_prefix(question, query_prefix).await.map(Some)
+    // Embedding vector cache (L1 + Redis L2 when enabled), keyed by model + effective prefix + text
+    // so prefix changes never mix vectors (PR #2 / owner P2 wiring of embedding cache).
+    let effective_prefix = query_prefix.unwrap_or(&state.config.embedding.query_prefix);
+    let cache_key = crate::cache_tiered::TieredCache::make_embedding_key(
+        &format!("{}:{}", state.config.embedding.model, effective_prefix),
+        question,
+    );
+    if state.cache.is_enabled() {
+        if let Some(cached) = state.cache.get_embedding(&cache_key).await {
+            if cached.len() == state.config.qdrant.vector_size as usize || cached.len() > 0 {
+                return Ok(Some(cached));
+            }
+        }
+    }
+    let vec = state.embedding.embed_query_with_prefix(question, query_prefix).await?;
+    if state.cache.is_enabled() && !vec.is_empty() {
+        state.cache.set_embedding(&cache_key, &vec, 3600).await;
+    }
+    Ok(Some(vec))
 }
 
 /// The lexical channel. A tenant without a corpus yields no hits (and no file is created).
