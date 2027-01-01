@@ -22,11 +22,16 @@ use crate::config::WorkspaceIsolation;
 use crate::error::{ApiError, ApiResult};
 use crate::tenant_oidc::validate_external_id;
 
+mod binding;
 mod store;
 #[cfg(test)]
 mod tests;
 mod user_sync;
 
+pub use binding::{
+    BindingInfo, CreatedInvite, InviteMetadata, DEFAULT_INVITE_EXPIRES_SECS, INVITE_TOKEN_PREFIX,
+    INVITE_UNUSABLE_MESSAGE, MAX_INVITE_EXPIRES_SECS, MIN_INVITE_EXPIRES_SECS,
+};
 pub use store::TenantProjectionStore;
 
 /// Maximum number of users accepted in one bulk sync request.
@@ -51,6 +56,10 @@ pub struct TenantProjectionRow {
     pub created_at: String,
     /// Last update timestamp (RFC 3339).
     pub updated_at: String,
+    /// Explicit binding origin (`"master"` or `"invite"`); `None` for ordinary projection rows.
+    pub binding_kind: Option<String>,
+    /// Audit label of who created the binding (e.g. `"platform_master_key"` or native username).
+    pub bound_by: Option<String>,
 }
 
 /// A persisted external user mapping row.

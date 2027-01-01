@@ -58,6 +58,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/corpus/stats", get(corpus_stats))
         .route("/api/questions", get(questions))
         .merge(crate::http_projection::protected_sync_routes())
+        .merge(crate::http_binding::protected_binding_routes())
         .merge(crate::http_graph_extra::graph_routes(&state))
         .merge(crate::http_compat::protected_compat_routes(&state))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
@@ -143,14 +144,21 @@ async fn require_auth(
         };
     }
 
-    let principal = if crate::http_projection::is_sync_route(&path) {
-        // Sync endpoints require explicit credentials even with BYRAG_ALLOW_ANON=1.
-        return ApiError::unauthorized("Could not validate credentials").into_response();
-    } else if state.auth.allows_anonymous() {
-        Principal::anonymous()
-    } else {
-        return ApiError::unauthorized("Could not validate credentials").into_response();
-    };
+    let principal =
+        if crate::http_binding::is_keyless_redeem_candidate(&path, &state, request.headers()) {
+            // Invite redeem when no BYRAG_TENANT_PROJECTION_KEY is configured: the handler
+            // validates the 256-bit single-use token itself (and rejects native JWTs).
+            Principal::anonymous()
+        } else if crate::http_projection::is_sync_route(&path)
+            || crate::http_binding::is_binding_route(&path)
+        {
+            // Sync & binding endpoints never allow BYRAG_ALLOW_ANON anonymous fallback.
+            return ApiError::unauthorized("Could not validate credentials").into_response();
+        } else if state.auth.allows_anonymous() {
+            Principal::anonymous()
+        } else {
+            return ApiError::unauthorized("Could not validate credentials").into_response();
+        };
     request.extensions_mut().insert(Caller(principal));
     next.run(request).await
 }

@@ -28,6 +28,9 @@ pub enum ApiError {
     /// 404 — the addressed resource does not exist.
     #[error("{0}")]
     NotFound(String),
+    /// 409 — the request conflicts with current state (e.g. corpus already bound).
+    #[error("{0}")]
+    Conflict(String),
     /// 422 — the payload failed validation (including unknown fields).
     #[error("{0}")]
     Unprocessable(String),
@@ -82,6 +85,11 @@ impl ApiError {
         Self::NotFound(message.into())
     }
 
+    /// 409.
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::Conflict(message.into())
+    }
+
     /// 501.
     pub fn not_implemented(message: impl Into<String>) -> Self {
         Self::NotImplemented(message.into())
@@ -132,6 +140,7 @@ impl ApiError {
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::Conflict(_) => StatusCode::CONFLICT,
             Self::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::UnsupportedMediaType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -164,11 +173,8 @@ impl ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.status();
-        let mut response = (
-            status,
-            Json(json!({ "detail": self.client_message() })),
-        )
-            .into_response();
+        let mut response =
+            (status, Json(json!({ "detail": self.client_message() }))).into_response();
         if matches!(self, Self::Unauthorized(_)) {
             response.headers_mut().insert(
                 header::WWW_AUTHENTICATE,
@@ -212,7 +218,8 @@ mod tests {
 
     #[test]
     fn upstream_errors_name_the_service_but_not_the_cause() {
-        let error = ApiError::upstream("llm", "POST http://10.0.0.1/v1/responses -> 500: sk-secret");
+        let error =
+            ApiError::upstream("llm", "POST http://10.0.0.1/v1/responses -> 500: sk-secret");
         assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let message = error.client_message();
         assert!(message.starts_with("The llm service failed (Reference: "));
