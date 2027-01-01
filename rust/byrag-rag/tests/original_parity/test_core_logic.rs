@@ -149,7 +149,6 @@ async fn test_query_after_build() {
 
     let resp = app.post_json("/api/query", Some(&token), json!({
         "question": "what color are bananas?",
-        "vectorizer_params": {"model_type": "openai_compatible", "embedding_model": "mock-emb"},
         "use_bm25": false
     })).await;
     assert_eq!(resp.status, 200, "{}", resp.text());
@@ -175,7 +174,6 @@ async fn test_query_missing_files_for_other_tenant() {
     // Tenant beta built nothing → query must fail with 400 "Missing required files", never see alpha's docs.
     let resp = app.post_json("/api/query", Some(&tb), json!({
         "question": "anything about Cats",
-        "vectorizer_params": {"model_type": "openai_compatible"},
         "use_bm25": false
     })).await;
     assert_eq!(resp.status, 400, "unbuilt tenant query must return 400, got {} {}", resp.status, resp.text());
@@ -307,7 +305,6 @@ async fn test_q2q_and_bilingual_bm25_rrf_retrieval() {
     for question in ["白嘉轩有几个儿子？", "白嘉轩共有三个儿子", "白鹿村 族长 白孝文"] {
         let r = app.post_json("/api/query", Some(&token), json!({
             "question": question, "use_bm25": true, "top_k": 3,
-            "vectorizer_params": {"model_type": "openai_compatible", "query_prefix": ""}
         })).await;
         assert_eq!(r.status, 200, "{}", r.text());
         let docs = r.json()["source_documents"].as_array().cloned().unwrap_or_default();
@@ -368,8 +365,7 @@ async fn test_use_graph_injects_context_into_answer() {
     let before_prompts = app.mock.lock().unwrap().llm_prompts.len();
     let resp = app.post_json("/api/query", Some(&token), json!({
         "question": "白嘉轩是谁？",
-        "use_graph": true,
-        "vectorizer_params": {"model_type": "openai_compatible"}
+        "use_graph": true
     })).await;
     assert_eq!(resp.status, 200, "query failed: {}", resp.text());
     let body = resp.json();
@@ -559,13 +555,13 @@ async fn test_corpus_stats_and_clear() {
 // Explicit regression tests required by the acceptance specification
 // ============================================================================
 
-/// `POST /api/query` with `vectorizer_params: {"model_type": "openai_compatible", "query_prefix": "Query: ", ...}`
-/// must return 200 (NOT 422!) and the query embedding receives `"Query: " + question` (not doc embeddings).
+/// PR #2 parity (`test_query_rejects_client_vectorizer_params`): client-supplied `vectorizer_params`
+/// is rejected with HTTP 422 and never reaches the embedding service (SSRF / key exfiltration guard).
+/// (Original mapping name `test_query_accepts_vectorizer_params` retained for the 1:1 Python test index.)
 #[tokio::test]
 async fn test_query_accepts_vectorizer_params() {
     let opts = AppOptions {
         query_cache_ttl_secs: 0,
-        query_prefix: String::new(),
         ..AppOptions::default()
     };
     let app = TestApp::start_with(opts).await;
@@ -579,16 +575,27 @@ async fn test_query_accepts_vectorizer_params() {
         "question": "QuantumPrefixToken",
         "vectorizer_params": {
             "model_type": "openai_compatible",
-            "query_prefix": "Query: ",
-            "embedding_model": "mock-emb"
+            "api_base": "http://attacker.invalid/v1",
+            "api_key": "stolen-key",
+            "query_prefix": "Query: "
         },
         "use_bm25": false
     })).await;
-    assert_eq!(resp.status, 200, "vectorizer_params with query_prefix must not be 422: {} {}", resp.status, resp.text());
+    assert_eq!(resp.status, 422, "PR #2 must reject client vectorizer_params with 422: {} {}", resp.status, resp.text());
 
-    let st = app.mock.lock().unwrap();
-    let query_inputs: Vec<&String> = st.embedding.all_inputs[baseline_inputs..].iter().collect();
-    assert!(query_inputs.iter().any(|s| s.starts_with("Query: ") && s.contains("QuantumPrefixToken")), "query embedding must receive 'Query: QuantumPrefixToken', got {query_inputs:?}");
+    {
+        let st = app.mock.lock().unwrap();
+        let query_inputs: Vec<&String> = st.embedding.all_inputs[baseline_inputs..].iter().collect();
+        assert!(query_inputs.is_empty(), "rejected query must not call embedding service at all, got {query_inputs:?}");
+    }
+
+    let app_q = TestApp::start_with(AppOptions { query_prefix: "Query: ".into(), ..AppOptions::default() }).await;
+    let (_, tok_q) = app_q.register_and_login("bob", "Secret123").await;
+    upload_txt(&app_q, &tok_q, "qp.txt", "QuantumPrefixToken space physics.", "100", false).await;
+    let r_q = app_q.post_json("/api/query", Some(&tok_q), json!({"question": "QuantumPrefixToken"})).await;
+    assert_eq!(r_q.status, 200, "{}", r_q.text());
+    let st_q = app_q.mock.lock().unwrap();
+    assert!(st_q.embedding.all_inputs.iter().any(|s| s.starts_with("Query: ") && s.contains("QuantumPrefixToken")), "server EMBEDDING_QUERY_PREFIX must apply to query embedding: {:?}", st_q.embedding.all_inputs);
 }
 
 /// Hash disambiguation: uploading a DIFFERENT file under the SAME filename stores `<stem>_<hash8>.txt`

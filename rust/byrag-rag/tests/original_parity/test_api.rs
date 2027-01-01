@@ -171,7 +171,7 @@ async fn test_token_for_deleted_user_rejected() {
 }
 
 /// Original: `test_query_success_passes_tenant`
-/// Python observable contract: `vectorizer_params` accepted, `source_documents` entries have `id` & `text`.
+/// PR #2 Python observable contract: `source_documents` entries have `id` & `text`, server-side vectorizer config.
 #[tokio::test]
 async fn test_query_success_passes_tenant() {
     let app = TestApp::start_with(AppOptions::all_services()).await;
@@ -184,7 +184,6 @@ async fn test_query_success_passes_tenant() {
 
     let payload = json!({
         "question": "What is a test?",
-        "vectorizer_params": {"model_type": "openai_compatible", "embedding_model": "mock-emb"},
         "use_bm25": false
     });
     let resp = app.post_json("/api/query", Some(&token), payload).await;

@@ -389,18 +389,18 @@ def run_main_scenarios(
         q_bm = client.post("/api/query", {"question": "白嘉轩有几个儿子？", "use_bm25": True, "top_k": 3}, token=tok)
         assert q_bm.status == 200 and len(q_bm.json().get("source_documents") or []) > 0, f"BM25 query failed: {q_bm.text()}"
 
-        # vectorizer_params accepted (NOT 422) and query_prefix applied to query embedding
+        # PR #2 security parity: client-supplied vectorizer_params is rejected (422) and never reaches embedding service.
         with st.lock:
             emb_before = len(st.emb_inputs)
         q_vp = client.post("/api/query", {
             "question": "QuantumPrefixToken",
-            "vectorizer_params": {"model_type": "openai_compatible", "query_prefix": "Query: ", "embedding_model": "mock-emb"},
+            "vectorizer_params": {"model_type": "openai_compatible", "api_base": "http://attacker.invalid/v1", "query_prefix": "Query: "},
             "use_bm25": False,
         }, token=tok)
-        assert q_vp.status == 200, f"vectorizer_params must be accepted (200 not 422): {q_vp.status} {q_vp.text()}"
+        assert q_vp.status == 422, f"PR #2 vectorizer_params must be rejected (422): {q_vp.status} {q_vp.text()}"
         with st.lock:
             new_emb = st.emb_inputs[emb_before:]
-        assert any(s.startswith("Query: ") and "QuantumPrefixToken" in s for s in new_emb), f"query_prefix 'Query: ' must be applied to query embedding input; got {new_emb}"
+        assert not new_emb, f"rejected vectorizer_params query must not call embedding endpoint; got {new_emb}"
 
         # auto_route=true calls Decision
         with st.lock:
@@ -467,7 +467,7 @@ def run_main_scenarios(
         assert deltas_concat, "SSE deltas must concatenate to non-empty content"
         assert done_data.get("answer") == deltas_concat, f"SSE done.answer must equal concatenated deltas: done={done_data.get('answer')!r} deltas={deltas_concat!r}"
 
-    runner.run("Query flags, top_k/blank bounds, vectorizer_params/query_prefix, routing/rerank/groundedness, cache & SSE", scenario_08_query_options_and_sse)
+    runner.run("Query flags, top_k/blank bounds, vectorizer_params rejection (PR #2), routing/rerank/groundedness, cache & SSE", scenario_08_query_options_and_sse)
 
     def scenario_09_cache_invalidation_and_corpus_clear() -> None:
         _, tok = register_and_login(client, "cache_clear_user", DEFAULT_PASSWORD)

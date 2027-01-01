@@ -18,7 +18,7 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::chunking::{parse_chunk_sizes, MAX_CHUNK_SIZES};
+use crate::chunking::parse_chunk_sizes;
 use crate::error::{ApiError, ApiResult};
 use crate::graph::ontology_prompt::{build_ontology_graph, OntologyGraphBuildOutcome};
 use crate::ingest_files::decode_with_charset;
