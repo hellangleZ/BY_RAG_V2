@@ -10,7 +10,7 @@ BY_RAG_V2 将 **混合检索（Q2Q 问题匹配 + 向量检索 + 双语 BM25 + R
 
 ## 核心亮点
 
-- **纯 Rust 生产级实现**：`byrag-rag-server`（Axum HTTP API + Web 控制台）、`byrag-worker`（Redis 队列分布式 Worker）、`byrag-mem`（Agent 记忆服务）、`byrag-mcp`（13 个工具的 MCP 适配器）。全量测试 1,250+ 项全部通过，`clippy -D warnings` 零警告。
+- **纯 Rust 生产级实现**：`byrag-rag-server`（Axum HTTP API + Web 控制台）、`byrag-worker`（Redis 队列分布式 Worker）、`byrag-mem`（Agent 记忆服务）、`byrag-mcp`（14 个工具的 MCP 适配器）。全量测试 1,250+ 项全部通过，`clippy -D warnings` 零警告。
 - **用不用我们的 LLM 都可以，三种清晰的接入模式**：
   1. **客户自带 LLM（最常见）** → 调 `POST /api/retrieve` 毫秒级拿到混合检索证据、Q2Q 相关问题与图谱上下文。**此接口绝不调用任何 LLM**。
   2. **用我们内置的 LLM 直接拿答案** → 调 `POST /api/query`（JSON）或 `POST /api/query/stream`（SSE 流式），返回引用证据、路由决策元信息、分阶段耗时（`timings_ms`）和逐条忠实度核验 `groundedness`；支持用 `reasoning_effort` 控制思考模型的思考长度。
@@ -193,9 +193,84 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/jobs/<job_id>
 
 ## MCP 接入
 
-`byrag-mcp` 提供 13 个 MCP 工具：
+`byrag-mcp` 提供 14 个 MCP 工具：
 - **记忆工具**（`memory_write`、`memory_search`、`memory_read`、`memory_get`、`memory_delete`、`memory_stats`、`memory_status`、`memory_context`）：只访问 `/v1/memory/*` 记忆后端（BY_RAG `byrag-mem` 或 AMF 网关），**绝不调用文档问答或 LLM**。
-- **文档 / 图谱工具**（`rag_build`、`rag_query`、`graph_search`、`graph_neighbors`、`graph_path`）：访问 `byrag-rag-server`。
+- **融合上下文工具**（`context_pack`）：**并发**检索记忆（`byrag-mem` `POST /v1/memory/retrieve`）与文档证据（`POST /api/retrieve`），共享同一个有上限的时间预算。**纯检索 —— 绝不调用 `/api/query`、`/api/query/stream`、Decision 忠实度核验或任何 LLM 生成**（可能调用 Embedding / Reranker HTTP 服务；`auto_route` 默认为 `false`，显式设为 `true` 时才会走 Decision 通道路由）。
+- **文档 / 图谱工具**（`rag_build`、`rag_query`、`graph_search`、`graph_neighbors`、`graph_path`）：访问 `byrag-rag-server`。其中只有 `rag_query` 会调用 LLM 生成答案。
+
+### `context_pack` —— 一次调用同时获取记忆与文档上下文
+
+三场景 A/B/C 实验表明：AMF 本地 FTS 得分 5.3/10 → AMF `byrag` profile 7.3/10 → **记忆 + BY_RAG 文档双路融合 9.7/10**（记忆提供用户偏好、历史、关系三元组与 STM，文档 `/api/retrieve` 提供记忆里不存在的精确参数如 `gRPC timeout = 120ms`）。`context_pack` 将两路检索合并为一个非 LLM 工具调用。
+
+| 参数 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `query`（必填） | string | — | 非空查询（1–4000 字符），同时用于两路检索 |
+| `top_k` | integer | `8` | 每路记忆命中数 / 偏好上限，自动夹在 `1..=50` |
+| `doc_top_k` | integer | `5` | 文档分片数（接受 `1..=50`），发给 `/api/retrieve` 时自动夹在 `1..=20` |
+| `tiers` | string[] | 全部 tier | `preferences`、`stm`、`wm`、`semantic`、`graph` 的子集 |
+| `include_memory` | boolean | `true` | 是否查询 `byrag-mem` `/v1/memory/retrieve` |
+| `include_documents` | boolean | `true` | 是否查询 `byrag-rag` `/api/retrieve` |
+| `timeout_ms` | integer | `2000` | 每个后端各自的超时预算（ms），夹在 `50..=10000`（绝不无限等待） |
+| `workspace_id` | string | `BYRAG_MCP_WORKSPACE_ID` | 传给记忆（以及租户投影文档）的 workspace；**不能**修改 `tenant_id` |
+| `conversation_id` | string | 未设置 | 指定时 `stm` 走 `read`；不指定时 `stm` 走 `search` |
+| `max_chars` | integer | `12000` | 文本块最大字符数（最小 `200`） |
+| `use_bm25` / `use_graph` / `use_rerank` | boolean | 未设置 | 可选透传给 `/api/retrieve` 的布尔开关 |
+| `auto_route` | boolean | `false` | `/api/retrieve` 的 Decision 通道路由（默认关闭以降低延迟、避免外部 Decision 调用） |
+
+`context_pack` **不接受**工具参数 `tenant_id`、`actor_user_id`、`actor_role`（`additionalProperties: false`）。
+
+**输出**
+- 文本块包含清晰标签段落：
+  ```text
+  <memory_context>
+  [tier: preferences]
+  - [M1] (score=n/a) style: 简洁要点 — preferences/alice.md
+  </memory_context>
+
+  <document_context>
+  - [D1] (source=networking.md, id=networking_size_500_chunk_0, score=0.9812) The gRPC client timeout is fixed at 120ms.
+  </document_context>
+  ```
+- MCP `structuredContent`：
+  - `memories`：`{lane, tier, score?, text, source?, entry_id?}` 数组
+  - `documents`：`{id?, source, text, score?}` 数组
+  - `timings_ms`：`{memory_ms, documents_ms, total_ms}`
+  - `degraded`：`boolean`
+  - `warnings`：`string[]`
+
+**优雅降级（Graceful Degradation）**
+- 仅一个后端失败、超时或租户尚未建库（`byrag-rag` 返回 `HTTP 400`）：正常返回成功结果（`isError: false`），包含成功一侧的上下文，并带 `degraded: true`、`warnings` 数组以及文本中的 `DEGRADED` 提示。
+- 两个请求的后端都失败：返回明确的工具错误（`isError: true`），绝不返回伪装成功的空上下文。
+
+**配置与环境变量**
+
+| 变量 | 默认值 | 含义 |
+|---|---|---|
+| `BYRAG_MCP_MEMORY_URL` | `http://127.0.0.1:8080` | `byrag-mem` 基础 URL |
+| `BYRAG_MCP_MEMORY_KEY` | 未设置 | 发送给 `byrag-mem` 的 `x-agent-memory-service-key` |
+| `BYRAG_MCP_RAG_URL` | `http://127.0.0.1:8000` | `byrag-rag-server` 基础 URL |
+| `BYRAG_MCP_RAG_JWT` | 未设置 | `byrag-rag` 的静态 Bearer JWT（调用方未提供按请求身份时使用） |
+| `BYRAG_MCP_RAG_PROJECTION_KEY` | 未设置 | `byrag-rag` 的租户投影密钥（`X-Byrag-Tenant-Key`）。配置后（在调用方使用默认作用域时），`context_pack` 用 `X-Byrag-Tenant-Key`、`X-Tenant-Id`、`X-Workspace-Id`（以及已知的 `X-Actor-User-Id`）调用 `byrag-rag`，替代 `BYRAG_MCP_RAG_JWT`，保证记忆与文档使用完全相同的 `tenant_id`/`workspace_id` |
+| `BYRAG_MCP_TENANT_SERVICE_KEYS` | 未设置 | JSON 映射 `{"tenant-a": "<key-a>"}`（或 `tenant-a=key-a,...`），将外部 `tenant_id` 绑定到其专属 MCP HTTP 密钥 |
+| `BYRAG_MCP_TENANT_ID` / `BYRAG_MCP_WORKSPACE_ID` | `tenant` / `workspace` | 默认作用域 |
+| `BYRAG_MCP_ACTOR_USER_ID` / `BYRAG_MCP_ACTOR_ROLE` | 未设置 / `user` | 默认记忆 actor 与角色（工具参数**永远不能**覆盖 `actor_role`） |
+| `BYRAG_MCP_ALLOW_ACTOR_OVERRIDE` | stdio `true`，HTTP `false` | 未鉴权/环境默认调用方能否通过工具参数覆盖 `memory_*` 的 `tenant_id`/`workspace_id`/`actor_user_id`。已鉴权的 HTTP 调用方**始终**被绑定在其已验证租户上，不受此开关影响 |
+| `BYRAG_MCP_MEMORY_TIMEOUT_MS` | `45000` | 非 `context_pack` 记忆调用的默认超时（`context_pack` 使用自身的 `timeout_ms`） |
+| `BYRAG_MCP_RAG_TIMEOUT_MS` | `1200000` | RAG/图谱调用默认超时（`context_pack` 会将 `/api/retrieve` 限制在 `timeout_ms` 内） |
+
+**MCP HTTP 传输（`POST /mcp`）的按请求多租户鉴权**
+
+单个 `byrag-mcp-http` 实例可安全服务多个租户：
+1. **`X-Byrag-Tenant-Key` + `X-Tenant-Id`**（可选 `X-Workspace-Id`、`X-Actor-User-Id`）：
+   - 使用常量时间比较校验：必须与 `BYRAG_MCP_TENANT_SERVICE_KEYS` 中该 `tenant_id` 绑定的 key 一致，或与主密钥 `BYRAG_MCP_RAG_PROJECTION_KEY` 一致。缺失/未知 key 返回 **HTTP 401**；拿租户 B 的 key 访问 `X-Tenant-Id: tenant-a` 返回 **HTTP 403** —— **在任何工具或上游调用执行之前**直接拒绝。
+   - 所有 `context_pack` 与 `memory_*` 调用都强制使用**已验证的** `X-Tenant-Id`（忽略工具参数里的 `tenant_id`）以及 `actor_role: "user"`。
+   - 发往 `byrag-rag` 的请求携带 `X-Byrag-Tenant-Key`（未配置主密钥时透传调用方 key，否则使用 `BYRAG_MCP_RAG_PROJECTION_KEY`）、`X-Tenant-Id`、`X-Workspace-Id`、`X-Actor-User-Id`，**不再发送** `BYRAG_MCP_RAG_JWT`。
+2. **`Authorization: Bearer <byrag-rag JWT>`**：
+   - 通过 `byrag-rag` `GET /api/me` 校验（按 token 的 SHA-256 缓存 20 秒）；`/api/me` 返回 `401` 时 MCP HTTP 直接返回 `401`，不调用 `byrag-mem`。
+   - 记忆调用使用 `/api/me` 返回的 `tenant_id` 与 `username`（`actor_user_id = username`、`actor_role = "user"`）；`/api/retrieve` 使用**调用方自己的** `Authorization: Bearer` token（不混入投影头），因此两边严格落在同一个数据库解析出的租户上。
+3. 不携带任何身份头的请求使用 `Config` 默认作用域（HTTP 默认 `allow_actor_override=false`，本地 stdio 默认 `true`）。非 loopback 绑定请务必置于你自己的网关之后。
+
+完整说明见 [`rust/byrag-mcp/README.md`](rust/byrag-mcp/README.md)。
 
 ---
 
@@ -214,7 +289,7 @@ CI 工作流 `.github/workflows/full-stack-compose.yml` 会在相关文件变更
 rust/
   byrag-rag/      # 文档/图谱 RAG HTTP 服务 + 分布式 Worker（Axum）
   byrag-memory/   # Agent 记忆服务二进制（byrag-mem）与库
-  byrag-mcp/      # MCP 适配器（stdio / HTTP，13 个工具）
+  byrag-mcp/      # MCP 适配器（stdio / HTTP，14 个工具）
   byrag-vector/   # 向量索引、批量合并与重排
   byrag-types/    # 共享契约类型
 static/           # 60fps Canvas 图谱画布与 Portal（无需前端构建步骤）
