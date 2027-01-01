@@ -209,6 +209,8 @@ async fn dedup_merge_rename_collision_keeps_surviving_name() {
 
 #[tokio::test]
 async fn dedup_confirm_invalid_llm_json_returns_similarity_fallback() {
+    // feat `cf5edef` `confirm_duplicate_with_llm`: invalid model JSON NEVER falls back
+    // to a blind similarity score (which caused false auto-merges); it abstains.
     let app = TestApp::start(Options::default()).await;
     let (_, token) = user_token(&app, "bad_llm_dedup").await;
     app.mock
@@ -218,18 +220,17 @@ async fn dedup_confirm_invalid_llm_json_returns_similarity_fallback() {
             "/graph/dedup/confirm",
             Some(&token),
             json!({
-                "entity1": {"name": "国", "aliases": []},
-                "entity2": {"name": "国", "aliases": []}
+                "entity1": {"name": "城东村", "aliases": []},
+                "entity2": {"name": "城东镇", "aliases": []}
             }),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{res}");
-    assert_eq!(res["are_duplicates"], true, "score 1.0 >= 0.92");
-    assert_eq!(
-        res["confidence"],
-        json!((1.0_f64 * 0.85 * 1000.0).round() / 1000.0)
-    );
+    assert_eq!(res["are_duplicates"], false, "{res}");
+    assert_eq!(res["skip"], true, "{res}");
+    assert_eq!(res["confidence"], json!(0.0), "{res}");
 }
+
 
 #[tokio::test]
 async fn build_file_sanitizes_traversal_filename_and_never_interpolates_in_cypher() {

@@ -98,9 +98,55 @@ __TEXT__
 
 规则：
 1. 只抽取文本明确支持的事实，不得臆造；
-2. 同一实体的不同称呼（如"小娥"与"田小娥"）统一到最完整名称，将其他称呼放入 `aliases`；
-3. 关系的 `source` 与 `target` 应符合对应关系的 Domain/Range 类型约束；
-4. 单个文本块最多抽取 30 个核心实体和 50 条关系。"#;
+2. 同一实体的不同专名（如"小娥"与"田小娥"、"鹿兆谦"与"黑娃"）统一到最完整规范名称，仅将**专属别称/学名/乳名/绰号**放入 `aliases`；
+3. **严禁**将代词（"他/她"）、泛指称呼或通用头衔/亲属称谓（如"老汉/阿公/俺爸/姐夫/先生/族长/掌柜/大哥/长工/小女人/夜晚"）作为实体名或 `aliases`；
+4. 关系的 `source` 与 `target` 必须符合对应关系的 Domain/Range 类型约束；
+5. 单个文本块聚焦最核心的 12~20 个重要实体和 15~30 条高价值关系，宁缺毋滥。"#;
+
+/// Pronouns, generic people, time/place deixis and generic terms that must never
+/// become graph entities (`ontology.py` `_NOISE_ENTITY_NAMES`, `cf5edef`).
+pub const NOISE_ENTITY_NAMES: &[&str] = &[
+    "他", "她", "它", "我", "你", "他们", "她们", "我们", "你们", "自己", "某人", "有人",
+    "众人", "大家", "人们", "男人", "女人", "小女人", "老头", "老人", "孩子", "儿子", "父亲",
+    "母亲", "妻子", "丈夫", "夜晚", "白天", "次日", "第二天", "那天", "当时", "后来", "此时",
+    "这里", "那里", "地方", "he", "she", "it", "they", "someone", "people", "man", "woman",
+];
+
+/// Extra kinship / role / honorific terms never allowed as aliases (`_GENERIC_ROLE_ALIASES` minus noise names).
+pub const GENERIC_ROLE_EXTRA_ALIASES: &[&str] = &[
+    "他爸", "她爸", "他爹", "她爹", "他大", "她妈", "他娘", "她娘", "干大", "儿媳", "儿媳妇",
+    "老汉", "阿公", "俺爸", "你爸", "我爸", "咱爸", "父亲", "家父", "先父", "令尊", "老子",
+    "母亲", "俺妈", "他妈", "老伴", "婆婆", "阿婆", "爷爷", "你爷", "奶奶", "媳妇", "女儿",
+    "姐夫", "大姐夫", "姑父", "姑夫", "大姑父", "大伯", "大哥", "二哥", "三哥", "老三", "小弟",
+    "兄弟", "大叔", "老叔", "侄儿", "侄子", "族长", "老族长", "先生", "老先生", "恩师",
+    "掌柜", "老掌柜", "东家", "主儿家", "长工", "村长", "保长", "县长", "团长", "营长",
+    "同志", "老板", "经理", "主任", "领导", "老师", "医生", "大夫", "掌门", "师傅", "徒弟",
+];
+
+/// Generic enterprise nouns that must not merge unrelated systems/services/models into hubs.
+pub const GENERIC_CONCEPT_TERMS: &[&str] = &[
+    "系统", "服务", "模型", "平台", "模块", "组件", "接口", "数据", "用户", "项目", "团队",
+    "公司", "组织", "部门", "功能", "流程", "文档", "产品", "软件", "应用", "工具",
+];
+
+/// `true` when `name` (case-insensitive) is a noise entity name or a 1-char name.
+pub fn is_noise_entity_name(name: &str) -> bool {
+    let lower = name.trim().to_lowercase();
+    NOISE_ENTITY_NAMES.iter().any(|n| *n == lower)
+}
+
+/// `true` when `alias` (trimmed, case-insensitive) is in `_GENERIC_ROLE_ALIASES`.
+pub fn is_generic_role_alias(alias: &str) -> bool {
+    let lower = alias.trim().to_lowercase();
+    is_noise_entity_name(&lower)
+        || GENERIC_ROLE_EXTRA_ALIASES.iter().any(|n| *n == lower)
+}
+
+/// `true` when a name is a generic concept noun ("系统", "服务", "模型", ...) that must never act as an alias merge key.
+pub fn is_generic_concept_term(name: &str) -> bool {
+    let lower = name.trim().to_lowercase();
+    GENERIC_CONCEPT_TERMS.iter().any(|n| *n == lower)
+}
 
 /// Definition of a canonical entity type in an ontology.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

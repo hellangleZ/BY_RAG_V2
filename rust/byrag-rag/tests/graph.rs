@@ -528,8 +528,14 @@ async fn graph_build_extracts_and_upserts() {
         .into_iter()
         .filter(|request| request.path.ends_with("/tx/commit"))
         .collect();
-    assert_eq!(transactions.len(), 1, "one transaction for the whole extraction");
-    assert_eq!(transactions[0].body["statements"].as_array().unwrap().len(), 2);
+    // feat graph_store evidence upsert runs one read-only snapshot transaction (revision, existing
+    // nodes/edges for evidence merge) followed by ONE atomic 2-statement write transaction.
+    assert_eq!(transactions.len(), 2, "one read-only snapshot tx + one atomic write tx: {transactions:?}");
+    assert_eq!(transactions[1].body["statements"].as_array().unwrap().len(), 2);
+    for stmt in transactions[0].body["statements"].as_array().unwrap() {
+        let c = stmt["statement"].as_str().unwrap_or_default();
+        assert!(!c.contains("MERGE (") && !c.contains("DELETE") && !c.contains(" SET "), "snapshot tx must be read-only: {c}");
+    }
 
     let (statement, parameters) = statement_with(&app, "MERGE (e:Entity").expect("entity upsert");
     assert!(statement.contains("MERGE (e:Entity {tenant_id: $tenant_id, name: ent.name})"), "{statement}");
@@ -556,7 +562,7 @@ async fn graph_build_adds_entities_that_only_relations_mention() {
     let (_, token) = app.register("alice").await;
     app.mock.always(
         "llm.responses",
-        responses_reply("{\"entities\":[],\"relations\":[{\"source\":\"A\",\"relation\":\"R\",\"target\":\"B\"}]}"),
+        responses_reply("{\"entities\":[],\"relations\":[{\"source\":\"Alpha\",\"relation\":\"RELATES\",\"target\":\"Beta\"}]}"),
     );
 
     let (status, response) = app
@@ -582,14 +588,16 @@ async fn graph_build_reports_per_chunk_failures_without_leaking_the_cause() {
     app.mock.always("llm.responses", Reply::json(500, json!({ "error": "model overloaded: secret-detail" })));
     app.mock.always("neo4j.upsert_entities", neo4j_results(&[]));
 
+    // Merged baseline `api.py`: when ALL chunks fail extraction (`status == "failed"`),
+    // `/graph/build` returns HTTP 503 with sanitized detail (never leaking model error text).
     let (status, response) = app
         .post("/graph/build", Some(&token), json!({ "text": "some text" }))
         .await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    assert_eq!(response["status"], "partial_success");
-    assert_eq!(response["total_entities"], 0);
-    assert_eq!(response["errors"].as_array().unwrap().len(), 1);
-    assert!(response["errors"][0].as_str().unwrap().starts_with("chunk 0:"));
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{response}");
+    assert_eq!(
+        response["detail"],
+        json!("Graph extraction failed for all chunks. Check the model service.")
+    );
     assert!(!response.to_string().contains("secret-detail"), "{response}");
     assert!(!response.to_string().contains("model overloaded"), "{response}");
 }
@@ -619,15 +627,20 @@ async fn graph_build_validates_its_input() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(app.mock.total_requests(), 0);
 
-    // Python Pydantic ignores extra fields (`tenant_id` in body is never read;
-    // tenant always comes from the caller's JWT).
+    // Merged baseline `GraphBuildRequest` uses `extra="forbid"` (PR #2 security hardening):
+    // spoofed `tenant_id` / unknown fields are rejected with 422 and never reach Neo4j.
     let app2 = TestApp::start(Options {
         neo4j: true,
         ..Options::default()
     })
     .await;
-    let (user2, token2) = app2.register("alice").await;
+    let (user2, token2) = app2.register("bob").await;
     let tenant2 = TestApp::tenant_of(&user2);
+
+    let (spoof_status, _) = app2
+        .post("/graph/build", Some(&token2), json!({"text": "x", "tenant_id": "other", "source": "test"}))
+        .await;
+    assert_eq!(spoof_status, StatusCode::UNPROCESSABLE_ENTITY);
     app2.mock.always(
         "llm.responses",
         responses_reply("{\"entities\":[{\"name\":\"Alice\",\"type\":\"Person\"}],\"relations\":[]}"),
@@ -636,7 +649,7 @@ async fn graph_build_validates_its_input() {
         .post(
             "/graph/build",
             Some(&token2),
-            json!({ "text": "x", "tenant_id": "other", "source": "test" }),
+            json!({ "text": "x", "source": "test" }),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{response}");
