@@ -149,6 +149,7 @@ impl TestApp {
         map.insert("LLM_MAX_RETRIES".into(), "0".into());
         map.insert("QDRANT_VECTOR_SIZE".into(), opts.dim.to_string());
         map.insert("DISABLE_RATE_LIMIT".into(), "1".into());
+        map.insert("BYRAG_ADMIN_USERS".into(), "*".into());
         map.insert("QUERY_CACHE_TTL_SECS".into(), opts.query_cache_ttl_secs.to_string());
         map.insert("RATE_LIMIT_QUERY_PER_MINUTE".into(), opts.query_rate_limit.to_string());
         map.insert("RATE_LIMIT_BUILD_PER_MINUTE".into(), opts.build_rate_limit.to_string());
