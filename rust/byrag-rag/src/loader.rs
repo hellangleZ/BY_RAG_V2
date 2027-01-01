@@ -11,7 +11,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::build::document_id;
-use crate::chunking::chunk_text;
+use crate::chunking::chunk_text_for_source;
 use crate::corpus::Chunk;
 use crate::error::{ApiError, ApiResult};
 use crate::util::{char_len, MAX_DOCX_XML_BYTES, MAX_EXTRACTED_TEXT_CHARS};
@@ -266,10 +266,9 @@ pub fn load_documents_from_csv(filename: &str, bytes: &[u8]) -> ApiResult<Vec<Lo
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| value.as_str())
         };
-        let doc_id = match get_field("id") {
-            Some(id) if !id.is_empty() => id.to_string(),
-            _ => format!("{basename}_row_{row_idx}"),
-        };
+        // Feat `data_loader.load_documents_from_csv`: external CSV ids are not
+        // globally unique, so every row id is `{basename}_row_{row_idx}`.
+        let doc_id = format!("{basename}_row_{row_idx}");
         let body = match get_field("text") {
             Some(text) if !text.is_empty() => text.to_string(),
             _ => {
@@ -544,7 +543,10 @@ pub fn extract_plain_text(filename: &str, bytes: &[u8]) -> ApiResult<String> {
 
 /// Chunk logical documents across all chunk sizes (port of `load_documents` chunk loop).
 ///
-/// Chunk ids are `"{doc.id}_size_{size}_chunk_{idx}"`; `source` is the basename.
+/// Uses contextual section-aware `chunk_text` with `source_name = doc.source` so
+/// section chunks carry `[source | section]` headers. Chunk ids are
+/// `"{doc.id}_size_{size}_chunk_{idx}"` (deduplicated sizes, first-seen order, like
+/// Python `dict.fromkeys(chunk_sizes)`); `source` is the source filename.
 pub fn chunk_logical_documents(docs: &[LogicalDocument], sizes: &[usize]) -> Vec<Chunk> {
     let mut chunks = Vec::new();
     for doc in docs {
@@ -553,8 +555,13 @@ pub fn chunk_logical_documents(docs: &[LogicalDocument], sizes: &[usize]) -> Vec
         } else {
             doc.id.clone()
         };
+        let mut seen_sizes: Vec<usize> = Vec::new();
         for &size in sizes {
-            for (index, text) in chunk_text(&doc.text, size).into_iter().enumerate() {
+            if seen_sizes.contains(&size) {
+                continue;
+            }
+            seen_sizes.push(size);
+            for (index, text) in chunk_text_for_source(&doc.text, size, &doc.source).into_iter().enumerate() {
                 chunks.push(Chunk {
                     id: format!("{doc_id}_size_{size}_chunk_{index}"),
                     source: doc.source.clone(),
@@ -633,6 +640,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn csv_doc_ids_are_row_index_based_and_unique_across_files() {
+        let docs = extract_logical_documents("a.csv", b"id,text\n1,alpha\n1,beta\n").unwrap();
+        assert_eq!(docs[0].id, "a.csv_row_0");
+        assert_eq!(docs[1].id, "a.csv_row_1");
+        let docs_b = extract_logical_documents("b.csv", b"id,text\n1,gamma\n").unwrap();
+        assert_eq!(docs_b[0].id, "b.csv_row_0");
+    }
+
+    #[test]
     fn chunk_ids_for_non_csv_strip_path_and_csv_uses_row_id() {
         let docs = vec![
             LogicalDocument {
@@ -641,15 +657,17 @@ mod tests {
                 source: "passwd".into(),
             },
             LogicalDocument {
-                id: "custom_row_id".into(),
+                id: "table.csv_row_0".into(),
                 text: "csv cell text".into(),
                 source: "table.csv".into(),
             },
         ];
-        let chunks = chunk_logical_documents(&docs, &[100]);
+        let chunks = chunk_logical_documents(&docs, &[100, 100]);
         let ids: Vec<&str> = chunks.iter().map(|c| c.id.as_str()).collect();
-        assert!(ids.contains(&"passwd_size_100_chunk_0"));
-        assert!(ids.contains(&"custom_row_id_size_100_chunk_0"));
+        assert_eq!(
+            ids,
+            vec!["passwd_size_100_chunk_0", "table.csv_row_0_size_100_chunk_0"]
+        );
         assert_eq!(chunks[1].source, "table.csv");
     }
 

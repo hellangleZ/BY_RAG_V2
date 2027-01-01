@@ -144,20 +144,20 @@ fn csv_with_id_and_text_columns_and_empty_rows() {
     let csv = "id,text,category\nr1,hello row,A\n,B,skip-empty? \n, , \nr3,,B2\n";
     // Note: row 1 has category B non-empty -> included with non-id non-empty fields; row 2 all empty -> skipped.
     let docs = extract_logical_documents("data.csv", csv.as_bytes()).unwrap();
-    assert_eq!(docs[0].id, "r1");
+    assert_eq!(docs[0].id, "data.csv_row_0");
     assert_eq!(docs[0].text, "hello row");
     assert!(
         docs.iter().any(|d| d.id == "data.csv_row_1"),
         "ids: {:?}",
         docs.iter().map(|d| &d.id).collect::<Vec<_>>()
     );
-    let r3 = docs.iter().find(|d| d.id == "r3").expect("r3 row");
+    let r3 = docs.iter().find(|d| d.id == "data.csv_row_3").expect("row 3");
     assert!(r3.text.contains("category: B2"), "{}", r3.text);
 
     let chunks = chunk_logical_documents(&docs, &[500]);
     assert!(chunks
         .iter()
-        .any(|c| c.id.starts_with("r1_size_500_chunk_0")));
+        .any(|c| c.id.starts_with("data.csv_row_0_size_500_chunk_0")));
     assert!(chunks.iter().all(|c| c.source == "data.csv"));
 }
 

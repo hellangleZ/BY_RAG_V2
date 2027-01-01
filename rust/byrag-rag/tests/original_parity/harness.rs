@@ -687,14 +687,17 @@ pub async fn mock_handle(State(state): State<Arc<Mutex<MockState>>>, req: Reques
         if stream {
             let chunks: Vec<String> = reply_text.chars().collect::<Vec<_>>().chunks(4).map(|c| c.iter().collect()).collect();
             if is_chat {
-                let events = chunks.into_iter().map(|piece| {
+                let mut events: Vec<(String, Value)> = chunks.into_iter().map(|piece| {
                     ("chat.completion.chunk".to_string(), json!({"choices": [{"index": 0, "delta": {"content": piece}}]}))
                 }).collect();
+                events.push(("chat.completion.chunk".to_string(), json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})));
                 return sse_response(events);
             }
-            let events: Vec<(String, Value)> = chunks.into_iter().map(|piece| {
+            let mut events: Vec<(String, Value)> = chunks.into_iter().map(|piece| {
                 ("response.output_text.delta".to_string(), json!({"type": "response.output_text.delta", "delta": piece}))
             }).collect();
+            // feat `azure_client._stream_http` requires `response.completed` (bare `[DONE]` is an error).
+            events.push(("response.completed".to_string(), json!({"type": "response.completed", "response": {"status": "completed"}})));
             return sse_response(events);
         }
         if is_chat {

@@ -5,7 +5,9 @@
 //! Results are re-ordered by the `index` field of each item and validated
 //! (finite numbers, consistent dimension, one vector per input).
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt};
 use tokio::sync::Semaphore;
@@ -24,6 +26,8 @@ struct BatchRequest {
     url: String,
     headers: reqwest::header::HeaderMap,
     model: String,
+    api_version: String,
+    azure: bool,
     /// Process-wide (per client instance) gate on concurrent upstream requests:
     /// shared across ALL concurrent queries/writes, not just within one call.
     semaphore: Arc<Semaphore>,
@@ -38,11 +42,17 @@ impl BatchRequest {
             .await
             .map_err(|_| ApiError::upstream("embedding", "concurrency semaphore closed"))?;
         let expected = batch.len();
+        let (url, headers) = if self.azure {
+            let (u, h) = azure_request(&self.url, &self.model, &self.api_version, &self.headers)?;
+            (u, h)
+        } else {
+            (self.url.clone(), self.headers.clone())
+        };
         let payload = json!({ "input": batch, "model": self.model });
         let response = self
             .http
-            .post(&self.url)
-            .headers(self.headers)
+            .post(&url)
+            .headers(headers)
             .json(&payload)
             .send()
             .await
@@ -65,6 +75,8 @@ pub struct EmbeddingClient {
     config: EmbeddingConfig,
     http: reqwest::Client,
     semaphore: Arc<Semaphore>,
+    /// Embedding cache (`runtime_cache`): L1 (+ Redis L2 when `REDIS_URL` is set).
+    cache: Arc<crate::cache_tiered::TieredCache>,
 }
 
 impl EmbeddingClient {
@@ -74,7 +86,16 @@ impl EmbeddingClient {
     pub fn new(config: EmbeddingConfig) -> ApiResult<Self> {
         let http = build_client(config.timeout)?;
         let semaphore = Arc::new(Semaphore::new(config.max_workers.max(1)));
-        Ok(Self { config, http, semaphore })
+        Ok(Self {
+            config,
+            http,
+            semaphore,
+            cache: Arc::new(crate::cache_tiered::TieredCache::new(
+                Duration::from_secs(3600),
+                std::env::var("EMBED_CACHE_SIZE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2048).max(1),
+                std::path::PathBuf::from("./tenant_data/cache"),
+            )),
+        })
     }
 
     /// Override the maximum number of concurrent upstream `/embeddings`
@@ -121,63 +142,188 @@ impl EmbeddingClient {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
+        let azure = self.config.provider == "azure_openai";
         let base = self.config.base_url.as_deref().ok_or_else(|| {
             ApiError::unavailable("Embedding is not configured (set EMBEDDING_BASE_URL)")
         })?;
         let url = join_url(base, "embeddings");
-        let headers = json_headers(&self.config.api_key)?;
+        let headers = if azure {
+            let mut h = reqwest::header::HeaderMap::new();
+            h.insert(
+                reqwest::header::CONTENT_TYPE,
+                reqwest::header::HeaderValue::from_static("application/json"),
+            );
+            if !self.config.api_key.is_empty() {
+                let v = reqwest::header::HeaderValue::from_str(self.config.api_key.expose())
+                    .map_err(|_| ApiError::internal("api-key header", "invalid characters"))?;
+                h.insert("api-key", v);
+            }
+            h
+        } else {
+            json_headers(&self.config.api_key)?
+        };
+        let model_tag = if azure {
+            format!("azure:{}:{}", base.trim_end_matches('/'), self.config.model)
+        } else {
+            format!("oai_compat:{}:{}", base.trim_end_matches('/'), self.config.model)
+        };
 
-        // De-duplicate while remembering where each unique text is needed.
-        let mut unique: Vec<&str> = Vec::new();
-        let mut positions: Vec<usize> = Vec::with_capacity(texts.len());
+        // 1. De-duplicate sanitized texts (Python `_embedding_batches` groups by sanitized text).
+        let mut unique: Vec<String> = Vec::new();
+        let mut input_unique_idx: Vec<usize> = Vec::with_capacity(texts.len());
         for text in texts {
-            let sanitized = sanitize(text);
-            match unique.iter().position(|existing| *existing == sanitized) {
-                Some(index) => positions.push(index),
+            let sanitized = sanitize(text).to_string();
+            let idx = match unique.iter().position(|u| *u == sanitized) {
+                Some(existing) => existing,
                 None => {
                     unique.push(sanitized);
-                    positions.push(unique.len() - 1);
+                    unique.len() - 1
+                }
+            };
+            input_unique_idx.push(idx);
+        }
+
+        // 2. Look up cache (L1 first, optional Redis L2) for each unique text.
+        let lookups: Vec<_> = unique
+            .iter()
+            .map(|text| {
+                let cache = Arc::clone(&self.cache);
+                let key = crate::cache_tiered::TieredCache::make_embedding_key(&model_tag, text);
+                async move { cache.get_embedding(&key).await }
+            })
+            .collect();
+        let hits = futures_util::future::join_all(lookups).await;
+        let mut unique_vectors: Vec<Option<Vec<f32>>> = hits;
+        let missing_texts: Vec<String> = unique
+            .iter()
+            .zip(unique_vectors.iter())
+            .filter(|(_, slot)| slot.is_none())
+            .map(|(text, _)| text.clone())
+            .collect();
+
+        // 3. Batch only cache misses, bounded by the shared semaphore + max_workers.
+        if !missing_texts.is_empty() {
+            let batch_request = BatchRequest {
+                http: self.http.clone(),
+                url,
+                headers,
+                model: self.config.model.clone(),
+                api_version: self.config.api_version.clone(),
+                azure,
+                semaphore: Arc::clone(&self.semaphore),
+            };
+            let batches: Vec<Vec<String>> = missing_texts
+                .chunks(self.config.batch_size.max(1))
+                .map(|batch| batch.to_vec())
+                .collect();
+            let batch_outputs = stream::iter(batches.into_iter().map(|batch| {
+                let batch_request = batch_request.clone();
+                async move { batch_request.embed(batch).await }
+            }))
+            .buffer_unordered(self.config.max_workers.max(1))
+            .collect::<Vec<ApiResult<Vec<Vec<f32>>>>>()
+            .await
+            .into_iter()
+            .collect::<ApiResult<Vec<_>>>()?;
+
+            // Validate every batch shape + cross-batch dimension consistency (Python `_embedding_batches`).
+            let mut dimension: Option<usize> = None;
+            let mut computed: HashMap<String, Vec<f32>> = HashMap::with_capacity(missing_texts.len());
+            for (batch_texts, rows) in missing_texts
+                .chunks(self.config.batch_size.max(1))
+                .zip(batch_outputs)
+            {
+                if rows.len() != batch_texts.len() || rows.iter().any(|r| r.is_empty()) {
+                    return Err(ApiError::upstream(
+                        "embedding",
+                        "Embedding service returned the wrong number of vectors.",
+                    ));
+                }
+                for row in &rows {
+                    if !row.iter().all(|v| v.is_finite()) {
+                        return Err(ApiError::upstream(
+                            "embedding",
+                            "Embedding service returned invalid vector values or dimensions.",
+                        ));
+                    }
+                    match dimension {
+                        None => dimension = Some(row.len()),
+                        Some(d) if d != row.len() => {
+                            return Err(ApiError::upstream(
+                                "embedding",
+                                "Embedding dimensions differ between batches.",
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                for (text, vec) in batch_texts.iter().zip(rows) {
+                    computed.insert(text.clone(), vec);
+                }
+            }
+
+            // Persist computed embeddings in L1/L2 and fill cache-miss slots.
+            for text in &missing_texts {
+                if let Some(vec) = computed.get(text) {
+                    let key = crate::cache_tiered::TieredCache::make_embedding_key(&model_tag, text);
+                    self.cache.set_embedding(&key, vec, 3600).await;
+                }
+            }
+            for (text, slot) in unique.iter().zip(unique_vectors.iter_mut()) {
+                if slot.is_none() {
+                    *slot = computed.get(text).cloned();
                 }
             }
         }
 
-        let batch_request = BatchRequest {
-            http: self.http.clone(),
-            url,
-            headers,
-            model: self.config.model.clone(),
-            semaphore: Arc::clone(&self.semaphore),
-        };
-        let batches: Vec<Vec<String>> = unique
-            .chunks(self.config.batch_size.max(1))
-            .map(|batch| batch.iter().map(|text| (*text).to_string()).collect())
-            .collect();
-        // Each future owns its batch and request context: a closure cannot return a
-        // future whose type borrows its argument, and an owned one stays `Send`.
-        let vectors = stream::iter(batches.into_iter().map(|batch| {
-            let batch_request = batch_request.clone();
-            async move { batch_request.embed(batch).await }
-        }))
-        .buffer_unordered(self.config.max_workers.max(1))
-        .collect::<Vec<ApiResult<Vec<Vec<f32>>>>>()
-        .await
-        .into_iter()
-        .collect::<ApiResult<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-
-        if vectors.len() != unique.len() {
-            return Err(ApiError::upstream(
-                "embedding",
-                format!("expected {} vectors, received {}", unique.len(), vectors.len()),
-            ));
-        }
-        Ok(positions
+        unique_vectors
             .into_iter()
-            .map(|index| vectors[index].clone())
-            .collect())
+            .map(|slot| slot.ok_or_else(|| ApiError::upstream("embedding", "expected vector missing from results")))
+            .collect::<ApiResult<Vec<Vec<f32>>>>()
+            .and_then(|unique_vecs| {
+                input_unique_idx
+                    .into_iter()
+                    .map(|idx| {
+                        unique_vecs.get(idx).cloned().ok_or_else(|| {
+                            ApiError::upstream("embedding", "embedding index out of bounds")
+                        })
+                    })
+                    .collect()
+            })
     }
+}
+
+fn percent_encode_segment(raw: &str) -> String {
+    let mut out = String::new();
+    for b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn azure_request(
+    base: &str,
+    model: &str,
+    version: &str,
+    headers: &reqwest::header::HeaderMap,
+) -> ApiResult<(String, reqwest::header::HeaderMap)> {
+    let clean = base.trim_end_matches('/');
+    let url = if clean.contains("/openai/deployments/") {
+        let clean = clean.trim_end_matches("/embeddings");
+        format!("{clean}/embeddings?api-version={version}")
+    } else {
+        format!("{clean}/openai/deployments/{}/embeddings?api-version={version}", percent_encode_segment(model))
+    };
+    Ok((url, headers.clone()))
+}
+
+/// Compute the embedding cache key (`runtime_cache.make_embedding_key`, `byrag:emb:<sha256[:32]>`).
+pub fn make_embedding_cache_key(model_tag: &str, text: &str) -> String {
+    crate::cache_tiered::TieredCache::make_embedding_key(model_tag, text)
 }
 
 /// Empty text is replaced by a single space, which every embedding API accepts.
@@ -203,6 +349,19 @@ pub fn parse_embeddings(body: &Value, expected: usize) -> ApiResult<Vec<Vec<f32>
         return Err(ApiError::upstream(
             "embedding",
             format!("expected {expected} embeddings, received {}", data.len()),
+        ));
+    }
+
+    // Python `_ordered_vectors`: either EVERY item omits `index` (order preserved)
+    // or EVERY item carries a valid integer `index` covering 0..expected; mixed -> error.
+    let omitted: usize = data
+        .iter()
+        .filter(|item| matches!(item.get("index"), None | Some(Value::Null)))
+        .count();
+    if omitted > 0 && omitted < data.len() {
+        return Err(ApiError::upstream(
+            "embedding",
+            "Embedding response contains missing or duplicate indices.",
         ));
     }
 
@@ -326,6 +485,8 @@ mod tests {
             ]
         });
         assert!(parse_embeddings(&oob, 3).is_err());
+        let mixed = json!({ "data": [{"index": 0, "embedding": [1.0]}, {"embedding": [2.0]}] });
+        assert!(parse_embeddings(&mixed, 2).is_err(), "mixed missing index rejected like Python _ordered_vectors");
     }
 
     #[tokio::test]

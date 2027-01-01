@@ -7,7 +7,7 @@ mod common;
 
 use axum::http::StatusCode;
 use common::{
-    chat_reply, decision_reply, doc_ids, doc_payload, embeddings_reply, neo4j_results,
+    decision_reply, doc_ids, doc_payload, embeddings_reply, neo4j_results,
     qdrant_points, question_payload, responses_reply, routing_reply, Options, Reply, TestApp,
 };
 use serde_json::{json, Value};
@@ -469,7 +469,10 @@ async fn an_llm_failure_is_a_bad_gateway_without_leaking_the_upstream_body() {
 
 #[tokio::test]
 async fn the_llm_is_retried_on_server_errors() {
+    // OpenAI SDK (`chat` / `openai_compatible` and `azure_openai`) retries 408/409/429/5xx up to LLM_MAX_RETRIES.
     let app = TestApp::start(Options {
+        llm_provider: "openai_compatible",
+        llm_model: "gpt-4o",
         llm_max_retries: 2,
         ..Options::default()
     })
@@ -481,16 +484,35 @@ async fn the_llm_is_retried_on_server_errors() {
         "qdrant.documents.search",
         qdrant_points(&[(0.9, doc_payload(&tenant, "c0", "some evidence"))]),
     );
-    app.mock.on("llm.responses", Reply::json(503, json!({ "error": "unavailable" })));
-    app.mock.on("llm.responses", Reply::json(500, json!({ "error": "unavailable" })));
-    app.mock.on("llm.responses", responses_reply("recovered"));
+    app.mock.on("llm.chat", Reply::json(503, json!({ "error": "unavailable" })));
+    app.mock.on("llm.chat", Reply::json(500, json!({ "error": "unavailable" })));
+    app.mock.on(
+        "llm.chat",
+        Reply::ok(json!({
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "recovered"}, "finish_reason": "stop"}]
+        })),
+    );
 
     let (status, response) = app
         .post("/api/query", Some(&token), json!({ "question": "q" }))
         .await;
     assert_eq!(status, StatusCode::OK, "{response}");
     assert_eq!(response["answer"], "recovered");
-    assert_eq!(app.mock.count("llm.responses"), 3);
+    assert_eq!(app.mock.count("llm.chat"), 3);
+
+    // Raw httpx `ServiceTransport` (`responses` / `anthropic`) only retries connect errors — never HTTP 5xx.
+    let app_r = TestApp::start(Options {
+        llm_provider: "openai_responses",
+        llm_max_retries: 2,
+        ..Options::default()
+    }).await;
+    let (user2, token2) = app_r.register("bob").await;
+    app_r.seed_chunks(&TestApp::tenant_of(&user2), &[("c0", "some evidence")]);
+    app_r.mock.always("qdrant.documents.search", qdrant_points(&[(0.9, doc_payload(&TestApp::tenant_of(&user2), "c0", "some evidence"))]));
+    app_r.mock.always("llm.responses", Reply::json(503, json!({ "error": "unavailable" })));
+    let (status2, _) = app_r.post("/api/query", Some(&token2), json!({ "question": "q" })).await;
+    assert_eq!(status2, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(app_r.mock.count("llm.responses"), 1, "ServiceTransport does not replay HTTP 503");
 }
 
 #[tokio::test]
@@ -516,16 +538,18 @@ async fn a_reasoning_model_gets_a_reasoning_payload_without_temperature() {
     assert_eq!(request.body["model"], "meta-models/Muse-Glimmer-1.5-30B");
     assert_eq!(request.body["reasoning"], json!({ "effort": "low" }));
     assert!(request.body.get("temperature").is_none(), "{}", request.body);
-    assert!(request.body["max_output_tokens"].as_u64().unwrap() >= 1024);
+    // `ANSWER_MAX_TOKENS` unset -> application sends no budget unless reasoning effort forces
+    // `max_output_tokens` (feat `_messages_to_responses_payload`: floor 1024 only when max_tokens is passed).
+    // Effort is set ("low"), but budget is optional: `answer_generator._answer_limit()` returns None.
+    assert!(request.body.get("max_output_tokens").is_none(), "{}", request.body);
     assert_eq!(request.body["stream"], false);
     assert!(request.body["instructions"].is_string());
     assert_eq!(request.body["input"][0]["role"], "user");
-    // The payload contains exactly the Responses API fields.
     let mut keys: Vec<&str> = request.body.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
     assert_eq!(
         keys,
-        ["input", "instructions", "max_output_tokens", "model", "reasoning", "stream"]
+        ["input", "instructions", "model", "reasoning", "stream"]
     );
 }
 
@@ -533,6 +557,7 @@ async fn a_reasoning_model_gets_a_reasoning_payload_without_temperature() {
 async fn a_non_reasoning_model_gets_a_temperature_and_no_reasoning_field() {
     let app = TestApp::start(Options {
         llm_model: "gpt-4o",
+        reasoning_effort: "",
         ..Options::default()
     })
     .await;
@@ -610,7 +635,10 @@ async fn the_chat_completions_provider_is_supported() {
         "qdrant.documents.search",
         qdrant_points(&[(0.9, doc_payload(&tenant, "c0", "some evidence"))]),
     );
-    app.mock.always("llm.chat", chat_reply("chat answer"));
+    app.mock.always("llm.chat", Reply::ok(json!({
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "chat answer"}, "finish_reason": "stop"}],
+        "usage": {"total_tokens": 12}
+    })));
 
     let (status, response) = app.post("/api/query", Some(&token), json!({ "question": "q" })).await;
     assert_eq!(status, StatusCode::OK, "{response}");
@@ -620,7 +648,9 @@ async fn the_chat_completions_provider_is_supported() {
     assert_eq!(request.path, "/v1/chat/completions");
     assert_eq!(request.body["messages"][0]["role"], "system");
     assert_eq!(request.body["messages"][1]["role"], "user");
-    assert_eq!(request.body["max_tokens"], 1024);
+    // `ANSWER_MAX_TOKENS` unset -> chat omits budget (optional except Messages), like `test_answer_budget_is_optional_except_messages`.
+    assert!(request.body.get("max_tokens").is_none(), "{}", request.body);
+    assert!(request.body.get("max_completion_tokens").is_none());
     assert_eq!(app.mock.count("llm.responses"), 0);
 }
 
@@ -1384,6 +1414,7 @@ async fn the_chat_provider_streams_too() {
                 "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
                 "data: {\"choices\":[{\"delta\":{\"content\":\"hello \"}}]}\n\n",
                 "data: {\"choices\":[{\"delta\":{\"content\":\"world\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
                 "data: [DONE]\n\n"
             ),
             "text/event-stream",

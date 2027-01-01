@@ -16,7 +16,7 @@ use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::chunking::{chunk_text, parse_chunk_sizes};
+use crate::chunking::{chunk_text_for_source, parse_chunk_sizes};
 use crate::clients::llm::{CompletionOptions, LlmClient, Message};
 use crate::clients::qdrant::{DocumentPoint, QuestionPoint};
 use crate::corpus::Chunk;
@@ -203,10 +203,10 @@ pub fn validate(
     // Chunk counts are known before anything is written.
     let total: usize = documents
         .iter()
-        .map(|(_, text)| {
+        .map(|(id, text)| {
             sizes
                 .iter()
-                .map(|size| chunk_text(text, *size).len())
+                .map(|size| chunk_text_for_source(text, *size, id).len())
                 .sum::<usize>()
         })
         .sum();
@@ -219,11 +219,16 @@ pub fn validate(
     Ok((documents, sizes))
 }
 
-/// Chunk one document across all sizes.
+/// Chunk one document across all sizes with contextual section headers.
 pub fn chunk_document(doc_id: &str, text: &str, sizes: &[usize]) -> Vec<Chunk> {
     let mut chunks = Vec::new();
+    let mut seen_sizes: Vec<usize> = Vec::new();
     for size in sizes {
-        for (index, chunk) in chunk_text(text, *size).into_iter().enumerate() {
+        if seen_sizes.contains(size) {
+            continue;
+        }
+        seen_sizes.push(*size);
+        for (index, chunk) in chunk_text_for_source(text, *size, doc_id).into_iter().enumerate() {
             chunks.push(Chunk {
                 id: format!("{doc_id}_size_{size}_chunk_{index}"),
                 source: doc_id.to_string(),
@@ -399,7 +404,10 @@ pub(crate) async fn generate_questions_with_progress(
                 // content"): Python `_parse_questions("")` returns `[]`, which triggers the
                 // `No new questions` status. Only genuine transport/HTTP-API errors abort.
                 let msg = error.to_string();
-                if msg.contains("no final message text") || msg.contains("no message content") {
+                if crate::clients::llm::is_empty_output_error(&error)
+                    || msg.contains("no final message text")
+                    || msg.contains("no message content")
+                {
                     tracing::warn!(chunk = %chunk_id, "question generation returned empty text; treating as 0 questions");
                     continue;
                 }
