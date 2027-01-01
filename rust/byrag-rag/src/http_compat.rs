@@ -420,7 +420,8 @@ async fn token_inner(state: State<Arc<AppState>>, req: Request) -> ApiResult<Res
         .into_response())
 }
 
-/// `POST /api/tenant/users` — add a member to the caller's own tenant (201 `UserPublic`).
+/// `POST /api/tenant/users` — add a native password member to the caller's own
+/// tenant (201 `UserPublic`). Projected identities must use `/api/tenant/sync/users`.
 pub async fn add_tenant_user_handler(state: State<Arc<AppState>>, req: Request) -> Response {
     match add_tenant_user_inner(state, req).await {
         Ok(response) => response,
@@ -430,6 +431,15 @@ pub async fn add_tenant_user_handler(state: State<Arc<AppState>>, req: Request) 
 
 async fn add_tenant_user_inner(state: State<Arc<AppState>>, req: Request) -> ApiResult<Response> {
     let principal = principal_from_extensions(req.extensions())?;
+    if req
+        .extensions()
+        .get::<crate::http_projection::ProjectionAuth>()
+        .is_some()
+    {
+        return Err(ApiError::forbidden(
+            "Projected identities must manage users via POST /api/tenant/sync/users",
+        ));
+    }
     let (parts, body) = req.into_parts();
     if media_type(&parts.headers) != "application/json" {
         return Err(ApiError::unsupported_media_type(
@@ -485,8 +495,7 @@ pub async fn consistency_handler(state: State<Arc<AppState>>, req: Request) -> R
     let tenant_id = principal.tenant_id;
     let report = crate::util::blocking(move || {
         Ok(crate::consistency::consistency_report(
-            &state_arc,
-            &tenant_id,
+            &state_arc, &tenant_id,
         ))
     })
     .await;
@@ -560,7 +569,12 @@ pub async fn cluster_status_handler(state: State<Arc<AppState>>, req: Request) -
         false
     };
     let corpus_version = state.corpus_versions.get_async(&principal.tenant_id).await;
-    let lookup = |key: &str| std::env::var(key).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let lookup = |key: &str| {
+        std::env::var(key)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
     let emb_model = if state.config.embedding.model.is_empty() {
         serde_json::Value::Null
     } else {
@@ -629,7 +643,9 @@ pub fn cors_layer(state: &Arc<AppState>) -> CorsLayer {
         return CorsLayer::new();
     }
 
-    let has_wildcard = origins.iter().any(|value| *value == HeaderValue::from_static("*"));
+    let has_wildcard = origins
+        .iter()
+        .any(|value| *value == HeaderValue::from_static("*"));
     if has_wildcard {
         return CorsLayer::new()
             .allow_origin(AllowOrigin::exact(HeaderValue::from_static("*")))

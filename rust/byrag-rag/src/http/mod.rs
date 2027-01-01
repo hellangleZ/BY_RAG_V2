@@ -16,7 +16,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::{bearer_token, Principal, UserPublic};
+use crate::auth::{Principal, UserPublic};
 use crate::error::{ApiError, ApiResult};
 use crate::metrics::Counter;
 use crate::pipeline::{self, QueryRequest, QueryResponse, RetrieveRequest, RetrieveResponse};
@@ -43,14 +43,21 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/query/stream", post(query_stream))
         .route("/api/retrieve", post(retrieve))
         .route("/api/build", post(crate::ingest_pipeline::build_endpoint))
-        .route("/api/build/upload", post(crate::ingest_pipeline::build_endpoint))
+        .route(
+            "/api/build/upload",
+            post(crate::ingest_pipeline::build_endpoint),
+        )
         .route("/api/build-url", post(crate::url_fetch::build_url_endpoint))
         .route("/api/jobs/build", post(crate::jobs::submit_build_endpoint))
-        .route("/api/jobs/graph-build", post(crate::jobs::submit_graph_build_endpoint))
+        .route(
+            "/api/jobs/graph-build",
+            post(crate::jobs::submit_graph_build_endpoint),
+        )
         .route("/api/jobs", get(crate::jobs::list_jobs_endpoint))
         .route("/api/jobs/{job_id}", get(crate::jobs::get_job_endpoint))
         .route("/api/corpus/stats", get(corpus_stats))
         .route("/api/questions", get(questions))
+        .merge(crate::http_projection::protected_sync_routes())
         .merge(crate::http_graph_extra::graph_routes(&state))
         .merge(crate::http_compat::protected_compat_routes(&state))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
@@ -61,7 +68,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/metrics", get(json_metrics))
         .merge(crate::http_compat::public_compat_routes(&state))
         .merge(protected)
-        .layer(middleware::from_fn_with_state(state.clone(), count_requests))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            count_requests,
+        ))
         .layer(crate::http_compat::cors_layer(&state))
         .with_state(state)
 }
@@ -77,7 +87,11 @@ impl Drop for ActiveRequest {
 }
 
 /// Count requests and errors.
-async fn count_requests(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
+async fn count_requests(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
     let metrics = state.metrics.clone();
     metrics.requests_total.inc();
     metrics.active_requests.inc();
@@ -85,30 +99,57 @@ async fn count_requests(State(state): State<Arc<AppState>>, request: Request, ne
     let started = std::time::Instant::now();
     let response = next.run(request).await;
     let micros = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-    metrics.request_duration_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    metrics.request_duration_sum_us.fetch_add(micros, std::sync::atomic::Ordering::Relaxed);
+    metrics
+        .request_duration_count
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    metrics
+        .request_duration_sum_us
+        .fetch_add(micros, std::sync::atomic::Ordering::Relaxed);
     if response.status().is_client_error() || response.status().is_server_error() {
         metrics.request_errors_total.inc();
     }
     response
 }
 
-/// Resolve the caller from the `Authorization` header.
+/// Resolve the caller from authentication headers:
+/// 1. `Authorization: Bearer <token>` — native BY_RAG JWT first, then configured
+///    external OIDC providers via JWKS (asymmetric algorithms only).
+/// 2. `X-Byrag-Tenant-Key` (+ `X-Tenant-Id` / optional `X-Workspace-Id` /
+///    `X-Actor-User-Id`) — enterprise tenant projection service key.
+/// 3. No credential header — `BYRAG_ALLOW_ANON=1` anonymous fallback for ordinary
+///    protected routes (never for `/api/tenant/sync/*` and never when an
+///    untrusted `X-Tenant-Id` was presented without a key/token).
 ///
-/// Only a user JWT is accepted: the memory service key is not a user credential.
-/// When `BYRAG_ALLOW_ANON=1` a missing header yields the `anonymous` principal;
-/// a *present but invalid* header is always rejected.
-async fn require_auth(State(state): State<Arc<AppState>>, mut request: Request, next: Next) -> Response {
-    let principal = match request.headers().get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()) {
-        Some(header_value) => match bearer_token(header_value) {
-            Some(token) => match state.auth.authenticate(token) {
-                Ok(principal) => principal,
-                Err(error) => return error.into_response(),
-            },
-            None => return ApiError::unauthorized("Could not validate credentials").into_response(),
-        },
-        None if state.auth.allows_anonymous() => Principal::anonymous(),
-        None => return ApiError::unauthorized("Could not validate credentials").into_response(),
+/// A present-but-invalid credential is always rejected and never falls back to
+/// anonymous access.
+async fn require_auth(
+    State(state): State<Arc<AppState>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path().to_string();
+    if let Some(result) =
+        crate::http_projection::resolve_projection_principal(&state, &path, request.headers()).await
+    {
+        return match result {
+            Ok(resolved) => {
+                if let Some(marker) = resolved.projection_auth {
+                    request.extensions_mut().insert(marker);
+                }
+                request.extensions_mut().insert(Caller(resolved.principal));
+                next.run(request).await
+            }
+            Err(error) => error.into_response(),
+        };
+    }
+
+    let principal = if crate::http_projection::is_sync_route(&path) {
+        // Sync endpoints require explicit credentials even with BYRAG_ALLOW_ANON=1.
+        return ApiError::unauthorized("Could not validate credentials").into_response();
+    } else if state.auth.allows_anonymous() {
+        Principal::anonymous()
+    } else {
+        return ApiError::unauthorized("Could not validate credentials").into_response();
     };
     request.extensions_mut().insert(Caller(principal));
     next.run(request).await
@@ -191,7 +232,10 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
 
 async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> Response {
     (
-        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
         state.metrics.to_prometheus(),
     )
         .into_response()
@@ -244,12 +288,21 @@ async fn query_stream(State(state): State<Arc<AppState>>, request: Request) -> R
 /// Buffer and deserialize a JSON body, mapping every rejection to a JSON error
 /// with the right status (malformed JSON 400, schema/unknown-field 422,
 /// missing content type 415, too large 413).
-async fn read_json<T: serde::de::DeserializeOwned>(headers: HeaderMap, body: axum::body::Body) -> ApiResult<T> {
+async fn read_json<T: serde::de::DeserializeOwned>(
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> ApiResult<T> {
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    if !content_type.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("application/json") {
+    if !content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .eq_ignore_ascii_case("application/json")
+    {
         return Err(ApiError::unsupported_media_type(
             "Expected request with `Content-Type: application/json`",
         ));
@@ -258,7 +311,9 @@ async fn read_json<T: serde::de::DeserializeOwned>(headers: HeaderMap, body: axu
         .await
         .map_err(|error| {
             if is_length_limit(&error) {
-                ApiError::payload_too_large(format!("Request body exceeds the {MAX_JSON_BODY_BYTES} byte limit"))
+                ApiError::payload_too_large(format!(
+                    "Request body exceeds the {MAX_JSON_BODY_BYTES} byte limit"
+                ))
             } else {
                 ApiError::bad_request("Failed to read the request body")
             }
@@ -274,7 +329,7 @@ async fn read_json<T: serde::de::DeserializeOwned>(headers: HeaderMap, body: axu
     })
 }
 
-fn is_length_limit(error: &axum::Error) -> bool {
+pub(crate) fn is_length_limit(error: &axum::Error) -> bool {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(current) = source {
         if current.is::<http_body_util::LengthLimitError>() {
@@ -287,7 +342,10 @@ fn is_length_limit(error: &axum::Error) -> bool {
 
 // --- ingestion --------------------------------------------------------------
 
-async fn corpus_stats(State(state): State<Arc<AppState>>, request: Request) -> ApiResult<Json<crate::corpus::CorpusStats>> {
+async fn corpus_stats(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> ApiResult<Json<crate::corpus::CorpusStats>> {
     let principal = caller(request.extensions())?;
     let tenant_id = principal.tenant_id.clone();
     let corpus = state.corpus.get(&tenant_id, false)?;
@@ -317,10 +375,12 @@ async fn questions(
     let corpus = state.corpus.get(&principal.tenant_id, false)?;
     let (questions, total) = match corpus {
         Some(corpus) => {
-            crate::util::blocking(move || Ok((corpus.list_questions(limit)?, corpus.question_count()?))).await?
+            crate::util::blocking(move || {
+                Ok((corpus.list_questions(limit)?, corpus.question_count()?))
+            })
+            .await?
         }
         None => (Vec::new(), 0),
     };
     Ok(Json(json!({ "questions": questions, "total": total })))
 }
-
