@@ -2,7 +2,7 @@
 //!
 //! Port of `graph_builder.py` (`origin/feat/fastapi-interface` `cf5edef`):
 //! - ontology-guided LLM extraction per chunk (bounded concurrency, `json_object` mode,
-//!   `GRAPH_MAX_TOKENS` default 12000 (sized for reasoning models so thinking tokens do not exhaust the budget), `temperature=0.2`, up to 1 contextual retry on failure);
+//!   no `max_output_tokens` cap on extraction requests (reasoning models generate freely to natural completion), `temperature=0.2`, up to 1 contextual retry on failure);
 //! - noise / generic-alias filtering via `Ontology::validate_and_normalize_canonical_rels`;
 //! - evidence-preserving upsert via `graph_store::write_chunk` (`ByragGraph` revision + undo
 //!   invalidation committed atomically with each chunk);
@@ -360,14 +360,6 @@ async fn extract_chunk_once(
     Ok((entities, relations, warnings))
 }
 
-fn graph_max_tokens() -> u32 {
-    std::env::var("GRAPH_MAX_TOKENS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .filter(|n| *n >= 256 && *n <= 32_768)
-        .unwrap_or(12_000)
-}
-
 fn sha256_hex(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
@@ -444,7 +436,9 @@ pub async fn build_ontology_graph_with_progress(
     }
 
     let options = CompletionOptions {
-        max_tokens: graph_max_tokens(),
+        // No application output token cap for graph extraction (reasoning models need full budget);
+        // the overall timeout (LLM_TIMEOUT, default 1200s) still bounds wall-clock time.
+        max_tokens: 0,
         temperature: 0.2,
         json_object: true,
     };

@@ -359,7 +359,8 @@ pub(crate) async fn generate_questions_with_progress(
         return Ok(Vec::new());
     }
     let options = CompletionOptions {
-        max_tokens: 300,
+        // Never cap output tokens on reasoning models: thinking consumes tokens too.
+        max_tokens: 0,
         temperature: 0.5,
         json_object: false,
     };

@@ -770,7 +770,7 @@ pub async fn suggest_ontology_from_text(
     }
     let prompt = Ontology::suggest_prompt(cleaned, domain_hint);
     let options = crate::clients::llm::CompletionOptions {
-        max_tokens: 2500,
+        max_tokens: 0,
         temperature: 0.3,
         json_object: true,
     };

@@ -607,7 +607,7 @@ pub async fn confirm_duplicate(state: &AppState, entity1: &Value, entity2: &Valu
     if state.llm.is_configured() {
         let prompt = confirm_prompt(entity1, entity2);
         let options = CompletionOptions {
-            max_tokens: 300,
+            max_tokens: 0,
             temperature: 0.05,
             json_object: true,
         };

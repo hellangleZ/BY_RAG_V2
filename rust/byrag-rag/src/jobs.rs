@@ -954,6 +954,7 @@ impl JobQueue {
                             obj.insert("error".into(), Value::Null);
                         }
                         Err(err) => {
+                            tracing::warn!(job_type = %job_type, error = %err, "job execution failed");
                             let non_retryable = matches!(
                                 err,
                                 ApiError::Unprocessable(_) | ApiError::BadRequest(_) | ApiError::NotFound(_) | ApiError::ServiceUnavailable(_)
@@ -986,6 +987,12 @@ impl JobQueue {
             guard.clone()
         };
 
+        let terminal_status = final_snapshot.get("status").and_then(Value::as_str).unwrap_or("");
+        let should_clean_terminal = matches!(terminal_status, "failed" | "completed" | "cancelled" | "partial_success")
+            && job_type == "build_corpus";
+        if let Some(st_ref) = self.app_state().ok().filter(|_| should_clean_terminal) {
+            cleanup_validated_tmp_dir_for(&st_ref, &tenant_id, &payload).await;
+        }
         let saved = self.persist_fenced(&final_snapshot, link, lease.as_deref()).await;
         self.release_running_tracking(&job_id, !will_retry).await;
 
@@ -2202,8 +2209,18 @@ pub async fn execute_job_payload(
             )
             .await;
 
-            cleanup_validated_tmp_dir(&staging_roots, &validated_tmp_dir).await;
-            // Non-retryable input errors also cleaned `tmp_dir`; return result.
+            // Only clean staged files on success or non-retryable input errors: if the job may be
+            // retried, deleting tmp_dir here makes every retry fail with "Staged file is missing" ValueError!
+            let non_retryable_err = matches!(
+                result,
+                Err(ref err) if matches!(
+                    err,
+                    ApiError::Unprocessable(_) | ApiError::BadRequest(_) | ApiError::NotFound(_) | ApiError::ServiceUnavailable(_)
+                )
+            );
+            if result.is_ok() || non_retryable_err {
+                cleanup_validated_tmp_dir(&staging_roots, &validated_tmp_dir).await;
+            }
             result
         }
         "build_graph" => {

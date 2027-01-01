@@ -714,7 +714,7 @@ async fn test_openai_responses_api_parsing_and_streaming() {
         let req = st.llm_requests.last().expect("extraction llm request");
         let instr = req["instructions"].as_str().unwrap_or("");
         assert!(instr.contains("JSON"), "json_object request puts 'JSON' instruction in `instructions`: {req}");
-        assert!(req["max_output_tokens"].as_u64().unwrap_or(0) >= 256, "non-reasoning min output tokens >= 256: {req}");
+        assert!(req.get("max_output_tokens").is_none(), "graph extraction must NOT send an artificial max_output_tokens cap: {req}");
     }
 
     // Streaming SSE `/v1/responses` (non-reasoning model `mock-model`):
