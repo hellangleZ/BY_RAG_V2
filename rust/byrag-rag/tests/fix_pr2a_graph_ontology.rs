@@ -138,21 +138,41 @@ async fn ontology_accepts_hex_color_and_serves_it_and_color_map() {
 }
 
 #[tokio::test]
-async fn graph_svg_template_sanitizes_colors() {
+async fn graph_canvas_and_app_sanitize_colors() {
     let app = TestApp::start(Options::default()).await;
+
     let (status, bytes) = app.send("GET", "/static/app.js", None, None).await;
     assert_eq!(status, StatusCode::OK);
     let source = String::from_utf8_lossy(&bytes);
-    assert!(source.contains("safeColor(colorMap[e.type])"), "app.js must wrap colorMap color in safeColor");
     assert!(
-        source.contains("const color = safeColor(colorMap[e.type]);"),
-        "app.js must use `const color = safeColor(colorMap[e.type]);`"
+        source.contains("function safeColor(") && source.contains("/^#[0-9a-fA-F]{6}$/"),
+        "app.js must define strict #RRGGBB safeColor validation"
     );
+    assert!(source.contains("colorMap[e.name] = safeColor(e.color);"), "app.js must wrap ontology colors in safeColor");
+    assert!(source.contains("safeColor(colorMap[e.type])"), "app.js must wrap colorMap color in safeColor");
+    for fragment in source.split("style=\"background:").skip(1) {
+        let expr = fragment.split("</span>").next().unwrap_or(fragment);
+        assert!(
+            expr.starts_with("${safeColor("),
+            "inline background style must use safeColor: {expr}"
+        );
+    }
     assert!(
         !source.contains("const color = colorMap[e.type] || \"#38bdf8\";"),
         "unsafe direct colorMap interpolation must not exist"
     );
-    assert!(source.contains("fill=\"${color}\""));
+
+    let (status, bytes) = app.send("GET", "/static/graph_canvas.js", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let canvas = String::from_utf8_lossy(&bytes);
+    assert!(
+        canvas.contains("function safeColor(") && canvas.contains("/^#[0-9a-fA-F]{6}$/"),
+        "graph_canvas.js must define strict #RRGGBB safeColor validation"
+    );
+    assert!(
+        canvas.contains("color: safeColor(this.colorMap[raw.type])"),
+        "graph_canvas.js must sanitize node colors from colorMap"
+    );
 }
 
 // --- Finding 8: chunk fan-out cap and text bounds before LLM/Neo4j -----------------
