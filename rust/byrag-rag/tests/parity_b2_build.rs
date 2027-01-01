@@ -98,10 +98,6 @@ async fn json_build_validates_inputs_exactly() {
             json!({"documents": [{"name": "a.md", "text": "x"}], "chunk_sizes": ""}),
             "No valid chunk_sizes",
         ),
-        (
-            json!({"documents": [{"name": "a.md", "text": "x"}], "vectorizer_params": {}}),
-            "",
-        ),
     ] {
         let (status, res) = app
             .post_json("/api/build", Some(&token), body.clone())
@@ -118,6 +114,37 @@ async fn json_build_validates_inputs_exactly() {
         app.mock.total_requests(),
         0,
         "validation rejects before upstream calls"
+    );
+
+    // Python Pydantic `extra='ignore'` parity: unknown extra fields (including body `tenant_id`
+    // and `vectorizer_params`) are IGNORED and never override the caller's JWT tenant.
+    let (caller_tenant, token, _) = app.register("extra_field_tenant").await;
+    let (status, extra_ok) = app
+        .post_json(
+            "/api/build",
+            Some(&token),
+            json!({
+                "documents": [{"name": "extra_ignored.md", "text": "python parity extra field ignored"}],
+                "vectorizer_params": {},
+                "tenant_id": "attacker_controlled_tenant",
+                "unexpected_field": true,
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{extra_ok}");
+    let (_, stats) = app.get_json("/api/corpus/stats", Some(&token)).await;
+    assert_eq!(stats["tenant_id"], caller_tenant);
+    assert_eq!(stats["total_chunks"], 1);
+    assert_eq!(
+        app.state
+            .corpus
+            .get("attacker_controlled_tenant", false)
+            .ok()
+            .flatten()
+            .map(|c| c.chunk_count().unwrap_or(0))
+            .unwrap_or(0),
+        0,
+        "body tenant_id must never receive chunks"
     );
 }
 
