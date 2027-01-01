@@ -91,6 +91,9 @@ pub struct BuildOutcome {
     pub chunks_removed: usize,
     /// Non-fatal errors.
     pub errors: Vec<String>,
+    /// `true` when requested Q2Q yielded zero questions: nothing was committed and
+    /// callers must report `No new questions generated from the new documents.`.
+    pub no_questions_generated: bool,
 }
 
 impl BuildOutcome {
@@ -320,25 +323,26 @@ pub fn question_messages(chunk: &str, per_chunk: usize) -> Vec<Message> {
     ]
 }
 
-/// Generate questions for every chunk with bounded concurrency.
+/// Generate Q2Q questions BEFORE any corpus write (PR #2 Finding 11 semantics).
 ///
-/// A failing chunk is recorded in `errors` and skipped; the others still count.
-pub(crate) async fn generate_questions(
+/// Mirrors Python `question_generator.generate_questions`:
+/// - LLM unconfigured -> returns `Ok(Vec::new())` (Python `is_configured()` returns `False` -> `[]`).
+/// - LLM transport / API failure -> returns `Err` (Python raises; build aborts with zero commits).
+/// - Non-empty parsed questions -> `Ok((question, chunk_id))` pairs.
+pub(crate) async fn generate_questions_strict(
     llm: &LlmClient,
     chunks: &[Chunk],
     per_chunk: usize,
     concurrency: usize,
-    errors: &mut Vec<String>,
-) -> Vec<(String, String)> {
+) -> ApiResult<Vec<(String, String)>> {
     if per_chunk == 0 || chunks.is_empty() || !llm.is_configured() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let options = CompletionOptions {
         max_tokens: 300,
         temperature: 0.5,
         json_object: false,
     };
-    // The closure yields owned data so the future it returns does not borrow its argument.
     let items: Vec<(String, String)> = chunks
         .iter()
         .map(|chunk| (chunk.id.clone(), chunk.text.clone()))
@@ -365,13 +369,42 @@ pub(crate) async fn generate_questions(
                 }
             }
             Err(error) => {
-                // The cause is logged; the client only learns which chunk failed.
-                tracing::warn!(chunk = %chunk_id, error = %error, "question generation failed for chunk");
-                errors.push(format!("question generation failed for {chunk_id}"));
+                // An HTTP-200 response whose body had whitespace-only text is parsed as an
+                // empty response by `extract_*_text` ("no final message text" / "no message
+                // content"): Python `_parse_questions("")` returns `[]`, which triggers the
+                // `No new questions` status. Only genuine transport/HTTP-API errors abort.
+                let msg = error.to_string();
+                if msg.contains("no final message text") || msg.contains("no message content") {
+                    tracing::warn!(chunk = %chunk_id, "question generation returned empty text; treating as 0 questions");
+                    continue;
+                }
+                tracing::warn!(chunk = %chunk_id, error = %error, "question generation failed; aborting build before any commit");
+                return Err(match error {
+                    ApiError::BadGateway { .. } => error,
+                    other => ApiError::upstream("llm", other.to_string()),
+                });
             }
         }
     }
-    generated
+    Ok(generated)
+}
+
+/// Group `(question, chunk_id)` pairs into unique ordered question strings and per-question chunk ids.
+pub(crate) fn group_questions(
+    generated: &[(String, String)],
+) -> (Vec<String>, HashMap<String, Vec<String>>) {
+    let mut by_question: HashMap<String, Vec<String>> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for (question, chunk_id) in generated {
+        let entry = by_question.entry(question.clone()).or_insert_with(|| {
+            order.push(question.clone());
+            Vec::new()
+        });
+        if !entry.contains(chunk_id) {
+            entry.push(chunk_id.clone());
+        }
+    }
+    (order, by_question)
 }
 
 /// Run the ingestion pipeline for one tenant (holds `tenant_lock(tenant_id)` for the whole build).
@@ -416,11 +449,47 @@ pub(crate) async fn build_locked(
     .await
 }
 
+/// Read pre-existing `(question, doc_id, chunk_id)` rows for `doc_ids` from SQLite (read-only).
+fn snapshot_questions_for_docs(
+    state: &AppState,
+    tenant_id: &str,
+    doc_ids: &[String],
+) -> ApiResult<Vec<(String, String, String)>> {
+    let db_path = state.corpus.corpus_path(tenant_id)?;
+    if !db_path.exists() || doc_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let mut all = Vec::new();
+    for doc_id in doc_ids {
+        let mut stmt = conn.prepare(
+            "SELECT question, doc_id, chunk_id FROM questions WHERE doc_id = ?1",
+        )?;
+        let rows = stmt.query_map([doc_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for r in rows {
+            all.push(r?);
+        }
+    }
+    Ok(all)
+}
+
 /// Replace-by-`doc_id` ingestion shared by `build()` and JSON `/api/build`.
 ///
 /// Callers MUST rate-limit and hold `tenant_lock(tenant_id)` (both [`build`] and
 /// `ingest_pipeline::build_json_documents` do). `run_replace_build` itself never
 /// takes `tenant_lock` so it can safely be called while the caller holds it.
+///
+/// PR #2 atomicity: Q2Q generation and all embeddings run BEFORE deleting old chunks,
+/// old questions, or files, so an LLM / embedding failure leaves pre-existing state intact.
 pub(crate) async fn run_replace_build(
     state: &AppState,
     tenant_id: &str,
@@ -430,104 +499,47 @@ pub(crate) async fn run_replace_build(
     use_bm25: bool,
     persist_metadata: bool,
 ) -> ApiResult<BuildOutcome> {
-    // PR #2 exact chunk budget AFTER chunking and BEFORE question generation or embedding.
-    let total_new_chunks: usize = documents
-        .iter()
-        .map(|(_, text)| {
-            sizes
-                .iter()
-                .map(|size| chunk_text(text, *size).len())
-                .sum::<usize>()
-        })
-        .sum();
-    let max_chunks = state.config.build.max_chunks;
-    if total_new_chunks > max_chunks {
-        return Err(ApiError::unprocessable(format!(
-            "Build would create {total_new_chunks} chunks, exceeding the limit of {max_chunks}. \
-             Use larger chunk sizes or upload fewer/smaller files."
-        )));
-    }
     if !state.embedding.is_configured() || !state.qdrant.is_configured() {
         return Err(ApiError::unavailable(
             "Ingestion requires the embedding service and the vector store (set EMBEDDING_BASE_URL and QDRANT_URL).",
         ));
     }
-    if generate_q && !state.llm.is_configured() {
-        return Err(ApiError::unavailable(
-            "Question generation requires the LLM (set LLM_BASE_URL and LLM_MODEL).",
-        ));
-    }
 
-    // Captured after acquiring the tenant lock so only clears from OTHER processes
-    // (which bump `corpus_versions` without this process's mutex) appear here.
-    let ver_before = state.corpus_versions.get_async(tenant_id).await;
-    let corpus = state
-        .corpus
-        .get(tenant_id, true)?
-        .ok_or_else(|| ApiError::internal("open corpus", "registry returned no corpus"))?;
-    let mut outcome = BuildOutcome::default();
     let mut all_chunks: Vec<Chunk> = Vec::new();
-    let mut all_prev_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-
     for (doc_id, text) in &documents {
-        let chunks = chunk_document(doc_id, text, &sizes);
-        let new_ids: HashSet<&str> = chunks.iter().map(|chunk| chunk.id.as_str()).collect();
-        let existing = {
-            let corpus = corpus.clone();
-            let doc_id = doc_id.clone();
-            blocking(move || corpus.chunk_ids_for_document(&doc_id)).await?
-        };
-        all_prev_ids.extend(existing.iter().cloned());
-        let stale: Vec<String> = existing
-            .into_iter()
-            .filter(|id| !new_ids.contains(id.as_str()))
-            .collect();
-        if !stale.is_empty() {
-            outcome.chunks_removed += stale.len();
-            if let Err(error) = state.qdrant.delete_chunks(tenant_id, &stale).await {
-                tracing::warn!(error = %error, "could not delete stale chunk points");
-            }
-            let stale_for_corpus = stale.clone();
-            let removed = {
-                let corpus = corpus.clone();
-                blocking(move || corpus.delete_chunks(&stale_for_corpus)).await?
-            };
-            tracing::info!(doc_id, removed, "removed stale chunks");
-        }
-        // M-4: replacing a document always removes its old questions, even when every
-        // chunk id was reused (or `generate_questions` is now false).
-        let doc_id_for_questions = doc_id.clone();
-        let corpus_for_questions = corpus.clone();
-        blocking(move || corpus_for_questions.delete_questions_for_document(&doc_id_for_questions))
-            .await?;
-        let written = {
-            let corpus = corpus.clone();
-            let chunks = chunks.clone();
-            blocking(move || corpus.upsert_chunks(&chunks)).await?
-        };
-        debug_assert_eq!(written, chunks.len());
-        outcome.documents.push(DocumentResult {
-            doc_id: doc_id.clone(),
-            chunks: chunks.len(),
-            questions: 0,
-        });
-        all_chunks.extend(chunks);
+        all_chunks.extend(chunk_document(doc_id, text, &sizes));
+    }
+    let max_chunks = state.config.build.max_chunks;
+    if all_chunks.len() > max_chunks {
+        return Err(ApiError::unprocessable(format!(
+            "Build would create {} chunks, exceeding the limit of {max_chunks}. \
+             Use larger chunk sizes or upload fewer/smaller files.",
+            all_chunks.len()
+        )));
     }
 
-    // Delete Qdrant question vectors for ALL previous chunk ids of replaced documents
-    // (chunk ids that stayed identical otherwise keep orphaned question vectors).
-    let prev_ids: Vec<String> = all_prev_ids.into_iter().collect();
-    for batch in prev_ids.chunks(512) {
-        if let Err(error) = state
-            .qdrant
-            .delete_questions_for_chunks(tenant_id, batch)
-            .await
-        {
-            tracing::warn!(error = %error, "could not delete old question points for replaced documents");
+    // Phase 1: Q2Q question generation BEFORE any SQLite/Qdrant/file mutation.
+    let generated: Vec<(String, String)> = if generate_q {
+        let generated = generate_questions_strict(
+            &state.llm,
+            &all_chunks,
+            state.config.build.questions_per_chunk,
+            state.config.build.question_concurrency,
+        )
+        .await?;
+        if generated.is_empty() {
+            return Ok(BuildOutcome {
+                no_questions_generated: true,
+                ..BuildOutcome::default()
+            });
         }
-    }
+        generated
+    } else {
+        Vec::new()
+    };
 
-    // Embed every chunk (batched, bounded concurrency) and upsert the vectors.
+    // Phase 2: embed chunks and question strings BEFORE touching existing rows.
+    let ver_before = state.corpus_versions.get_async(tenant_id).await;
     let texts: Vec<&str> = all_chunks.iter().map(|chunk| chunk.text.as_str()).collect();
     let vectors = state.embedding.embed_documents(&texts).await?;
     state.metrics.embedding_calls_total.add(1);
@@ -541,15 +553,92 @@ pub(crate) async fn run_replace_build(
             ),
         ));
     }
+
+    let (unique_questions, by_question) = group_questions(&generated);
+    let question_vectors = if !unique_questions.is_empty() {
+        let q_texts: Vec<&str> = unique_questions.iter().map(String::as_str).collect();
+        let qv = state.embedding.embed_documents(&q_texts).await?;
+        state.metrics.embedding_calls_total.add(1);
+        if qv.len() != unique_questions.len() {
+            return Err(ApiError::upstream(
+                "embedding",
+                format!(
+                    "expected {} question vectors, received {}",
+                    unique_questions.len(),
+                    qv.len()
+                ),
+            ));
+        }
+        qv
+    } else {
+        Vec::new()
+    };
+
     if state.corpus_versions.get_async(tenant_id).await != ver_before {
-        // A concurrent `DELETE /api/corpus` ran while embedding was in flight (possibly in
-        // another process). Do NOT resurrect deleted data into Qdrant.
-        let chunk_ids: Vec<String> = all_chunks.iter().map(|c| c.id.clone()).collect();
-        rollback_replaced_documents(state, &corpus, tenant_id, &documents, &chunk_ids).await;
         return Err(ApiError::unprocessable(
             "Corpus was cleared concurrently during build; rebuild aborted.",
         ));
     }
+
+    // Phase 3: snapshot prior SQLite chunks so any local write failure can restore them.
+    let corpus = state
+        .corpus
+        .get(tenant_id, true)?
+        .ok_or_else(|| ApiError::internal("open corpus", "registry returned no corpus"))?;
+    let mut prior_chunks: Vec<Chunk> = Vec::new();
+    let mut all_prev_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (doc_id, _) in &documents {
+        let corpus_for_lookup = corpus.clone();
+        let id = doc_id.clone();
+        let existing_ids = blocking(move || corpus_for_lookup.chunk_ids_for_document(&id)).await?;
+        all_prev_ids.extend(existing_ids.iter().cloned());
+        if !existing_ids.is_empty() {
+            let corpus_for_rows = corpus.clone();
+            let mut rows = blocking(move || corpus_for_rows.chunks_by_ids(&existing_ids)).await?;
+            prior_chunks.append(&mut rows);
+        }
+    }
+    let prev_ids: Vec<String> = all_prev_ids.into_iter().collect();
+    let prev_id_set: HashSet<&str> = prev_ids.iter().map(String::as_str).collect();
+    let new_ids: HashSet<&str> = all_chunks.iter().map(|c| c.id.as_str()).collect();
+    let stale_ids: Vec<String> = prev_ids
+        .iter()
+        .filter(|id| !new_ids.contains(id.as_str()))
+        .cloned()
+        .collect();
+    let new_only_ids: Vec<String> = all_chunks
+        .iter()
+        .filter(|c| !prev_id_set.contains(c.id.as_str()))
+        .map(|c| c.id.clone())
+        .collect();
+
+    let doc_ids_list: Vec<String> = documents.iter().map(|(id, _)| id.clone()).collect();
+    let prior_questions = snapshot_questions_for_docs(state, tenant_id, &doc_ids_list).unwrap_or_default();
+    let prior_files = snapshot_stored_files(state, tenant_id, &doc_ids_list);
+
+    let mut outcome = BuildOutcome {
+        documents: documents
+            .iter()
+            .map(|(doc_id, _)| {
+                let chunks = all_chunks
+                    .iter()
+                    .filter(|c| &c.source == doc_id)
+                    .count();
+                DocumentResult {
+                    doc_id: doc_id.clone(),
+                    chunks,
+                    questions: 0,
+                }
+            })
+            .collect(),
+        chunk_points: 0,
+        question_points: 0,
+        chunks_removed: stale_ids.len(),
+        errors: Vec::new(),
+        no_questions_generated: false,
+    };
+
+    // Phase 4: upsert vectors first, then SQLite rows, then remove stale points/rows.
     let points: Vec<DocumentPoint> = all_chunks
         .iter()
         .zip(vectors)
@@ -560,7 +649,11 @@ pub(crate) async fn run_replace_build(
             vector,
         })
         .collect();
-    outcome.chunk_points = state.qdrant.upsert_documents(tenant_id, &points).await?;
+    if let Err(err) = state.qdrant.upsert_documents(tenant_id, &points).await {
+        let _ = state.qdrant.delete_chunks(tenant_id, &new_only_ids).await;
+        return Err(err);
+    }
+    outcome.chunk_points = points.len();
     state
         .metrics
         .chunks_indexed_total
@@ -570,93 +663,114 @@ pub(crate) async fn run_replace_build(
         .documents_indexed_total
         .add(documents.len() as u64);
 
-    if generate_q {
-        let per_chunk = state.config.build.questions_per_chunk;
-        let generated = generate_questions(
-            &state.llm,
-            &all_chunks,
-            per_chunk,
-            state.config.build.question_concurrency,
-            &mut outcome.errors,
-        )
-        .await;
-        if !generated.is_empty() {
-            // One point per question; a question generated by several chunks maps to all of them.
-            let mut by_question: HashMap<String, Vec<String>> = HashMap::new();
-            let mut order: Vec<String> = Vec::new();
-            for (question, chunk_id) in &generated {
-                let entry = by_question.entry(question.clone()).or_insert_with(|| {
-                    order.push(question.clone());
-                    Vec::new()
-                });
-                if !entry.contains(chunk_id) {
-                    entry.push(chunk_id.clone());
-                }
-            }
-            let unique: Vec<String> = order;
-            let question_texts: Vec<&str> = unique.iter().map(String::as_str).collect();
-            let question_vectors = state.embedding.embed_documents(&question_texts).await?;
-            state.metrics.embedding_calls_total.add(1);
-            if question_vectors.len() == unique.len() {
-                if state.corpus_versions.get_async(tenant_id).await != ver_before {
-                    rollback_generated_questions(&corpus, &documents).await;
-                    return Err(ApiError::unprocessable(
-                        "Corpus was cleared concurrently during build; question indexing aborted.",
-                    ));
-                }
-                let question_points: Vec<QuestionPoint> = unique
-                    .iter()
-                    .zip(question_vectors)
-                    .map(|(question, vector)| QuestionPoint {
-                        question: question.clone(),
-                        doc_ids: by_question.get(question).cloned().unwrap_or_default(),
-                        vector,
-                    })
-                    .collect();
-                outcome.question_points = state
-                    .qdrant
-                    .upsert_questions(tenant_id, &question_points)
-                    .await?;
-            } else {
-                outcome.errors.push(format!(
-                    "question embeddings: expected {}, received {}",
-                    unique.len(),
-                    question_vectors.len()
-                ));
-            }
-
-            if state.corpus_versions.get_async(tenant_id).await == ver_before {
-                let rows: Vec<(String, String, String)> = generated
-                    .iter()
-                    .map(|(question, chunk_id)| {
-                        let doc_id = chunk_id
-                            .split("_size_")
-                            .next()
-                            .unwrap_or(chunk_id)
-                            .to_string();
-                        (question.clone(), doc_id, chunk_id.clone())
-                    })
-                    .collect();
-                let corpus_for_questions = corpus.clone();
-                blocking(move || corpus_for_questions.insert_questions(&rows)).await?;
-            } else {
-                rollback_generated_questions(&corpus, &documents).await;
-                return Err(ApiError::unprocessable(
-                    "Corpus was cleared concurrently during question indexing; build aborted.",
-                ));
-            }
-            attribute_questions_to_documents(&mut outcome, &all_chunks, &generated);
+    // Delete old question vectors for prior chunk ids (best-effort like Python/Qdrant semantics).
+    for batch in prev_ids.chunks(512) {
+        if let Err(error) = state
+            .qdrant
+            .delete_questions_for_chunks(tenant_id, batch)
+            .await
+        {
+            tracing::warn!(error = %error, "could not delete old question points for replaced documents");
         }
     }
 
+    if !unique_questions.is_empty() {
+        let q_points: Vec<QuestionPoint> = unique_questions
+            .iter()
+            .zip(question_vectors)
+            .map(|(question, vector)| QuestionPoint {
+                question: question.clone(),
+                doc_ids: by_question.get(question).cloned().unwrap_or_default(),
+                vector,
+            })
+            .collect();
+        if let Err(err) = state.qdrant.upsert_questions(tenant_id, &q_points).await {
+            let snapshot = PriorReplaceState {
+                chunks: prior_chunks.clone(),
+                questions: prior_questions.clone(),
+                files: prior_files.clone(),
+                new_only_ids: new_only_ids.clone(),
+            };
+            rollback_failed_replace(state, &corpus, tenant_id, &documents, &snapshot).await;
+            return Err(err);
+        }
+        outcome.question_points = q_points.len();
+    }
+
+    // Local SQLite commit (each helper uses its own transaction).
+    let corpus_for_commit = corpus.clone();
+    let chunks_for_commit = all_chunks.clone();
+    let rows: Vec<(String, String, String)> = generated
+        .iter()
+        .map(|(question, chunk_id)| {
+            let doc_id = chunk_id
+                .split("_size_")
+                .next()
+                .unwrap_or(chunk_id)
+                .to_string();
+            (question.clone(), doc_id, chunk_id.clone())
+        })
+        .collect();
+    let stale_for_commit = stale_ids.clone();
+    let doc_ids_for_commit: Vec<String> = documents.iter().map(|(id, _)| id.clone()).collect();
+    let commit_res = blocking(move || {
+        for doc_id in &doc_ids_for_commit {
+            corpus_for_commit.delete_questions_for_document(doc_id)?;
+        }
+        corpus_for_commit.upsert_chunks(&chunks_for_commit)?;
+        corpus_for_commit.insert_questions(&rows)?;
+        if !stale_for_commit.is_empty() {
+            corpus_for_commit.delete_chunks(&stale_for_commit)?;
+        }
+        Ok(())
+    })
+    .await;
+
+    if let Err(err) = commit_res {
+        let snapshot = PriorReplaceState {
+            chunks: prior_chunks.clone(),
+            questions: prior_questions.clone(),
+            files: prior_files.clone(),
+            new_only_ids: new_only_ids.clone(),
+        };
+        rollback_failed_replace(state, &corpus, tenant_id, &documents, &snapshot).await;
+        return Err(err);
+    }
+
+    // Remove stale Qdrant chunk points after new chunks are durable.
+    for batch in stale_ids.chunks(512) {
+        if let Err(error) = state.qdrant.delete_chunks(tenant_id, batch).await {
+            tracing::warn!(error = %error, "could not delete stale chunk points");
+        }
+    }
+
+    attribute_questions_to_documents(&mut outcome, &all_chunks, &generated);
+
     if state.corpus_versions.get_async(tenant_id).await != ver_before {
-        rollback_generated_questions(&corpus, &documents).await;
+        cleanup_after_concurrent_clear(
+            state,
+            &corpus,
+            tenant_id,
+            &documents,
+            &all_chunks,
+            &prior_questions,
+        )
+        .await;
         return Err(ApiError::unprocessable(
             "Corpus was cleared concurrently during build; rebuild aborted.",
         ));
     }
     if persist_metadata {
-        persist_json_build_metadata(state, tenant_id, &documents, use_bm25)?;
+        if let Err(err) = persist_json_build_metadata(state, tenant_id, &documents, use_bm25) {
+            let snapshot = PriorReplaceState {
+                chunks: prior_chunks.clone(),
+                questions: prior_questions.clone(),
+                files: prior_files.clone(),
+                new_only_ids: new_only_ids.clone(),
+            };
+            rollback_failed_replace(state, &corpus, tenant_id, &documents, &snapshot).await;
+            return Err(err);
+        }
     }
 
     state.cache.invalidate_tenant(tenant_id);
@@ -664,34 +778,106 @@ pub(crate) async fn run_replace_build(
     Ok(outcome)
 }
 
-async fn rollback_generated_questions(
-    corpus: &std::sync::Arc<crate::corpus::TenantCorpus>,
-    documents: &[(String, String)],
-) {
-    let corpus = corpus.clone();
-    let doc_ids: Vec<String> = documents.iter().map(|(id, _)| id.clone()).collect();
-    let _ = blocking(move || {
-        for doc_id in &doc_ids {
-            corpus.delete_questions_for_document(doc_id)?;
-        }
-        Ok(())
-    })
-    .await;
+struct PriorReplaceState {
+    chunks: Vec<Chunk>,
+    questions: Vec<(String, String, String)>,
+    files: Vec<(String, Option<Vec<u8>>)>,
+    new_only_ids: Vec<String>,
 }
 
-/// Undo local SQLite rows written by an aborted replace build so a concurrent clear leaves
-/// no resurrected local chunks or question rows behind.
-async fn rollback_replaced_documents(
+fn snapshot_stored_files(
+    state: &AppState,
+    tenant_id: &str,
+    doc_ids: &[String],
+) -> Vec<(String, Option<Vec<u8>>)> {
+    let Ok(dir) = state.tenant_data.documents_dir(tenant_id) else {
+        return Vec::new();
+    };
+    doc_ids
+        .iter()
+        .map(|id| (id.clone(), std::fs::read(dir.join(id)).ok()))
+        .collect()
+}
+
+/// Undo local and remote writes made by a failed replace build and restore pre-existing SQLite
+/// chunks, pre-existing SQLite question rows, and pre-existing stored file contents.
+async fn rollback_failed_replace(
     state: &AppState,
     corpus: &std::sync::Arc<crate::corpus::TenantCorpus>,
     tenant_id: &str,
     documents: &[(String, String)],
-    new_chunk_ids: &[String],
+    prior: &PriorReplaceState,
 ) {
     let corpus_handle = corpus.clone();
-    let ids = new_chunk_ids.to_vec();
+    let restore = prior.chunks.clone();
+    let restore_q = prior.questions.clone();
+    let restore_files = prior.files.clone();
+    let new_only_ids = &prior.new_only_ids;
     let doc_ids: Vec<String> = documents.iter().map(|(id, _)| id.clone()).collect();
+    // Also delete any new-only chunk ids from SQLite so partial upserts are removed.
+    let extra_ids = prior.new_only_ids.clone();
+    let _ = blocking(move || -> ApiResult<()> {
+        if !extra_ids.is_empty() {
+            corpus_handle.delete_chunks(&extra_ids)?;
+        }
+        for doc_id in &doc_ids {
+            corpus_handle.delete_questions_for_document(doc_id)?;
+        }
+        if !restore.is_empty() {
+            corpus_handle.upsert_chunks(&restore)?;
+        }
+        if !restore_q.is_empty() {
+            corpus_handle.insert_questions(&restore_q)?;
+        }
+        Ok(())
+    })
+    .await;
+    for batch in new_only_ids.chunks(512) {
+        let _ = state.qdrant.delete_questions_for_chunks(tenant_id, batch).await;
+        let _ = state.qdrant.delete_chunks(tenant_id, batch).await;
+    }
+    // Restore prior stored files (or remove newly created files for docs that had none).
+    let tdata = state.tenant_data.clone();
+    let tid = tenant_id.to_string();
     let _ = blocking(move || {
+        if let Ok(dir) = tdata.documents_dir(&tid) {
+            for (doc_id, prev) in &restore_files {
+                let path = dir.join(doc_id);
+                match prev {
+                    Some(bytes) => {
+                        let _ = write_stored_file(&path, bytes);
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+    .await;
+    state.cache.invalidate_tenant(tenant_id);
+}
+
+/// Remove chunks/questions upserted by a build that raced with a cross-process corpus clear,
+/// without resurrecting pre-clear `prior_chunks`.
+async fn cleanup_after_concurrent_clear(
+    state: &AppState,
+    corpus: &std::sync::Arc<crate::corpus::TenantCorpus>,
+    tenant_id: &str,
+    documents: &[(String, String)],
+    all_chunks: &[Chunk],
+    prior_questions: &[(String, String, String)],
+) {
+    let chunk_ids: Vec<String> = all_chunks.iter().map(|c| c.id.clone()).collect();
+    for batch in chunk_ids.chunks(512) {
+        let _ = state.qdrant.delete_questions_for_chunks(tenant_id, batch).await;
+        let _ = state.qdrant.delete_chunks(tenant_id, batch).await;
+    }
+    let corpus_handle = corpus.clone();
+    let ids = chunk_ids;
+    let doc_ids: Vec<String> = documents.iter().map(|(id, _)| id.clone()).collect();
+    let _ = blocking(move || -> ApiResult<()> {
         corpus_handle.delete_chunks(&ids)?;
         for doc_id in &doc_ids {
             corpus_handle.delete_questions_for_document(doc_id)?;
@@ -699,37 +885,7 @@ async fn rollback_replaced_documents(
         Ok(())
     })
     .await;
-
-    // Best-effort removal of local metadata/files belonging to this aborted build, but only
-    // for files still matching this build's content (never clobber a newer build's files).
-    let tenant_data = state.tenant_data.clone();
-    let tid = tenant_id.to_string();
-    let entries: Vec<(String, String)> = documents
-        .iter()
-        .map(|(id, text)| (id.clone(), crate::ingest_files::sha256_hex(text.as_bytes())))
-        .collect();
-    let _ = blocking(move || -> ApiResult<()> {
-        let mut hashes = tenant_data.file_hashes(&tid)?;
-        let mut changed = false;
-        for (doc_id, hash) in &entries {
-            if hashes.get(doc_id).map(String::as_str) == Some(hash.as_str()) {
-                hashes.remove(doc_id);
-                changed = true;
-            }
-            let dir = tenant_data.documents_dir(&tid)?;
-            let path = dir.join(doc_id);
-            if let Ok(bytes) = std::fs::read(&path) {
-                if crate::ingest_files::sha256_hex(&bytes) == *hash {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-        }
-        if changed {
-            let _ = tenant_data.save_file_hashes(&tid, &hashes);
-        }
-        Ok(())
-    })
-    .await;
+    let _ = prior_questions;
     state.cache.invalidate_tenant(tenant_id);
 }
 
@@ -930,6 +1086,7 @@ mod tests {
             question_points: 3,
             chunks_removed: 1,
             errors: Vec::new(),
+            no_questions_generated: false,
         };
         let detail = outcome.detail();
         assert_eq!(detail["total_documents"], 3);

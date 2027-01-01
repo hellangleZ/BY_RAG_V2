@@ -259,7 +259,11 @@ async fn question_generation_is_optional_and_fails_softly() {
     assert_eq!(app.mock.count("llm.responses"), 0);
     assert_eq!(response["detail"]["total_questions"], 0);
 
-    // Requested but failing: chunks are still indexed.
+    // Requested but LLM failing: PR #2 raises -> sanitized non-200 and ZERO new commits
+    // (pre-existing `a.md` from the first build remains intact, `b.md` is never persisted).
+    let (_, me) = app.get("/api/me", Some(&token)).await;
+    let tenant = TestApp::tenant_of(&me);
+    let chunks_before = app.chunk_count(&tenant).unwrap_or(0);
     let (status, response) = app
         .post(
             "/api/build",
@@ -270,12 +274,11 @@ async fn question_generation_is_optional_and_fails_softly() {
             }),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    assert_eq!(response["status"], "partial_success");
-    assert_eq!(response["detail"]["total_documents"], 1);
-    assert_eq!(response["detail"]["total_questions"], 0);
-    assert_eq!(response["detail"]["errors"].as_array().unwrap().len(), 1);
+    assert_ne!(status, StatusCode::OK, "{response}");
+    assert_ne!(response["status"], "partial_success", "{response}");
     assert!(!response.to_string().contains("llm down"), "{response}");
+    assert_eq!(app.chunk_count(&tenant).unwrap_or(0), chunks_before, "failed Q2Q must commit zero new chunks");
+    assert_eq!(app.mock.count("qdrant.documents.upsert"), 1, "b.md must never be upserted to Qdrant");
 }
 
 #[tokio::test]

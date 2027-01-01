@@ -505,7 +505,8 @@ async fn build_unconfigured_embedding_service_returns_503() {
 
 #[tokio::test]
 async fn multipart_llm_unconfigured_still_indexes_chunks() {
-    // Construct state without LLM_BASE_URL to confirm graceful no-questions behavior.
+    // PR #2 Finding 11: LLM unconfigured makes question_generator return `[]`, and
+    // `build_or_update_database` returns `"No new questions generated..."` with ZERO commits.
     let mock = common::Mock::start().await;
     let dir = tempfile::tempdir().unwrap();
     let config = byrag_rag::Config::from_lookup(|key| match key {
@@ -536,12 +537,21 @@ async fn multipart_llm_unconfigured_still_indexes_chunks() {
         }],
         vec![1000],
         true,
-        true, // generate_questions=true but LLM unconfigured -> graceful []
+        true, // generate_questions=true with LLM unconfigured -> [] -> PR #2 status, zero commits
     )
     .await
-    .expect("ingest succeeds without LLM");
-    assert_eq!(res["status"], "Vector database built/updated successfully.");
+    .expect("unconfigured LLM mirrors Python returning no new questions (HTTP 200)");
+    assert_eq!(
+        res["status"],
+        "No new questions generated from the new documents."
+    );
     assert_eq!(res["total_questions"], 0);
+    assert_eq!(res["total_documents"], 0);
+    assert_eq!(mock.count("qdrant.documents.upsert"), 0, "no Qdrant doc points committed");
+    let user_files: Vec<_> = std::fs::read_dir(dir.path().join("td/tenant_a/documents"))
+        .map(|it| it.filter_map(|e| e.ok()).map(|e| e.file_name()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    assert!(user_files.is_empty(), "no user files committed: {user_files:?}");
 }
 
 #[tokio::test]
