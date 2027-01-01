@@ -125,37 +125,26 @@ async fn resolve_sync_route_service_key(
         .ok_or_else(|| ApiError::unauthorized(INVALID_CREDENTIALS))?;
     let header_tenant = non_empty_header(headers, HEADER_TENANT_ID);
 
-    // Always check the key first (wrong key -> 401), then verify tenant binding (mismatch -> 403).
-    let scope = authenticate_service_key(state, key, header_tenant)?;
-
-    if let Some(raw_ext) = header_tenant {
-        let ext_tenant = crate::tenant_projection::validate_external_tenant_input(raw_ext)?;
-        let store = state.tenant_projection.clone();
-        let actor_user_id = non_empty_header(headers, HEADER_ACTOR_USER_ID).map(str::to_string);
-        let workspace_id = non_empty_header(headers, HEADER_WORKSPACE_ID).map(str::to_string);
-        return blocking(move || {
-            let projection = store.resolve_tenant(&ext_tenant, workspace_id.as_deref())?;
-            store.principal_for_external_user(&projection, actor_user_id.as_deref())
-        })
-        .await;
-    }
-
-    // No X-Tenant-Id on a sync route: target tenant comes from body/query in the handler.
-    match scope {
+    // On sync routes, authenticate the service key itself (wrong key -> 401; per-tenant
+    // key bound to a different X-Tenant-Id header -> 403) WITHOUT requiring the target
+    // tenant or X-Actor-User-Id to be active — otherwise admins could not reactivate
+    // deactivated tenants or users. Per-request tenant/body/query authorization runs
+    // in each sync handler via `resolve_sync_caller` + `ensure_tenant_access_async`.
+    match authenticate_service_key(state, key, header_tenant)? {
         ServiceKeyScope::Master => Ok(Principal {
-            username: "tenant-sync-master".to_string(),
-            tenant_id: "tenant-sync-master".to_string(),
+            username: "tenant-sync-master-key".to_string(),
+            tenant_id: "tenant-sync-master-key".to_string(),
         }),
-        ServiceKeyScope::Bound(bound) => {
-            let store = state.tenant_projection.clone();
-            blocking(move || {
-                let projection = store.resolve_tenant(&bound, None)?;
-                store.principal_for_external_user(&projection, None)
-            })
-            .await
-        }
+        ServiceKeyScope::Bound(bound) => Ok(Principal {
+            username: "tenant-sync-scoped-key".to_string(),
+            tenant_id: format!("bound:{}", sha256_short(&bound)),
+        }),
         ServiceKeyScope::None => Err(ApiError::unauthorized(INVALID_CREDENTIALS)),
     }
+}
+
+fn sha256_short(value: &str) -> String {
+    crate::tenant_projection::sha256_hex(value)[..16].to_string()
 }
 
 async fn resolve_bearer(state: &AppState, header_value: &str) -> ApiResult<Principal> {

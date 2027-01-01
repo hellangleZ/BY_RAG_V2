@@ -156,6 +156,20 @@ impl TenantProjectionStore {
                 .unchecked_transaction()
                 .map_err(|err| ApiError::internal("begin projection transaction", err))?;
 
+            // An explicitly deactivated tenant-level mapping blocks workspace requests
+            // unless an explicitly active per-workspace mapping overrides it.
+            if !requested_key.is_empty() {
+                if let Some(root) = load_tenant_projection(&transaction, &ext_tenant, "")? {
+                    if !root.is_active {
+                        let explicit_ws =
+                            load_tenant_projection(&transaction, &ext_tenant, requested_key)?;
+                        if explicit_ws.is_none() {
+                            return Ok(root);
+                        }
+                    }
+                }
+            }
+
             // Explicit per-workspace mapping always takes precedence (even when the
             // server default isolation differs).
             if !requested_key.is_empty() {

@@ -1371,6 +1371,44 @@ async fn single_provider_oidc_env_and_tenant_deactivation_work() {
         )
         .await;
     assert_eq!(status, 403);
+
+    // Workspace-scoped requests under a deactivated tenant are also blocked (403),
+    // and do NOT get implicitly auto-provisioned as active workspaces.
+    let (status, _) = app
+        .send_headers(
+            "GET",
+            "/api/me",
+            &projection_headers(MASTER_KEY, "corp-x", Some("eng"), Some("other")),
+            None,
+        )
+        .await;
+    assert_eq!(status, 403);
+
+    // Master key CAN reactivate a deactivated tenant via sync API even when X-Tenant-Id
+    // header is present and target users are deactivated.
+    let (status, react) = app
+        .send_headers(
+            "POST",
+            "/api/tenant/sync/tenants",
+            &[
+                ("X-Byrag-Tenant-Key", MASTER_KEY),
+                ("X-Tenant-Id", "corp-x"),
+                ("X-Actor-User-Id", "other"),
+            ],
+            Some(json!({ "external_tenant_id": "corp-x", "is_active": true })),
+        )
+        .await;
+    assert_eq!(status, 200, "reactivation via sync API failed: {react}");
+    assert_eq!(react["is_active"], true);
+    let (status, _) = app
+        .send_headers(
+            "GET",
+            "/api/me",
+            &[(auth.0.as_str(), auth.1.as_str())],
+            None,
+        )
+        .await;
+    assert_eq!(status, 200);
 }
 
 #[test]

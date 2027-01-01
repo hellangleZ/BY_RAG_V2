@@ -194,7 +194,7 @@ Setting `is_active: false` via `/api/tenant/sync/users` updates **both** `extern
 * In-flight service-key calls using `X-Actor-User-Id: <deactivated user>` are immediately rejected with **403** on the very next request.
 * A still-unexpired external OIDC JWT for that user is rejected with **403**.
 * Even a native BY_RAG HS256 JWT issued for that local user is rejected with **403** (because `AuthStore::authenticate` also checks `users.is_active`).
-* Re-sending `is_active: true` reactivates all three simultaneously.
+* Re-sending `is_active: true` reactivates all three simultaneously. Sync endpoints authenticate the service key itself on entry, so a master key can still call `POST /api/tenant/sync/users` / `POST /api/tenant/sync/tenants` to reactivate a deactivated user or tenant even when passing their `X-Tenant-Id` header (normal protected routes such as `/api/me` stay blocked with 403 until reactivation).
 
 ---
 

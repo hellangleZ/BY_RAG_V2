@@ -194,7 +194,7 @@ local_username = "ext_" + hex_lower(SHA-256("{len(internal_tenant_id)}:{internal
 * 正在飞行中的携带 `X-Actor-User-Id: <已停用用户>` 的服务密钥请求，下一次请求立即收到 **403**；
 * 该用户手中**尚未过期的外部 OIDC JWT** 同样立即收到 **403**；
 * 即使是给该本地用户签发的 **BY_RAG 原生 HS256 JWT** 也会立即收到 **403**（因为 `AuthStore::authenticate` 同样检查 `users.is_active`）；
-* 重新发送 `is_active: true` 会同时恢复上述三处状态。
+* 重新发送 `is_active: true` 会同时恢复上述三处状态。同步接口（`/api/tenant/sync/*`）在入口处只校验服务密钥本身（以及租户专属密钥的绑定范围），不预先要求目标租户/目标用户处于启用状态，因此主密钥即使在请求头中带上已停用租户的 `X-Tenant-Id` 也能正常调用同步接口完成重新启用（普通业务路由如 `/api/me` 在恢复前仍会保持返回 403）。
 
 ---
 
