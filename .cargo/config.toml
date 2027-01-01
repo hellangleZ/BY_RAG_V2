@@ -1,0 +1,4 @@
+# Keep every build artifact inside rust/target (ignored via rust/.gitignore) so the
+# repository root needs no .gitignore change. Relative paths resolve against this file.
+[build]
+target-dir = "rust/target"

@@ -1,0 +1,26 @@
+[package]
+name = "byrag-bench"
+description = "Release-mode latency and throughput benchmark of the BY_RAG memory service (temporary data only)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "byrag-bench"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+byrag-memory.workspace = true
+byrag-types.workspace = true
+byrag-vector-adapter.workspace = true
+http-body-util.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tower.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }

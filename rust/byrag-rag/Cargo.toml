@@ -1,0 +1,43 @@
+[package]
+name = "byrag-rag"
+description = "BY_RAG_V2 document/graph Q&A: hybrid retrieval (Qdrant + SQLite FTS5), RRF fusion, rerank, decision routing, Neo4j graph context, Axum HTTP API."
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+
+[lib]
+name = "byrag_rag"
+path = "src/lib.rs"
+
+[[bin]]
+name = "byrag-rag-server"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query", "form", "multipart"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+tower = { version = "0.5", features = ["util"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "v5"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+dashmap = "6"
+jsonwebtoken = "9"
+bcrypt = "0.17"
+rand = "0.9"
+futures-util = "0.3"
+bytes = "1"
+http-body-util = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+

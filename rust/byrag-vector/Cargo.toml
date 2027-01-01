@@ -1,0 +1,29 @@
+[package]
+name = "byrag-vector"
+description = "Qdrant + Jina vector recall slice for the BY_RAG AMF-compatible memory service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "UNLICENSED"
+publish.workspace = true
+
+[lib]
+name = "byrag_vector"
+path = "src/lib.rs"
+
+[dependencies]
+futures-util.workspace = true
+hex.workspace = true
+reqwest = { workspace = true, features = ["json", "rustls-tls"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+# `test-util` provides the paused clock the query-vector cache tests advance.
+tokio = { workspace = true, features = ["test-util"] }
