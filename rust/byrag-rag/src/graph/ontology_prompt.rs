@@ -2,7 +2,7 @@
 //!
 //! Port of `graph_builder.py` (`origin/feat/fastapi-interface` `cf5edef`):
 //! - ontology-guided LLM extraction per chunk (bounded concurrency, `json_object` mode,
-//!   `GRAPH_MAX_TOKENS` default 4000, `temperature=0.2`, up to 1 contextual retry on failure);
+//!   `GRAPH_MAX_TOKENS` default 12000 (sized for reasoning models so thinking tokens do not exhaust the budget), `temperature=0.2`, up to 1 contextual retry on failure);
 //! - noise / generic-alias filtering via `Ontology::validate_and_normalize_canonical_rels`;
 //! - evidence-preserving upsert via `graph_store::write_chunk` (`ByragGraph` revision + undo
 //!   invalidation committed atomically with each chunk);
@@ -338,7 +338,10 @@ async fn extract_chunk_once(
     )
     .await
     .map_err(|_| format!("Chunk {chunk_index}: extraction failed (Timeout)."))?
-    .map_err(|_| format!("Chunk {chunk_index}: extraction failed (LlmError)."))?;
+    .map_err(|err| {
+        tracing::warn!(chunk = chunk_index, error = %err, "graph extraction llm.complete failed");
+        format!("Chunk {chunk_index}: extraction failed (LlmError).")
+    })?;
 
     let value = parse_chunk_json(&completion.text)
         .map_err(|_| format!("Chunk {chunk_index}: extraction failed (JsonDecodeError)."))?;
@@ -362,7 +365,7 @@ fn graph_max_tokens() -> u32 {
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|n| *n >= 256 && *n <= 32_768)
-        .unwrap_or(4000)
+        .unwrap_or(12_000)
 }
 
 fn sha256_hex(text: &str) -> String {
