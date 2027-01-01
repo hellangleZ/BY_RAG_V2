@@ -11,9 +11,9 @@
 
 #![allow(missing_docs)]
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -22,26 +22,28 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::sync::{watch, OnceCell, Semaphore};
+use tokio::task::JoinHandle;
 
 use crate::cache_tiered::{redis_string, RedisLink};
-use crate::chunking::{chunk_text, parse_chunk_sizes, MAX_CHUNK_SIZES};
+use crate::chunking::{parse_chunk_sizes, MAX_CHUNK_SIZES};
 use crate::error::{ApiError, ApiResult};
 use crate::graph::ontology_prompt::{
-    build_ontology_graph, OntologyGraphBuildOutcome, MAX_ONTOLOGY_BUILD_TEXT_CHARS,
+    build_ontology_graph, enforce_graph_chunk_limit, OntologyGraphBuildOutcome,
+    MAX_ONTOLOGY_BUILD_TEXT_CHARS,
 };
 use crate::ingest_files::{
     basename_of as basename_or_self, check_extension_and_encoding, check_file_size,
     extract_plain_text,
 };
 use crate::ingest_pipeline::{
-    check_build_rate_limit, check_ingest_services, effective_max_file_bytes,
-    enforce_chunk_estimate, enforce_parsed_chunk_sizes, ingest_files, is_plain_text_filename,
-    parse_multipart_upload, IngestFile,
+    check_build_rate_limit, effective_max_file_bytes, enforce_chunk_estimate,
+    enforce_parsed_chunk_sizes, ingest_files, is_plain_text_filename, parse_multipart_upload,
+    IngestFile,
 };
 use crate::state::AppState;
 use crate::url_fetch::GraphBuildFn;
-use crate::util::now_rfc3339;
+use crate::util::{blocking, now_rfc3339, validate_tenant_id};
 
 const REDIS_QUEUE_KEY: &str = "byrag:jobs:queue";
 const REDIS_JOB_PREFIX: &str = "byrag:jobs:state:";
@@ -52,25 +54,14 @@ const DEFAULT_LOCAL_INFLIGHT_PER_TENANT: usize = 50;
 const ACTIVE_JOB_STATUSES: [&str; 2] = ["queued", "running"];
 const JOB_TTL_SECS: u64 = 86_400;
 const HEARTBEAT_TTL_SECS: u64 = 20;
+const HEARTBEAT_REFRESH_INTERVAL_SECS: u64 = 5;
+const LOCAL_ONLY_IDS_CAP: usize = 800;
 const DEFAULT_LOCAL_WORKERS: usize = 4;
 
 /// Node identifier shared by workers and local jobs (`NODE_ID` or `<hostname>-<pid>`).
 pub fn node_id() -> &'static str {
     static NODE_ID: OnceLock<String> = OnceLock::new();
-    NODE_ID.get_or_init(|| {
-        std::env::var("NODE_ID")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                let host = std::fs::read_to_string("/etc/hostname")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "byrag-node".to_string());
-                format!("{host}-{}", std::process::id())
-            })
-    })
+    NODE_ID.get_or_init(crate::util::node_id)
 }
 
 /// Progress callback `(percent, message)` used by job executors.
@@ -190,31 +181,38 @@ impl LocalStore {
         }
     }
 
-    fn inflight_count(&self, tenant_id: &str) -> usize {
-        self.tenants
+    fn ensure_capacity_excluding(&self, tenant_id: &str, except_job_id: &str) -> ApiResult<()> {
+        let inflight = self
+            .tenants
             .get(tenant_id)
             .map(|jobs| {
                 jobs.entries
-                    .values()
-                    .filter(|(_, rec)| {
-                        rec.get("status")
-                            .and_then(Value::as_str)
-                            .map(|s| ACTIVE_JOB_STATUSES.contains(&s))
-                            .unwrap_or(false)
+                    .iter()
+                    .filter(|(jid, (_, rec))| {
+                        jid.as_str() != except_job_id
+                            && rec
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .map(|st| ACTIVE_JOB_STATUSES.contains(&st))
+                                .unwrap_or(false)
                     })
                     .count()
             })
-            .unwrap_or(0)
-    }
-
-    fn ensure_capacity(&self, tenant_id: &str) -> ApiResult<()> {
-        let inflight = self.inflight_count(tenant_id);
+            .unwrap_or(0);
         if inflight >= self.max_inflight_per_tenant {
             return Err(ApiError::too_many_requests(format!(
                 "Too many in-flight jobs for this tenant ({inflight}); retry once some finish."
             )));
         }
         Ok(())
+    }
+
+    fn remove(&mut self, tenant_id: &str, job_id: &str) {
+        if let Some(jobs) = self.tenants.get_mut(tenant_id) {
+            if let Some((seq, _)) = jobs.entries.remove(job_id) {
+                jobs.by_seq.remove(&seq);
+            }
+        }
     }
 
     fn get(&self, tenant_id: &str, job_id: &str) -> Option<Value> {
@@ -256,7 +254,43 @@ struct JobQueueInner {
     /// Job IDs executing locally on THIS node after a queue `LPUSH` failure.
     /// Reads on this node consult local memory FIRST so a pre-written Redis `queued`
     /// snapshot (if cleanup failed) can never mask local progress/completion.
-    local_only_ids: Mutex<HashSet<String>>,
+    local_only_ids: Mutex<LocalOnlyTracker>,
+}
+
+/// Bounded FIFO tracker of local-only job IDs. Pruning removes finished records'
+/// IDs first and never wipes the whole set (`clear()`) or drops active IDs in batch.
+#[derive(Default)]
+struct LocalOnlyTracker {
+    order: VecDeque<String>,
+    active: HashMap<String, bool>,
+}
+
+impl LocalOnlyTracker {
+    fn contains(&self, job_id: &str) -> bool {
+        self.active.contains_key(job_id)
+    }
+
+    fn mark(&mut self, job_id: &str, is_active: bool) {
+        if job_id.is_empty() {
+            return;
+        }
+        if self.active.insert(job_id.to_string(), is_active).is_none() {
+            self.order.push_back(job_id.to_string());
+        }
+        while self.order.len() > LOCAL_ONLY_IDS_CAP {
+            // Find the oldest finished entry and evict only that one.
+            let pos = self.order.iter().position(|id| {
+                self.active.get(id).map(|active| !*active).unwrap_or(true)
+            });
+            let Some(pos) = pos else {
+                // Every entry is still active: refuse to evict any active local-only job.
+                break;
+            };
+            if let Some(removed) = self.order.remove(pos) {
+                self.active.remove(&removed);
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for JobQueue {
@@ -324,7 +358,7 @@ impl JobQueue {
                 hooks: Mutex::new(JobExecutorHooks::default()),
                 forced_local: false,
                 redis_healthy: std::sync::atomic::AtomicBool::new(is_redis),
-                local_only_ids: Mutex::new(HashSet::new()),
+                local_only_ids: Mutex::new(LocalOnlyTracker::default()),
             }),
         };
         if is_redis {
@@ -533,16 +567,17 @@ impl JobQueue {
         self.inner
             .local_only_ids
             .lock()
-            .map(|set| set.contains(job_id))
+            .map(|tracker| tracker.contains(job_id))
             .unwrap_or(false)
     }
 
     fn mark_local_only(&self, job_id: &str) {
-        if let Ok(mut set) = self.inner.local_only_ids.lock() {
-            if set.len() >= 800 {
-                set.clear();
-            }
-            set.insert(job_id.to_string());
+        self.mark_local_only_with_state(job_id, true);
+    }
+
+    fn mark_local_only_with_state(&self, job_id: &str, is_active: bool) {
+        if let Ok(mut tracker) = self.inner.local_only_ids.lock() {
+            tracker.mark(job_id, is_active);
         }
     }
 
@@ -626,8 +661,21 @@ impl JobQueue {
         }
 
         if !used_redis {
-            self.ensure_local_capacity(tenant_id)?;
-            self.save_local(&record);
+            // Atomic capacity check + insert under ONE lock acquisition (fixes TOCTOU race).
+            {
+                let mut store = self
+                    .inner
+                    .local
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Err(err) = store.ensure_capacity_excluding(tenant_id, &job_id) {
+                    // Roll back the pre-written queued row from a failed Redis attempt so a
+                    // subsequent submit is not self-blocked.
+                    store.remove(tenant_id, &job_id);
+                    return Err(err);
+                }
+                store.insert(record.clone());
+            }
             let queue = self.clone();
             let initial = record.clone();
             let kind = job_type.to_string();
@@ -646,15 +694,6 @@ impl JobQueue {
     /// Insert or update a record in the local store directly (test helper mirroring Python `_save_job_local`).
     pub fn put_local_record_for_test(&self, record: Value) {
         self.save_local(&record);
-    }
-
-    fn ensure_local_capacity(&self, tenant_id: &str) -> ApiResult<()> {
-        let store = self
-            .inner
-            .local
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        store.ensure_capacity(tenant_id)
     }
 
     async fn run_local_job(
@@ -820,8 +859,14 @@ impl JobQueue {
             }
         }
         self.save_local(snapshot);
-        self.mark_local_only(
+        let is_active = snapshot
+            .get("status")
+            .and_then(Value::as_str)
+            .map(|status| ACTIVE_JOB_STATUSES.contains(&status))
+            .unwrap_or(false);
+        self.mark_local_only_with_state(
             snapshot.get("job_id").and_then(Value::as_str).unwrap_or_default(),
+            is_active,
         );
     }
 
@@ -946,14 +991,8 @@ impl JobQueue {
         merged
     }
 
-    /// Run one `byrag-worker` loop iteration against Redis (also used in tests).
-    pub(crate) async fn run_redis_worker_once(
-        &self,
-        state: &Arc<AppState>,
-        link: &RedisLink,
-    ) -> anyhow::Result<bool> {
-        self.bind_state(state);
-        // 1. Publish heartbeat (20s TTL).
+    /// Publish one heartbeat (`SETEX byrag:workers:hb:<node_id> 20 ...`).
+    pub(crate) async fn publish_heartbeat(link: &RedisLink) -> anyhow::Result<()> {
         let hb_key = format!("{REDIS_WORKER_HEARTBEAT_PREFIX}{}", node_id());
         let hb = json!({
             "worker_id": node_id(),
@@ -971,8 +1010,57 @@ impl JobQueue {
         )
         .await
         .map_err(|err| anyhow::anyhow!("heartbeat SETEX failed: {err}"))?;
+        Ok(())
+    }
 
-        // 2. BRPOP with 3s timeout.
+    /// Spawn a background heartbeat task independent of `BRPOP` / job execution.
+    pub(crate) fn spawn_heartbeat_task(
+        link: &RedisLink,
+        mut hb_stop: watch::Receiver<bool>,
+    ) -> JoinHandle<()> {
+        let link = link.clone();
+        tokio::spawn(async move {
+            loop {
+                if *hb_stop.borrow() {
+                    break;
+                }
+                if let Err(err) = Self::publish_heartbeat(&link).await {
+                    tracing::debug!(error = %err, "worker heartbeat refresh failed");
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(HEARTBEAT_REFRESH_INTERVAL_SECS)) => {}
+                    _ = hb_stop.changed() => {
+                        if *hb_stop.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    /// Run one `byrag-worker` loop iteration: acquire semaphore permit BEFORE `BRPOP`,
+    /// then pop one envelope and spawn execution tracked by `handles`.
+    pub(crate) async fn run_redis_worker_once(
+        &self,
+        state: &Arc<AppState>,
+        link: &RedisLink,
+        handles: &mut Vec<JoinHandle<()>>,
+    ) -> anyhow::Result<bool> {
+        self.bind_state(state);
+        // Acquire semaphore permit BEFORE calling BRPOP (and before any inline network op) so a
+        // saturated worker never starves peers. Periodic heartbeats run on `spawn_heartbeat_task`.
+        let permit = self
+            .inner
+            .semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|err| anyhow::anyhow!("worker semaphore closed: {err}"))?;
+        if let Err(err) = Self::publish_heartbeat(link).await {
+            tracing::debug!(error = %err, "worker inline heartbeat failed");
+        }
+
         let popped = link
             .query_blocking(
                 redis::cmd("BRPOP").arg(REDIS_QUEUE_KEY).arg(3),
@@ -980,20 +1068,34 @@ impl JobQueue {
             )
             .await
             .map_err(|err| anyhow::anyhow!("BRPOP failed: {err}"))?;
+        let dispatched = self
+            .dispatch_popped_envelope(link, popped, permit, handles)
+            .await;
+        Ok(dispatched)
+    }
+
+    /// Dispatch a popped Redis `BRPOP` reply into a tracked spawned task holding `permit`.
+    pub(crate) async fn dispatch_popped_envelope(
+        &self,
+        link: &RedisLink,
+        popped: redis::Value,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        handles: &mut Vec<JoinHandle<()>>,
+    ) -> bool {
         let redis::Value::Array(items) = popped else {
-            return Ok(false);
+            return false;
         };
         if items.len() < 2 {
-            return Ok(false);
+            return false;
         }
         let Some(raw_env) = redis_string(&items[1]) else {
-            return Ok(false);
+            return false;
         };
         let env: Value = match serde_json::from_str(&raw_env) {
             Ok(env) => env,
             Err(err) => {
                 tracing::warn!(error = %err, "skipping malformed job envelope in Redis");
-                return Ok(false);
+                return false;
             }
         };
         let job_id = env
@@ -1002,7 +1104,7 @@ impl JobQueue {
             .unwrap_or_default()
             .to_string();
         if job_id.is_empty() {
-            return Ok(false);
+            return false;
         }
         let job_type = env
             .get("job_type")
@@ -1023,7 +1125,6 @@ impl JobQueue {
             .ok()
             .and_then(|v| redis_string(&v))
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
-        let queue = self.clone();
         let record = existing.unwrap_or_else(|| {
             json!({
                 "job_id": job_id,
@@ -1040,9 +1141,9 @@ impl JobQueue {
                 "error": Value::Null,
             })
         });
-        let link_for_job = clone_redis_link(link);
-        let permit = self.inner.semaphore.clone().acquire_owned().await;
-        tokio::spawn(async move {
+        let queue = self.clone();
+        let link_for_job = link.clone();
+        handles.push(tokio::spawn(async move {
             let _permit = permit;
             queue
                 .run_record(
@@ -1054,8 +1155,75 @@ impl JobQueue {
                     Some(&link_for_job),
                 )
                 .await;
-        });
-        Ok(true)
+        }));
+        true
+    }
+
+    /// Shared Redis worker loop: periodic independent heartbeat task + permit-before-BRPOP
+    /// puller + graceful drain of all in-flight job `JoinHandle`s on shutdown.
+    pub(crate) async fn drive_redis_worker_until(
+        &self,
+        state: Arc<AppState>,
+        link: &RedisLink,
+        mut stop: watch::Receiver<bool>,
+    ) {
+        self.bind_state(&state);
+        let (hb_stop_tx, hb_stop_rx) = watch::channel(false);
+        let hb_handle = Self::spawn_heartbeat_task(link, hb_stop_rx);
+
+        let mut handles: Vec<JoinHandle<()>> = Vec::new();
+        loop {
+            handles.retain(|h| !h.is_finished());
+            // Finished handles already completed; dropping them here is safe because we
+            // still hold their shared task effects in Redis, and on shutdown we await all.
+            if *stop.borrow() {
+                break;
+            }
+            let permit_result = tokio::select! {
+                res = self.inner.semaphore.clone().acquire_owned() => res,
+                _ = stop.changed() => break,
+            };
+            let Ok(permit) = permit_result else {
+                break;
+            };
+            if *stop.borrow() {
+                drop(permit);
+                break;
+            }
+            let mut brpop_cmd = redis::cmd("BRPOP");
+            brpop_cmd.arg(REDIS_QUEUE_KEY).arg(1);
+            let pop = link.query_blocking(&brpop_cmd, Duration::from_secs(1));
+            let popped = tokio::select! {
+                res = pop => res,
+                _ = stop.changed() => {
+                    drop(permit);
+                    break;
+                }
+            };
+            match popped {
+                Ok(val) => {
+                    self.dispatch_popped_envelope(link, val, permit, &mut handles)
+                        .await;
+                }
+                Err(err) => {
+                    drop(permit);
+                    tracing::warn!(error = %err, "worker BRPOP failed; backing off");
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                        _ = stop.changed() => break,
+                    }
+                }
+            }
+        }
+
+        // Graceful drain: stop pulling immediately, keep heartbeat alive while in-flight
+        // tasks finish, then stop heartbeat and return.
+        for handle in handles.drain(..) {
+            let _ = handle.await;
+        }
+        // Finished handles pruned earlier had `is_finished() == true`, so all in-flight tasks have now been awaited.
+        let _ = hb_stop_tx.send(true);
+        let _ = hb_handle.await;
     }
 }
 
@@ -1105,7 +1273,12 @@ pub async fn execute_job_payload(
 ) -> ApiResult<Value> {
     match job_type {
         "build_corpus" => {
-            let saved_paths: Vec<String> = payload
+            validate_tenant_id(tenant_id)?;
+            let tmp_dir_raw = payload.get("tmp_dir").and_then(Value::as_str);
+            let (staging_roots, validated_tmp_dir) =
+                resolve_job_staging_roots(state, tenant_id, tmp_dir_raw)?;
+
+            let saved_paths_raw: Vec<String> = payload
                 .get("saved_paths")
                 .and_then(Value::as_array)
                 .map(|arr| {
@@ -1115,22 +1288,39 @@ pub async fn execute_job_payload(
                         .collect()
                 })
                 .unwrap_or_default();
-            let tmp_dir = payload
-                .get("tmp_dir")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let chunk_sizes: Vec<usize> = match payload.get("chunk_sizes").and_then(Value::as_array) {
+            let validated_paths = match validate_job_saved_paths(&staging_roots, &saved_paths_raw) {
+                Ok(paths) => paths,
+                Err(err) => {
+                    cleanup_validated_tmp_dir(&staging_roots, &validated_tmp_dir).await;
+                    return Err(err);
+                }
+            };
+
+            let chunk_sizes: Vec<usize> = match payload
+                .get("chunk_sizes")
+                .and_then(Value::as_array)
+                .filter(|arr| !arr.is_empty())
+            {
                 Some(arr) => {
                     let parts: Option<Vec<String>> = arr
                         .iter()
                         .map(|v| v.as_u64().map(|n| n.to_string()))
                         .collect();
                     let Some(raw_parts) = parts else {
+                        cleanup_validated_tmp_dir(&staging_roots, &validated_tmp_dir).await;
                         return Err(ApiError::unprocessable(
                             "Invalid chunk size: must be a positive integer.",
                         ));
                     };
-                    parse_chunk_sizes(&raw_parts.join(","))?
+                    let parsed = enforce_parsed_chunk_sizes(&raw_parts.join(","))
+                        .and_then(|_| parse_chunk_sizes(&raw_parts.join(",")));
+                    match parsed {
+                        Ok(sizes) => sizes,
+                        Err(err) => {
+                            cleanup_validated_tmp_dir(&staging_roots, &validated_tmp_dir).await;
+                            return Err(err);
+                        }
+                    }
                 }
                 None => vec![1000],
             };
@@ -1150,7 +1340,7 @@ pub async fn execute_job_payload(
             let result = run_build_corpus(
                 state,
                 tenant_id,
-                &saved_paths,
+                &validated_paths,
                 chunk_sizes,
                 use_bm25,
                 generate_questions,
@@ -1160,12 +1350,9 @@ pub async fn execute_job_payload(
             )
             .await;
 
-            if let Some(dir) = tmp_dir {
-                // Only remove staging directories created by us (never arbitrary tenant files).
-                if dir.contains(".job_staging") || dir.starts_with("/tmp") {
-                    let _ = tokio::fs::remove_dir_all(PathBuf::from(&dir)).await;
-                }
-            }
+            // Python `finally:` removes `tmp_dir` — after validation it is provably inside
+            // `<tenant>/.job_staging/job_*`, so removal is safe on both success and failure.
+            cleanup_validated_tmp_dir(&staging_roots, &validated_tmp_dir).await;
             result
         }
         "build_graph" => {
@@ -1205,7 +1392,7 @@ pub async fn execute_job_payload(
 async fn run_build_corpus(
     state: &Arc<AppState>,
     tenant_id: &str,
-    saved_paths: &[String],
+    saved_paths: &[PathBuf],
     chunk_sizes: Vec<usize>,
     use_bm25: bool,
     generate_questions: bool,
@@ -1223,15 +1410,19 @@ async fn run_build_corpus(
     .await;
     let mut files = Vec::new();
     for path in saved_paths {
-        let path_obj = Path::new(path);
-        let bytes = tokio::fs::read(path_obj).await.map_err(|err| {
-            let name = path_obj
+        let path_buf = path.clone();
+        let bytes = tokio::fs::read(&path_buf).await.map_err(|err| {
+            let name = path
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("file");
             ApiError::bad_request(format!("Cannot read staged file {name}: {err}"))
         })?;
-        let name = basename_or_self(path);
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file")
+            .to_string();
         files.push(IngestFile { name, bytes });
     }
     progress(35, "正在提取文本并分块...").await;
@@ -1250,37 +1441,228 @@ async fn run_build_corpus(
     if also_build_graph {
         progress(70, "向量库构建完成，正在按本体同步抽取知识图谱...").await;
         for path in saved_paths {
-            let path_obj = Path::new(path);
-            let src_name = path_obj
+            let path_buf = path.clone();
+            let src_name = path
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("doc")
                 .to_string();
-            if let Ok(bytes) = tokio::fs::read(path_obj).await {
-                if let Ok(text) = extract_plain_text(&src_name, &bytes) {
-                    if text.trim().is_empty() {
-                        continue;
-                    }
-                    let gres = (hooks.graph_builder)(
-                        Arc::clone(state),
-                        tenant_id.to_string(),
-                        text,
-                        format!("{tenant_id}:{src_name}"),
-                        4000,
-                    )
-                    .await?;
-                    graph_summaries.push(json!({
-                        "source": src_name,
-                        "unique_entities": gres.unique_entities,
-                        "unique_relations": gres.unique_relations,
-                        "ontology": format!("{}@{}", gres.ontology_name, gres.ontology_version),
-                    }));
+            if let Ok(bytes) = tokio::fs::read(&path_buf).await {
+                let src_for_extract = src_name.clone();
+                let text_res = blocking(move || {
+                    Ok(extract_plain_text(&src_for_extract, &bytes).ok())
+                })
+                .await;
+                let Some(text) = text_res? else {
+                    continue;
+                };
+                if text.trim().is_empty() {
+                    continue;
                 }
+                let gres = (hooks.graph_builder)(
+                    Arc::clone(state),
+                    tenant_id.to_string(),
+                    text,
+                    format!("{tenant_id}:{src_name}"),
+                    4000,
+                )
+                .await?;
+                graph_summaries.push(json!({
+                    "source": src_name,
+                    "unique_entities": gres.unique_entities,
+                    "unique_relations": gres.unique_relations,
+                    "ontology": format!("{}@{}", gres.ontology_name, gres.ontology_version),
+                }));
             }
         }
     }
     progress(100, "构建任务完成").await;
     Ok(json!({ "corpus": vec_result, "graph": graph_summaries }))
+}
+
+/// Server-resolved `vectorizer_params` matching Python `api.py::resolve_vectorizer_params()`.
+/// Uses ONLY server environment/config values (never client input). Placed inside the Redis queue
+/// envelope `payload` only — NEVER inside `record` saved to Redis job state (`GET /api/jobs*`).
+pub fn server_vectorizer_params(state: &AppState) -> Value {
+    if let Some(base) = state
+        .config
+        .embedding
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+    {
+        let api_key = env_non_empty("EMBEDDING_API_KEY")
+            .unwrap_or_else(|| state.config.embedding.api_key.expose().to_string());
+        return json!({
+            "model_type": "openai_compatible",
+            "api_base": base,
+            "api_key": api_key,
+            "embedding_model": state.config.embedding.model,
+            "query_prefix": state.config.embedding.query_prefix,
+        });
+    }
+    if let (Some(endpoint), Some(key)) = (
+        env_non_empty("AZURE_OPENAI_ENDPOINT"),
+        env_non_empty("AZURE_OPENAI_API_KEY"),
+    ) {
+        return json!({
+            "model_type": "azure_openai",
+            "api_key": key,
+            "api_base": endpoint,
+            "api_version": env_non_empty("AZURE_OPENAI_API_VERSION")
+                .unwrap_or_else(|| "2023-05-15".to_string()),
+            "embedding_model": env_non_empty("AZURE_OPENAI_EMBEDDING_MODEL")
+                .unwrap_or_else(|| "text-embedding-ada-002".to_string()),
+        });
+    }
+    json!({
+        "model_type": "local",
+        "model_name": env_non_empty("DEFAULT_LOCAL_MODEL_NAME")
+            .unwrap_or_else(|| "all-MiniLM-L6-v2".to_string()),
+        "device": env_non_empty("DEFAULT_LOCAL_DEVICE").unwrap_or_else(|| "cpu".to_string()),
+    })
+}
+
+/// Resolve the allowed staging root(s) and canonical `tmp_dir` for a `build_corpus` envelope.
+///
+/// Security boundary:
+/// - `tenant_id` must pass `validate_tenant_id`.
+/// - `tmp_dir` (when present) must be an absolute path with no `..` components whose canonical
+///   form is a directory immediately inside a directory literally named `.job_staging`.
+/// - If that `.job_staging` lives under `TENANT_DATA_ROOT`, it must be inside `<tenant_id>/.job_staging`
+///   (or `<TENANT_DATA_ROOT>/.job_staging`), NEVER another tenant's directory.
+/// - Every canonical `saved_paths` file must then lie strictly inside the validated `.job_staging`
+///   root(s), so `/etc/passwd`, symlinks escaping staging, and other tenants' files are rejected.
+fn resolve_job_staging_roots(
+    state: &AppState,
+    tenant_id: &str,
+    tmp_dir: Option<&str>,
+) -> ApiResult<(Vec<PathBuf>, Option<PathBuf>)> {
+    validate_tenant_id(tenant_id)?;
+    let tenant_dir = state.tenant_data.tenant_dir(tenant_id)?;
+    let canonical_root = std::fs::canonicalize(&state.config.tenant_data_root)
+        .map_err(|err| ApiError::internal("canonicalize tenant data root", err))?;
+    let canonical_tenant_dir = std::fs::canonicalize(&tenant_dir)
+        .ok()
+        .filter(|canon| canon.starts_with(&canonical_root))
+        .unwrap_or_else(|| canonical_root.join(tenant_id));
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let primary_staging = canonical_tenant_dir.join(".job_staging");
+    let primary_canon = match std::fs::canonicalize(&primary_staging) {
+        Ok(canon) if canon.starts_with(&canonical_tenant_dir) => canon,
+        Ok(_) => {
+            return Err(ApiError::bad_request(
+                "Tenant .job_staging directory escapes the tenant boundary.",
+            ))
+        }
+        Err(_) => primary_staging,
+    };
+
+    let mut validated_tmp: Option<PathBuf> = None;
+    if let Some(raw) = tmp_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = Path::new(raw);
+        if !path.is_absolute() || contains_parent_or_nul(path) {
+            return Err(ApiError::bad_request("Invalid job tmp_dir path."));
+        }
+        match std::fs::canonicalize(path) {
+            Ok(canon_tmp) => {
+                if !canon_tmp.is_dir() {
+                    return Err(ApiError::bad_request("Job tmp_dir is not a directory."));
+                }
+                let parent = canon_tmp.parent().ok_or_else(|| {
+                    ApiError::bad_request("Job tmp_dir has no staging parent.")
+                })?;
+                if parent.file_name().and_then(|n| n.to_str()) != Some(".job_staging") {
+                    return Err(ApiError::bad_request(
+                        "Job tmp_dir must reside directly inside a .job_staging directory.",
+                    ));
+                }
+                if parent != canon_tmp {
+                    ensure_staging_not_other_tenant(parent, &canonical_root, tenant_id)?;
+                    if !roots.contains(&parent.to_path_buf()) {
+                        roots.push(parent.to_path_buf());
+                    }
+                }
+                validated_tmp = Some(canon_tmp);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                validated_tmp = None;
+            }
+            Err(_) => return Err(ApiError::bad_request("Job tmp_dir cannot be resolved.")),
+        }
+    }
+    roots.push(primary_canon);
+    Ok((roots, validated_tmp))
+}
+
+fn ensure_staging_not_other_tenant(
+    staging: &Path,
+    canonical_tenant_data_root: &Path,
+    tenant_id: &str,
+) -> ApiResult<()> {
+    if let Ok(rel) = staging.strip_prefix(canonical_tenant_data_root) {
+        let mut comps = rel.components();
+        let first = comps.next().and_then(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        });
+        match first {
+            Some(name) if name == tenant_id || name == ".job_staging" => Ok(()),
+            _ => Err(ApiError::bad_request(
+                "Job staging directory belongs to a different tenant.",
+            )),
+        }
+    } else {
+        Ok(())
+    }
+}
+
+fn contains_parent_or_nul(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, Component::ParentDir))
+        || path.to_string_lossy().contains('\0')
+}
+
+/// Validate every `saved_paths` entry: canonicalize and require a regular file strictly inside
+/// one of the allowed `.job_staging` roots (never `/etc/passwd` or another tenant's files).
+fn validate_job_saved_paths(roots: &[PathBuf], saved_paths: &[String]) -> ApiResult<Vec<PathBuf>> {
+    let mut out = Vec::with_capacity(saved_paths.len());
+    for raw in saved_paths {
+        let path = Path::new(raw);
+        if !path.is_absolute() || contains_parent_or_nul(path) {
+            return Err(ApiError::bad_request("Invalid staged file path in job payload."));
+        }
+        let canonical = std::fs::canonicalize(path).map_err(|_| {
+            ApiError::bad_request(format!(
+                "Staged file is missing or unreadable: {}",
+                basename_or_self(raw)
+            ))
+        })?;
+        if !canonical.is_file() {
+            return Err(ApiError::bad_request("Staged path is not a regular file."));
+        }
+        if !roots.iter().any(|root| canonical != *root && canonical.starts_with(root)) {
+            return Err(ApiError::bad_request(
+                "Staged file path is outside an allowed .job_staging directory.",
+            ));
+        }
+        out.push(canonical);
+    }
+    Ok(out)
+}
+
+async fn cleanup_validated_tmp_dir(roots: &[PathBuf], tmp_dir: &Option<PathBuf>) {
+    let Some(dir) = tmp_dir else {
+        return;
+    };
+    let Ok(canon) = std::fs::canonicalize(dir) else {
+        return;
+    };
+    if roots.iter().any(|root| canon != *root && canon.starts_with(root)) && canon.is_dir() {
+        let _ = tokio::fs::remove_dir_all(canon).await;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1316,8 +1698,9 @@ pub async fn submit_build_endpoint(
                 "Expected `multipart/form-data` upload with `files`.",
             ));
         }
+        // Validate payload BEFORE staging any files. Never require embedding/Qdrant env at submit
+        // (Python `/api/jobs/build` enqueues 202 and workers execute, matching `fresh_db` PR #2 tests).
         check_build_rate_limit(&s, &tenant_id)?;
-        check_ingest_services(&s)?;
         let form = parse_multipart_upload(&s, req).await?;
         if form.files.is_empty() {
             return Err(ApiError::unprocessable("At least one file is required."));
@@ -1371,6 +1754,7 @@ pub async fn submit_build_endpoint(
             "saved_paths": saved_paths,
             "tmp_dir": staging_dir.to_string_lossy(),
             "chunk_sizes": chunk_sizes,
+            "vectorizer_params": server_vectorizer_params(&s),
             "use_bm25": use_bm25,
             "generate_questions": generate_questions,
             "also_build_graph": also_build_graph,
@@ -1420,6 +1804,7 @@ pub async fn submit_graph_build_endpoint(
     s.jobs.bind_state(&s);
     let result: ApiResult<Value> = async {
         let tenant_id = caller_tenant(&req)?;
+        // 1. Content-Type -> 415 (before body schema parsing).
         let ct = req
             .headers()
             .get(header::CONTENT_TYPE)
@@ -1436,11 +1821,9 @@ pub async fn submit_graph_build_endpoint(
                 "Expected request with `Content-Type: application/json`",
             ));
         }
-        if !s.config.compat.disable_rate_limit && !s.rate_limiter.is_disabled() {
-            let lim = s.config.rate_limit.build_per_minute.min(10);
-            s.rate_limiter
-                .check_key("rate:jobs:graph-build", &format!("tenant:{tenant_id}"), lim)?;
-        }
+
+        // 2. Pydantic-equivalent schema bounds BEFORE rate limit (mirrors FastAPI validation
+        // running before slowapi's decorated view: 12x `text` of 200001 chars => `[422]*12`).
         let (_parts, body) = req.into_parts();
         const MAX_GRAPH_JOB_BODY_BYTES: usize = 2 * 1024 * 1024;
         let bytes = axum::body::to_bytes(body, MAX_GRAPH_JOB_BODY_BYTES)
@@ -1452,7 +1835,7 @@ pub async fn submit_graph_build_endpoint(
             })?;
         let payload: GraphJobBody = serde_json::from_slice(&bytes).map_err(|err| {
             if err.is_syntax() || err.is_eof() {
-                ApiError::bad_request(format!("Invalid JSON body: {err}"))
+                ApiError::unprocessable(format!("Invalid JSON body: {err}"))
             } else {
                 ApiError::unprocessable(format!("Invalid request body: {err}"))
             }
@@ -1466,20 +1849,28 @@ pub async fn submit_graph_build_endpoint(
                 "text must be at most {MAX_ONTOLOGY_BUILD_TEXT_CHARS} characters (got {text_chars})"
             )));
         }
+        if crate::util::char_len(&payload.source) > 256 {
+            return Err(ApiError::unprocessable(
+                "source must be at most 256 characters.",
+            ));
+        }
         if !(100..=50_000).contains(&payload.chunk_size) {
             return Err(ApiError::unprocessable(
                 "chunk_size must be between 100 and 50000.",
             ));
         }
         let chunk_size = payload.chunk_size as usize;
-        let max_chunks = s.config.graph.build_max_chunks.clamp(1, 2_500);
-        let chunks = chunk_text(&payload.text, chunk_size);
-        if chunks.len() > max_chunks {
-            return Err(ApiError::unprocessable(format!(
-                "text would be split into {} chunks, exceeding the limit of {max_chunks} (GRAPH_BUILD_MAX_CHUNKS)",
-                chunks.len()
-            )));
+
+        // 3. Per-tenant rate limit (runs AFTER schema validation, BEFORE fan-out cap).
+        if !s.config.compat.disable_rate_limit && !s.rate_limiter.is_disabled() {
+            let lim = s.config.rate_limit.build_per_minute.min(10);
+            s.rate_limiter
+                .check_key("rate:jobs:graph-build", &format!("tenant:{tenant_id}"), lim)?;
         }
+
+        // 4. Graph chunk fan-out cap with overlap=200 (identical to `/graph/build`).
+        enforce_graph_chunk_limit(&s, &payload.text, chunk_size)?;
+
         let job_payload = json!({
             "text": payload.text,
             "source": payload.source,
@@ -1592,8 +1983,8 @@ pub async fn active_workers(state: &AppState) -> Vec<Value> {
 }
 
 impl JobQueue {
-    /// Run one Redis worker loop iteration (heartbeat `SETEX` + `BRPOP` + dispatch)
-    /// against this queue's configured Redis backend.
+    /// Run one Redis worker loop iteration (heartbeat `SETEX` + permit-before-`BRPOP` + dispatch)
+    /// against this queue's configured Redis backend, awaiting spawned job handles before returning.
     pub async fn run_redis_worker_once_from_self(
         &self,
         state: &Arc<AppState>,
@@ -1601,7 +1992,12 @@ impl JobQueue {
         match &self.inner.backend {
             Backend::Redis { link } if !self.inner.forced_local => {
                 let link = link.clone();
-                self.run_redis_worker_once(state, &link).await
+                let mut handles = Vec::new();
+                let result = self.run_redis_worker_once(state, &link, &mut handles).await;
+                for handle in handles {
+                    let _ = handle.await;
+                }
+                result
             }
             _ => Err(anyhow::anyhow!(
                 "Redis backend is required to run standalone worker. Set JOB_BACKEND=redis and REDIS_URL."
@@ -1613,21 +2009,16 @@ impl JobQueue {
     pub async fn run_redis_worker_until(
         &self,
         state: Arc<AppState>,
-        mut stop: tokio::sync::watch::Receiver<bool>,
+        stop: watch::Receiver<bool>,
     ) {
-        loop {
-            if *stop.borrow() {
-                break;
+        match &self.inner.backend {
+            Backend::Redis { link } if !self.inner.forced_local => {
+                self.drive_redis_worker_until(state, link, stop).await;
             }
-            tokio::select! {
-                _ = async {
-                    if let Err(err) = self.run_redis_worker_once_from_self(&state).await {
-                        tracing::warn!(error = %err, "redis worker iteration failed");
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
-                } => {}
-                _ = stop.changed() => {
-                    if *stop.borrow() {
+            _ => {
+                let mut stop = stop;
+                while !*stop.borrow() {
+                    if stop.changed().await.is_err() {
                         break;
                     }
                 }
@@ -1776,7 +2167,7 @@ pub async fn run_worker_from_env() -> anyhow::Result<()> {
             hooks: Mutex::new(JobExecutorHooks::default()),
             forced_local: false,
             redis_healthy: std::sync::atomic::AtomicBool::new(true),
-            local_only_ids: Mutex::new(HashSet::new()),
+            local_only_ids: Mutex::new(LocalOnlyTracker::default()),
         }),
     };
     queue.bind_state(&state);
@@ -1788,21 +2179,20 @@ pub async fn run_worker_from_env() -> anyhow::Result<()> {
 async fn run_worker_loop_with_signals(queue: JobQueue, state: Arc<AppState>) {
     #[cfg(unix)]
     {
-        let mut sigint =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-        loop {
-            let stop = tokio::select! {
-                _ = worker_step(&queue, &state) => false,
-                _ = async { match sigint.as_mut() { Some(s) => s.recv().await, None => std::future::pending::<Option<()>>().await } } => true,
-                _ = async { match sigterm.as_mut() { Some(s) => s.recv().await, None => std::future::pending::<Option<()>>().await } } => true,
-            };
-            if stop {
-                tracing::info!("worker shutdown signal received; exiting cleanly");
-                break;
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let signal_task = tokio::spawn(async move {
+            let mut sigint =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = async { match sigint.as_mut() { Some(s) => s.recv().await, None => std::future::pending::<Option<()>>().await } } => {}
+                _ = async { match sigterm.as_mut() { Some(s) => s.recv().await, None => std::future::pending::<Option<()>>().await } } => {}
             }
-        }
+            let _ = stop_tx.send(true);
+        });
+        run_worker_loop_with(queue, state, Some(stop_rx)).await;
+        signal_task.abort();
     }
     #[cfg(not(unix))]
     {
@@ -1810,48 +2200,35 @@ async fn run_worker_loop_with_signals(queue: JobQueue, state: Arc<AppState>) {
     }
 }
 
-async fn worker_step(queue: &JobQueue, state: &Arc<AppState>) {
-    match &queue.inner.backend {
-        Backend::Redis { link } => {
-            if let Err(err) = queue.run_redis_worker_once(state, link).await {
-                tracing::warn!(error = %err, "worker loop iteration error; backing off");
-                tokio::time::sleep(Duration::from_millis(1000)).await;
-            }
-        }
-        Backend::Local => {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    }
-}
-
 /// Run the Redis worker loop until `stop` fires (or forever if `None`). Exposed for tests.
 pub async fn run_worker_loop_with(
     queue: JobQueue,
     state: Arc<AppState>,
-    stop: Option<tokio::sync::watch::Receiver<bool>>,
+    stop: Option<watch::Receiver<bool>>,
 ) {
-    let mut stop_rx = stop;
-    loop {
-        if let Some(rx) = stop_rx.as_ref() {
-            if *rx.borrow() {
-                break;
+    match stop {
+        Some(rx) => match &queue.inner.backend {
+            Backend::Redis { link } if !queue.inner.forced_local => {
+                queue.drive_redis_worker_until(state, link, rx).await;
             }
-        }
-
-        let step = worker_step(&queue, &state);
-
-        tokio::select! {
-            _ = step => {}
-            _ = async {
-                if let Some(rx) = stop_rx.as_mut() {
-                    let _ = rx.changed().await;
-                } else {
-                    std::future::pending::<()>().await;
+            _ => {
+                let mut rx = rx;
+                while !*rx.borrow() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
                 }
-            } => {
-                if let Some(rx) = stop_rx.as_ref() {
-                    if *rx.borrow() { break; }
+            }
+        },
+        None => {
+            match &queue.inner.backend {
+                Backend::Redis { link } if !queue.inner.forced_local => {
+                    let (_tx, rx) = watch::channel(false);
+                    queue.drive_redis_worker_until(state, link, rx).await;
                 }
+                _ => loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                },
             }
         }
     }
@@ -1978,28 +2355,28 @@ mod tests {
 
         // A tenant with a full in-flight queue is refused new submissions.
         assert_eq!(
-            store.ensure_capacity("C").unwrap_err().status(),
+            store.ensure_capacity_excluding("C", "new-job").unwrap_err().status(),
             StatusCode::TOO_MANY_REQUESTS
         );
-        store.ensure_capacity("A").unwrap();
+        store.ensure_capacity_excluding("A", "new-job").unwrap();
     }
 
     #[test]
     fn local_inflight_cap_enforced_for_capacity_2() {
         let mut store = LocalStore::new(2, 10);
         store.insert(job_record("t1", 1, "queued"));
-        assert!(store.ensure_capacity("t1").is_ok());
+        assert!(store.ensure_capacity_excluding("t1", "new").is_ok());
         store.insert(job_record("t1", 2, "running"));
-        let err = store.ensure_capacity("t1").unwrap_err();
+        let err = store.ensure_capacity_excluding("t1", "new").unwrap_err();
         assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(err
             .to_string()
             .contains("Too many in-flight jobs for this tenant (2)"));
         // Other tenants are unaffected.
-        assert!(store.ensure_capacity("t2").is_ok());
+        assert!(store.ensure_capacity_excluding("t2", "new").is_ok());
         // Finished jobs do not count toward in-flight capacity.
         store.insert(json!({"job_id": "t1".to_string() + "0001", "tenant_id": "t1", "status": "completed"}));
-        assert!(store.ensure_capacity("t1").is_ok());
+        assert!(store.ensure_capacity_excluding("t1", "new").is_ok());
     }
 
     #[test]
@@ -2034,6 +2411,110 @@ mod tests {
             assert!(v.get(key).is_some(), "missing key {key}");
         }
         assert_eq!(v["status"], "success");
+    }
+
+    #[tokio::test]
+    async fn concurrent_capacity_check_and_insert_is_atomic_under_one_lock() {
+        let store = Arc::new(Mutex::new(LocalStore::new(20, 200)));
+        let mut handles = Vec::new();
+        for i in 0..100u32 {
+            let store = Arc::clone(&store);
+            handles.push(tokio::task::spawn_blocking(move || {
+                let mut guard = store.lock().unwrap();
+                guard
+                    .ensure_capacity_excluding("t", &format!("j{i}"))
+                    .map(|_| {
+                        guard.insert(job_record("t", i, "queued"));
+                        true
+                    })
+                    .unwrap_or(false)
+            }));
+        }
+        let mut ok = 0;
+        for h in handles {
+            if h.await.unwrap() {
+                ok += 1;
+            }
+        }
+        assert_eq!(ok, 20, "exactly 20 concurrent inserts succeed with limit 20");
+        assert_eq!(store.lock().unwrap().list_for_tenant("t").len(), 20);
+    }
+
+    #[test]
+    fn local_only_tracker_evicts_finished_without_clearing_active_ids() {
+        let mut tracker = LocalOnlyTracker::default();
+        for i in 0..LOCAL_ONLY_IDS_CAP {
+            tracker.mark(&format!("done_{i}"), false);
+        }
+        assert_eq!(tracker.active.len(), LOCAL_ONLY_IDS_CAP);
+        for i in 0..100 {
+            tracker.mark(&format!("new_done_{i}"), false);
+        }
+        // Eviction removed only a small prefix of old finished IDs — never wholesale clear().
+        assert!(!tracker.contains("done_0"), "oldest finished id evicted first");
+        assert!(tracker.contains("done_799"), "most finished ids retained (no clear())");
+        assert!(tracker.contains("new_done_99"));
+        assert!(tracker.active.len() <= LOCAL_ONLY_IDS_CAP);
+
+        // Flooding with brand-new active IDs never evicts still-active local-only jobs when
+        // finished slots are available, and never calls `clear()`.
+        for i in 0..50 {
+            tracker.mark(&format!("active_{i}"), true);
+        }
+        for i in 0..50 {
+            assert!(tracker.contains(&format!("active_{i}")), "active id {i} retained");
+        }
+    }
+
+    #[tokio::test]
+    async fn redis_worker_acquires_semaphore_permit_before_brpop() {
+        // Point at closed local port 1: if BRPOP ran BEFORE semaphore acquisition, it would
+        // return a connection error almost immediately. While the sole permit is held by the test,
+        // `run_redis_worker_once` must stay pending on `acquire_owned()` and never touch Redis.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::Config::from_lookup(|k| match k {
+            "AUTH_DB_PATH" => Some(dir.path().join("auth.db").to_string_lossy().into_owned()),
+            "TENANT_DATA_ROOT" => Some(dir.path().join("td").to_string_lossy().into_owned()),
+            "BYRAG_AUTH_SECRET_KEY" => Some("s".into()),
+            _ => None,
+        });
+        let state = crate::state::AppState::new(cfg).unwrap();
+        let queue = JobQueue {
+            inner: Arc::new(JobQueueInner {
+                backend: Backend::Local,
+                redis_url: None,
+                local: Mutex::new(LocalStore::default()),
+                semaphore: Arc::new(Semaphore::new(1)),
+                state_ref: OnceCell::new(),
+                hooks: Mutex::new(JobExecutorHooks::default()),
+                forced_local: false,
+                redis_healthy: std::sync::atomic::AtomicBool::new(false),
+                local_only_ids: Mutex::new(LocalOnlyTracker::default()),
+            }),
+        };
+        let link = RedisLink::new(
+            "redis://127.0.0.1:1/0",
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        let permit = queue.inner.semaphore.clone().acquire_owned().await.unwrap();
+        let mut handles = Vec::new();
+        let after_release = {
+            let fut = queue.run_redis_worker_once(&state, &link, &mut handles);
+            tokio::pin!(fut);
+            let blocked = tokio::time::timeout(Duration::from_millis(400), &mut fut).await;
+            assert!(
+                blocked.is_err(),
+                "worker must block on semaphore permit BEFORE issuing BRPOP"
+            );
+            drop(permit);
+            tokio::time::timeout(Duration::from_secs(2), &mut fut).await
+        };
+        assert!(after_release.is_ok(), "unblocking permit releases the worker loop");
+        assert!(after_release.unwrap().is_err());
+        assert!(handles.is_empty(), "no job task was spawned for failed Redis connect");
     }
 
     #[test]
