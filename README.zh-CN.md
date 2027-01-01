@@ -70,7 +70,7 @@ cd BY_RAG_V2
 ./scripts/deploy-full-stack.sh up --roles amf
 ```
 
-完整文档：[中文全栈部署指南](docs/FULL_STACK_DEPLOYMENT.md) · [Full-Stack Deployment Guide (English)](docs/FULL_STACK_DEPLOYMENT.en.md)
+完整文档：[中文全栈部署指南](docs/FULL_STACK_DEPLOYMENT.md)（另见[企业租户投影与 `context_pack` MCP](docs/FULL_STACK_DEPLOYMENT.md#企业租户投影与-context_pack-mcp)） · [Full-Stack Deployment Guide (English)](docs/FULL_STACK_DEPLOYMENT.en.md)
 
 ---
 
@@ -273,6 +273,42 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/jobs/<job_id>
 3. 不携带任何身份头的请求使用 `Config` 默认作用域（HTTP 默认 `allow_actor_override=false`，本地 stdio 默认 `true`）。非 loopback 绑定请务必置于你自己的网关之后。
 
 完整说明见 [`rust/byrag-mcp/README.md`](rust/byrag-mcp/README.md)。
+
+### 全栈 Compose：企业租户投影、AMF 文档扇出与 `context_pack` MCP
+
+`Dockerfile.rust` 现已在 `byrag-rag-server`、`byrag-worker`、`byrag-mem` 之外同时打包 `byrag-mcp` 和 `byrag-mcp-http`。在 `docker-compose.full-stack.yml` 中，所有投影/扇出变量默认关闭或不改变现有行为，且 `byrag-mcp` 归属于**独立的 `mcp` profile（仅此一个 profile）**——默认的 `infra`/`byrag`/`amf` 启动绝不会拉起它。
+
+1. **租户投影密钥（`BYRAG_TENANT_PROJECTION_KEY`）**
+   - 全新部署：运行 `./scripts/init-full-stack-env.sh` 会在 `.env.full-stack` 中自动生成随机 `BYRAG_TENANT_PROJECTION_KEY`。它会同时传给 `byrag-api`、被 `byrag-mcp` 复用（`BYRAG_MCP_RAG_PROJECTION_KEY` 默认继承它）、被 `amf-gateway` 文档扇出复用（`AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY` 默认继承它）。
+   - **已有 `.env.full-stack` 不会被覆盖**：老部署请在 `.env.full-stack` 手动添加 `BYRAG_TENANT_PROJECTION_KEY=<openssl rand -hex 32 生成的值>`（跨机部署时各台机器必须填**同一个值**）。可选按租户密钥：`BYRAG_TENANT_SERVICE_KEYS='{"acme-corp":"key-acme"}'`。外部 OIDC 透传变量（`BYRAG_OIDC_PROVIDERS`、`BYRAG_OIDC_ISSUER`、`BYRAG_OIDC_AUDIENCE`、`BYRAG_OIDC_JWKS_URL`、`BYRAG_OIDC_TENANT_CLAIM`）也已接入（留空即禁用；`BYRAG_OIDC_TENANT_CLAIM` 留空时服务端默认使用 `tenant_id`）。
+
+2. **`BYRAG_TENANT_WORKSPACE_ISOLATION`：`separate`（默认）与 `shared` 的区别**
+   - **`separate`**（服务端与 Compose 默认值一致，透传 `${BYRAG_TENANT_WORKSPACE_ISOLATION:-separate}`）：每个 `(X-Tenant-Id, X-Workspace-Id)` 组合映射到独立的 `internal_tenant_id` 文档语料与图谱，不同 workspace 之间文档互相隔离、互不可见。
+   - **`shared`**：`X-Tenant-Id` 直接映射到该租户的文档语料，**不受 workspace 影响**（`tenant_projections` 中 `external_workspace_id = ''`，该外部租户下所有 workspace 共享同一语料）。干净的 `X-Tenant-Id`（`1..=40` 位 `[A-Za-z0-9_-]`，且非保留字 `anonymous`）会 **1:1 原样映射**为 `internal_tenant_id = X-Tenant-Id`（见 `derive_internal_tenant_id`）。因此，当企业的 AMF `tenant_id` 等于一个仅由 `[A-Za-z0-9_-]` 组成的干净 BY_RAG 租户 ID（UUID 形式，不含点号/冒号，且未作为独立的非投影原生账号注册——见下方防碰撞保护）时，候选 `internal_tenant_id` 与该 ID 完全一致，**无需重新入库即可直接读取该 `internal_tenant_id` 下的文档语料**（所有 workspace 共享）。
+     - *防碰撞保护（重要细节）*：自动分配逻辑绝不会抢占在 `tenants` 表中**已存在的非投影原生（native）BY_RAG 账号租户 ID** 或已绑定给其他投影的 ID——若该 ID 已被这类原生租户占用，会回退为 `<clean_prefix>_<hash8>`（见 `tenant_projection/store.rs` 的 `internal_id_taken` 与[租户投影指南](docs/TENANT_PROJECTION_AND_SYNC.zh-CN.md) §4.1）。因此，`shared` 模式下：干净的 `tenant_id` 若尚未作为非投影原生租户存在，则严格 `internal_tenant_id = tenant_id`；若 `tenant_id` 含点号等符号或撞上已有原生非投影租户，则会哈希为 `<clean_prefix>_<hash8>`（可通过 `GET /api/tenant/sync/tenants` 查看实际映射的 `internal_tenant_id`）。
+
+3. **开启 AMF 文档扇出（`AGENT_MEMORY_BYRAG_DOCS_FANOUT_ENABLED`）**
+   - 默认 `0`（关闭 —— 100% 向后兼容，AMF 只查 `byrag-mem`）。在 `.env.full-stack` 中改为 `AGENT_MEMORY_BYRAG_DOCS_FANOUT_ENABLED=1` 后，AMF 会在处理记忆/上下文请求时额外并发调用 BY_RAG `POST /api/retrieve`（纯检索，绝不调用 `/api/query` 或 LLM），并透传调用方的 `tenant_id` / `workspace_id` / `actor_user_id` 身份头。
+   - Compose 默认值开箱即用：`AGENT_MEMORY_BYRAG_DOCS_URL` 默认 `http://byrag-api:8000`（容器内网端口 `8000`），`AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY` 默认回退到 `BYRAG_TENANT_PROJECTION_KEY`（只需在 `.env` 配一个密钥）。另有 `AGENT_MEMORY_BYRAG_DOCS_TIMEOUT_MS`（默认 `2000`）和 `AGENT_MEMORY_BYRAG_DOCS_TOP_K`（默认 `5`）可调。
+
+4. **以 HTTP 启动 `byrag-mcp` 并调用 `context_pack`（`--profile mcp`）**
+   - `byrag-mcp` 容器内监听 `8099`，宿主机发布为 `${BIND_ADDR:-127.0.0.1}:${BYRAG_MCP_HOST_PORT:-18090}`，即 `POST http://127.0.0.1:18090/mcp`（存活检查 `GET /mcp/health`）。`deploy-full-stack.sh` 只管理 `infra,byrag,amf` 三种角色；要额外启用 MCP，请直接用 Compose 指定 profile：
+     ```bash
+     # 包含默认 infra/byrag/amf 并额外开启 mcp（不需要的 profile 可省略）：
+     docker compose --env-file .env.full-stack -f docker-compose.full-stack.yml \
+       --profile infra --profile byrag --profile amf --profile mcp up -d --build
+     ```
+   - 按请求携带租户身份调用 `context_pack`（`X-Byrag-Tenant-Key` 填 `BYRAG_TENANT_PROJECTION_KEY` 或 `BYRAG_MCP_TENANT_SERVICE_KEYS` 中该租户的专属 key，并携带 `X-Tenant-Id`）：
+     ```bash
+     KEY="$(grep '^BYRAG_TENANT_PROJECTION_KEY=' .env.full-stack | cut -d= -f2-)"
+     curl -fsS -X POST http://127.0.0.1:18090/mcp \
+       -H 'Content-Type: application/json' \
+       -H "X-Byrag-Tenant-Key: ${KEY}" \
+       -H 'X-Tenant-Id: acme-corp' \
+       -H 'X-Workspace-Id: default' \
+       -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"context_pack","arguments":{"query":"gRPC 客户端超时是多少？","top_k":5,"doc_top_k":5,"timeout_ms":2000}}}'
+     ```
+   - **安全警告 —— 无身份头时的默认作用域**：不携带任何身份头的请求也会被接受，并使用环境变量默认作用域执行（`BYRAG_MCP_TENANT_ID`=`tenant`、`BYRAG_MCP_WORKSPACE_ID`=`workspace`），文档侧使用 `BYRAG_MCP_RAG_PROJECTION_KEY`、记忆侧使用 `BYRAG_MCP_MEMORY_KEY`。`byrag-mcp-http` 对无身份头请求**没有额外的内置鉴权**——配置了默认作用域时务必保持 `BIND_ADDR=127.0.0.1`（仅本机回环），切勿直接暴露到局域网/公网（除非放在你自己的鉴权网关之后）。Compose 绝不会把 MCP 映射到宿主机 `8000` 端口。
 
 ---
 
