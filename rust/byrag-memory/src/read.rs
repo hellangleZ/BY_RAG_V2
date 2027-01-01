@@ -1,35 +1,34 @@
 //! `POST /v1/memory/read`: tier-shaped reads of stored memory.
 //!
-//! * `preferences` — `{key: value}` for the owner, or a single value when `key` is given
-//! * `stm` — list of items, latest last (default limit 15)
-//! * `wm` — the stored JSON object, or `null`
-//! * `graph` — delegates to search (tier `graph`, kind `kg_relation`, prefix
-//!   `graph/relations/`), forwarding `actor_user_id` / `actor_role`
-//! * `semantic` — `422` (semantic memories are read through search)
+//! * `preferences` — `{key: value}` native JSON map for the owner, or a single
+//!   native JSON value when `key` is given (`null` when absent).
+//! * `stm` — array of canonical 14-key STM items in chronological order (oldest
+//!   → newest, default limit 15 of the most recent items after filtering).
+//! * `semantic` — `422` (`"semantic memories are read through search"`).
+//! * `wm` / `graph` — `422` (`"Unsupported tier: ..."`, removed memory tiers).
 //!
-//! Private tiers follow the same isolation rules as search: only the owner (or an
-//! admin/owner role) may read them.
+//! All reads filter TTL-expired entries and (unless `include_superseded` is
+//! `true`) superseded entries, plus optional `as_of` (record time) and `valid_at`
+//! (event/valid time) point-in-time filters. Private tiers (`preferences`, `stm`)
+//! are visible only to their owner (or an admin/owner role).
 
 use std::sync::Arc;
 
-use byrag_types::{
-    first_json_code_block, ApiError, ApiResult, ReadData, ReadRequest, SearchResponse, Tier,
-};
+use byrag_types::{ApiError, ApiResult, ReadData, ReadRequest, Tier};
 use serde_json::{Map, Value};
 
 use crate::actor::{normalize_pref_key, Actor};
 use crate::index::IndexRow;
-use crate::search::{self, SearchParams};
+use crate::lifecycle::{overfetch_limit, LifecycleFilter};
 use crate::workspace::{blocking_index, WorkspaceState};
 
 /// Default number of `stm` items returned.
 pub const DEFAULT_STM_LIMIT: i64 = 15;
 /// Default number of preference keys returned.
 pub const DEFAULT_PREF_LIMIT: i64 = 50;
-/// Default number of graph hits returned.
-pub const DEFAULT_GRAPH_TOP_K: i64 = 5;
 
 /// Read one tier.
+#[allow(clippy::too_many_arguments)]
 pub async fn read_memory(
     state: Arc<WorkspaceState>,
     request: &ReadRequest,
@@ -39,59 +38,42 @@ pub async fn read_memory(
     tenant_id: &str,
     workspace_id: &str,
 ) -> ApiResult<ReadData> {
-    read_memory_primed(
-        state,
-        request,
-        actor,
-        vector,
-        None,
-        snippet_chars,
-        tenant_id,
-        workspace_id,
-    )
-    .await
+    let _ = (vector, snippet_chars, tenant_id, workspace_id);
+    read_memory_primed(state, request, actor, None).await
 }
 
-/// [`read_memory`] for a lane whose query embedding the caller already primed.
-///
-/// Only a `graph` read reaches the vector backend; `primed` is the result of
-/// [`VectorRecall::prime_query_vectors`](byrag_types::VectorRecall::prime_query_vectors)
-/// for the batch this read belongs to, and `None` runs the plain path.
-#[allow(clippy::too_many_arguments)]
+/// [`read_memory`] (kept with `primed` parameter for API compatibility; the
+/// remaining read lanes are lexical/index-only).
 pub async fn read_memory_primed(
     state: Arc<WorkspaceState>,
     request: &ReadRequest,
     actor: &Actor,
-    vector: &Arc<dyn byrag_types::VectorRecall>,
     primed: Option<&byrag_types::QueryVectors>,
-    snippet_chars: usize,
-    tenant_id: &str,
-    workspace_id: &str,
 ) -> ApiResult<ReadData> {
-    let tier: Tier = request.tier.trim().parse().map_err(|_| {
-        ApiError::unprocessable(format!("Unsupported tier: {}", request.tier.trim()))
-    })?;
+    let _ = primed;
+    crate::write::reject_removed_target(request.target.as_deref())?;
+    let tier: Tier = match request.tier.trim().parse::<Tier>() {
+        Ok(tier) => tier,
+        Err(_) => {
+            return Err(ApiError::unprocessable(format!(
+                "Unsupported tier: {}",
+                request.tier.trim()
+            )))
+        }
+    };
+
+    let lifecycle = LifecycleFilter::from_request(
+        request.include_superseded,
+        request.as_of.as_ref(),
+        request.valid_at.as_ref(),
+    )?;
 
     match tier {
         Tier::Semantic => Err(ApiError::unprocessable(
             "semantic memories are read through search",
         )),
-        Tier::Preferences => read_preferences(state, request, actor).await,
-        Tier::Stm => read_stm(state, request, actor).await,
-        Tier::Wm => read_wm(state, request, actor).await,
-        Tier::Graph => {
-            read_graph(
-                state,
-                request,
-                actor,
-                vector,
-                primed,
-                snippet_chars,
-                tenant_id,
-                workspace_id,
-            )
-            .await
-        }
+        Tier::Preferences => read_preferences(state, request, actor, &lifecycle).await,
+        Tier::Stm => read_stm(state, request, actor, &lifecycle).await,
     }
 }
 
@@ -99,6 +81,7 @@ async fn read_preferences(
     state: Arc<WorkspaceState>,
     request: &ReadRequest,
     actor: &Actor,
+    lifecycle: &LifecycleFilter,
 ) -> ApiResult<ReadData> {
     let owner = actor.resolve_owner(request.user_id.as_deref(), false)?;
     let key = request
@@ -116,15 +99,30 @@ async fn read_preferences(
         Some(owner) => format!("preferences:{owner}:"),
         None => "preferences:".to_string(),
     };
+    // Over-fetch candidates before post-filters so `as_of` / superseded / TTL
+    // filters never under-fill the result map.
+    let scan_cap = overfetch_limit(limit).max(500);
     let rows = blocking_index(Some(permit), move || {
-        state.index.entries_with_logical_prefix(&prefix)
+        Ok::<_, crate::index::IndexError>(
+            state
+                .index
+                .entries_with_logical_prefix(&prefix)?
+                .into_iter()
+                .rev()
+                .take(scan_cap)
+                .collect::<Vec<_>>(),
+        )
     })
     .await?;
 
-    let rows: Vec<IndexRow> = rows
+    let now_ms = crate::lifecycle::now_millis();
+    let mut rows: Vec<IndexRow> = rows
         .into_iter()
         .filter(|row| actor.can_read(row.tier, row.owner_user_id.as_deref()))
+        .filter(|row| lifecycle.allows(row, now_ms))
         .collect();
+    // Restore chronological order so the newest matching version of a key wins.
+    rows.reverse();
 
     if let Some(key) = key {
         let value = rows
@@ -163,10 +161,34 @@ async fn read_preferences(
     Ok(ReadData::Map(latest))
 }
 
+/// Stored preference value: return the stored JSON `value` verbatim so a string
+/// like `"123"` stays `"123"` and a number `123` stays `123`.
+fn preference_value(row: &IndexRow) -> Value {
+    row.metadata.get("value").cloned().unwrap_or(Value::Null)
+}
+
+/// Read `stm` items for a conversation, chronological (oldest → newest).
+///
+/// `exclude_recent_turns = N` (`N > 0`, alias `skip_recent`):
+/// 1. Candidates are first filtered for lifecycle (TTL, superseded, `as_of`,
+///    `valid_at`) and sorted chronologically (`created_at`, then line append order).
+/// 2. If any surviving entry carries numeric turn coverage (`covers_to_turn` or
+///    numeric `round_id`), let `max_turn` be the maximum end-turn across all
+///    surviving entries of this conversation. Keep only entries with an explicit
+///    `covers_to_turn <= max_turn - N` — i.e. coverage ending strictly before the
+///    excluded recent window `[max_turn - N + 1, max_turn]`. Entries that partially
+///    overlap (e.g. `covers_to_turn = 12` when `max_turn - N = 9`) and entries
+///    without numeric coverage are excluded, guaranteeing zero overlap with the
+///    agent's last-N-turns raw history window.
+/// 3. If no entry has numeric turn coverage, fallback to skipping the last
+///    `min(N, len)` items by count.
+/// 4. `limit` (default 15) then keeps the latest `limit` items, still ordered
+///    oldest → newest.
 async fn read_stm(
     state: Arc<WorkspaceState>,
     request: &ReadRequest,
     actor: &Actor,
+    lifecycle: &LifecycleFilter,
 ) -> ApiResult<ReadData> {
     let conversation_id = request
         .conversation_id
@@ -181,6 +203,13 @@ async fn read_stm(
         .or(request.top_k)
         .filter(|value| *value > 0)
         .unwrap_or(DEFAULT_STM_LIMIT) as usize;
+    if let Some(exclude) = request.exclude_recent_turns {
+        if exclude < 0 {
+            return Err(ApiError::unprocessable(
+                "exclude_recent_turns must be a non-negative integer",
+            ));
+        }
+    }
 
     let permit = state.index.reader_permit().await;
     let conversation = conversation_id.to_string();
@@ -203,29 +232,56 @@ async fn read_stm(
     })
     .await?;
 
-    let mut items: Vec<Value> = Vec::new();
-    for row in rows {
-        if !actor.can_read(row.tier, row.owner_user_id.as_deref()) {
-            continue;
-        }
-        items.push(stm_item(&row));
+    let now_ms = crate::lifecycle::now_millis();
+    let mut filtered: Vec<IndexRow> = rows
+        .into_iter()
+        .filter(|row| row.tier == Tier::Stm)
+        .filter(|row| actor.can_read(row.tier, row.owner_user_id.as_deref()))
+        .filter(|row| lifecycle.allows(row, now_ms))
+        .collect();
+
+    // Deterministic chronological order (append order `line` breaks ties on
+    // second-precision `created_at` within the same file).
+    filtered.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then(a.path.cmp(&b.path))
+            .then(a.line.cmp(&b.line))
+    });
+
+    let exclude_recent = request.exclude_recent_turns.unwrap_or(0).max(0) as usize;
+    if exclude_recent > 0 {
+        filtered = exclude_recent_stm_items(filtered, exclude_recent);
     }
-    if items.len() > limit {
-        items.drain(..items.len() - limit);
+
+    if filtered.len() > limit {
+        filtered.drain(..filtered.len() - limit);
     }
+    let items: Vec<Value> = filtered.iter().map(stm_item).collect();
     Ok(ReadData::List(items))
 }
 
-/// Stored preference value: a stored string that parses as JSON is returned as
-/// that JSON value, anything else is returned unchanged.
-fn preference_value(row: &IndexRow) -> Value {
-    match row.metadata.get("value") {
-        Some(Value::String(text)) => match serde_json::from_str::<Value>(text.trim()) {
-            Ok(parsed) => parsed,
-            Err(_) => Value::String(text.clone()),
-        },
-        Some(other) => other.clone(),
-        None => Value::Null,
+/// Apply the `exclude_recent_turns` rule to chronologically sorted STM rows.
+pub fn exclude_recent_stm_items(rows: Vec<IndexRow>, exclude_recent: usize) -> Vec<IndexRow> {
+    if exclude_recent == 0 || rows.is_empty() {
+        return rows;
+    }
+    let end_turn = |row: &IndexRow| -> Option<i64> {
+        let (_, to) = byrag_types::stm_turn_range(&row.metadata);
+        to.filter(|t| *t >= 1)
+    };
+    let max_turn = rows.iter().filter_map(end_turn).max();
+    match max_turn {
+        Some(max_turn) => {
+            let cutoff = max_turn - exclude_recent as i64;
+            rows.into_iter()
+                .filter(|row| end_turn(row).is_some_and(|end| end <= cutoff))
+                .collect()
+        }
+        None => {
+            let keep = rows.len().saturating_sub(exclude_recent);
+            rows.into_iter().take(keep).collect()
+        }
     }
 }
 
@@ -238,132 +294,9 @@ fn path_stem(row: &IndexRow) -> &str {
         .unwrap_or_default()
 }
 
-/// One `stm` item: `metadata.stm_summary` when present, else `{content, metadata}`.
+/// One `stm` item: exact 14-key canonical STM object (same as `search.hits[].data`).
 fn stm_item(row: &IndexRow) -> Value {
-    if let Some(Value::Object(summary)) = row.metadata.get("stm_summary") {
-        return Value::Object(summary.clone());
-    }
-    let mut item = Map::new();
-    item.insert("content".to_string(), Value::String(row.content.clone()));
-    item.insert(
-        "created_at".to_string(),
-        Value::String(row.created_at.clone()),
-    );
-    item.insert("metadata".to_string(), Value::Object(row.metadata.clone()));
-    Value::Object(item)
-}
-
-async fn read_wm(
-    state: Arc<WorkspaceState>,
-    request: &ReadRequest,
-    actor: &Actor,
-) -> ApiResult<ReadData> {
-    let task_id = request
-        .task_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| ApiError::unprocessable("wm read requires task_id"))?;
-    byrag_types::paths::validate_opaque_id(task_id, "task_id")?;
-    let owner = actor.resolve_owner(request.user_id.as_deref(), false)?;
-
-    let permit = state.index.reader_permit().await;
-    let task = task_id.to_string();
-    let owner_dir = owner
-        .as_deref()
-        .map(|raw| crate::path_id::encode_dir_component(raw, "actor_user_id"))
-        .transpose()?;
-    let rows = blocking_index(Some(permit), move || {
-        let rows = match &owner_dir {
-            Some(owner_dir) => state
-                .index
-                .entries_for_path(&format!("wm/{owner_dir}/{task}.md"))?,
-            None => state.index.entries_with_path_prefix("wm/")?,
-        };
-        Ok::<_, crate::index::IndexError>(
-            rows.into_iter()
-                .filter(|row| path_stem(row) == task.as_str())
-                .collect::<Vec<_>>(),
-        )
-    })
-    .await?;
-
-    // A privileged caller without an explicit owner may match several actors' files;
-    // the newest entry wins.
-    let Some(row) = rows
-        .into_iter()
-        .max_by(|a, b| a.created_at.cmp(&b.created_at).then(a.line.cmp(&b.line)))
-    else {
-        return Ok(ReadData::Value(Value::Null));
-    };
-    if !actor.can_read(row.tier, row.owner_user_id.as_deref()) {
-        return Err(ApiError::forbidden("memory user scope denied"));
-    }
-
-    // An expired working state reads as `null`. AMF also deletes the file and
-    // drops the index rows; the service keeps them until a later write
-    // overwrites the file or an index rebuild runs, so the outcome (the caller
-    // sees nothing) is the same without an implicit mutation during a read.
-    if byrag_types::is_expired(&row.metadata, byrag_types::now_epoch_seconds()) {
-        return Ok(ReadData::Value(Value::Null));
-    }
-
-    // Prefer the stored `state` object, then a fenced JSON block, then the raw body
-    // when it parses as a JSON object.
-    if let Some(Value::Object(state)) = row.metadata.get("state") {
-        return Ok(ReadData::Map(state.clone()));
-    }
-    if let Some(block) = first_json_code_block(&row.content) {
-        return Ok(ReadData::Map(block));
-    }
-    match serde_json::from_str::<Value>(row.content.trim()) {
-        Ok(Value::Object(map)) => Ok(ReadData::Map(map)),
-        _ => Ok(ReadData::Value(Value::Null)),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn read_graph(
-    state: Arc<WorkspaceState>,
-    request: &ReadRequest,
-    actor: &Actor,
-    vector: &Arc<dyn byrag_types::VectorRecall>,
-    primed: Option<&byrag_types::QueryVectors>,
-    snippet_chars: usize,
-    tenant_id: &str,
-    workspace_id: &str,
-) -> ApiResult<ReadData> {
-    let query = request
-        .query
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| ApiError::unprocessable("graph read requires query"))?;
-    let top_k = request
-        .top_k
-        .or(request.limit)
-        .filter(|value| *value > 0)
-        .unwrap_or(DEFAULT_GRAPH_TOP_K)
-        .clamp(1, search::MAX_TOP_K) as usize;
-    let scopes = search::normalize_scopes(request.scopes.as_deref())?;
-
-    let params = SearchParams {
-        query: query.to_string(),
-        top_k,
-        filters: search::graph_filters(scopes, actor),
-    };
-    let (response, _used_vector): (SearchResponse, bool) = search::run_search_primed(
-        state,
-        tenant_id,
-        workspace_id,
-        &params,
-        actor,
-        vector,
-        primed,
-        snippet_chars,
-    )
-    .await?;
-    Ok(ReadData::Search(response))
+    byrag_types::canonical_stm_data(&row.metadata, &row.content, &row.created_at, &row.entry_id)
 }
 
 #[cfg(test)]
@@ -372,8 +305,8 @@ mod tests {
     use crate::config::{MemoryConfig, TenantAllowList};
     use crate::persist::{persist_entry, prepare_write};
     use crate::workspace::WorkspaceRegistry;
-    use crate::write::{WriteMode, WritePlan};
-    use byrag_types::{Metadata, Scope};
+    use crate::write::{plan_write, WriteMode, WritePlan};
+    use byrag_types::{Metadata, Scope, WriteRequest};
 
     fn state(root: &std::path::Path) -> Arc<WorkspaceState> {
         let config = MemoryConfig::new(root, Some("k".into()), TenantAllowList::parse("*"));
@@ -382,443 +315,248 @@ mod tests {
             .unwrap()
     }
 
-    fn plan(
-        tier: Tier,
-        path: &str,
-        mode: WriteMode,
-        metadata: Metadata,
-        content: &str,
-    ) -> WritePlan {
-        let owner = metadata
-            .get("user_id")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let logical_key = crate::write::logical_key_for(tier, &metadata);
-        let pref_key = (tier == Tier::Preferences)
-            .then(|| {
-                metadata
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .flatten();
-        WritePlan {
-            tier,
-            scope: Scope::Project,
-            path: path.to_string(),
-            content: content.to_string(),
-            metadata,
-            mode,
-            owner,
-            pref_key,
-            logical_key,
-            ttl_s: None,
-        }
-    }
-
     fn read_request(tier: &str) -> ReadRequest {
-        ReadRequest {
-            tenant_id: "t1".into(),
-            workspace_id: "w1".into(),
-            tier: tier.into(),
-            conversation_id: None,
-            task_id: None,
-            user_id: None,
-            key: None,
-            query: None,
-            limit: None,
-            top_k: None,
-            scopes: None,
-            actor_user_id: None,
-            actor_role: None,
-        }
+        serde_json::from_value(serde_json::json!({
+            "tenant_id": "t1", "workspace_id": "w1", "tier": tier
+        }))
+        .unwrap()
     }
 
     fn alice() -> Actor {
         Actor::new(Some("alice"), None)
     }
 
-    fn noop() -> Arc<dyn byrag_types::VectorRecall> {
-        Arc::new(byrag_types::NoopVector)
+    async fn call(
+        state: &Arc<WorkspaceState>,
+        req: &ReadRequest,
+        actor: &Actor,
+    ) -> ApiResult<ReadData> {
+        read_memory_primed(state.clone(), req, actor, None).await
     }
 
     #[tokio::test]
-    async fn preferences_listing_and_single_key() {
+    async fn preferences_native_json_types_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let state = state(dir.path());
-        for (key, value) in [("语言 偏好", "中文"), ("theme", "dark")] {
-            let mut metadata = Metadata::new();
-            metadata.insert("user_id".into(), Value::String("alice".into()));
-            metadata.insert("key".into(), Value::String(key.into()));
-            metadata.insert("value".into(), Value::String(value.into()));
-            persist_entry(
-                &state,
-                &prepare_write(plan(
-                    Tier::Preferences,
-                    "preferences/alice.md",
-                    WriteMode::ReplaceInFile,
-                    metadata,
-                    &format!("- {key}: {value}"),
-                )),
-                "t1",
-                "w1",
-            )
+        let values = [
+            ("num", serde_json::json!(123)),
+            ("strnum", serde_json::json!("123")),
+            ("boolv", serde_json::json!(true)),
+            ("strbool", serde_json::json!("true")),
+            ("obj", serde_json::json!({"a": 1})),
+        ];
+        for (key, value) in &values {
+            let req: WriteRequest = serde_json::from_value(serde_json::json!({
+                "tenant_id": "t1", "workspace_id": "w1", "tier": "preferences",
+                "actor_user_id": "alice",
+                "data": {"key": key, "value": value}
+            }))
             .unwrap();
+            let plan = plan_write(&req, &alice()).unwrap();
+            persist_entry(&state, &prepare_write(plan), "t1", "w1").unwrap();
         }
 
-        let listing = read_memory(
-            state.clone(),
-            &read_request("preferences"),
-            &alice(),
-            &noop(),
-            200,
-            "t1",
-            "w1",
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            listing,
-            ReadData::Map(
-                [
-                    ("语言 偏好".to_string(), Value::String("中文".into())),
-                    ("theme".to_string(), Value::String("dark".into())),
-                ]
-                .into_iter()
-                .collect()
-            )
-        );
-
-        let mut single = read_request("preferences");
-        single.key = Some(" 语言  偏好 ".into());
-        let value = read_memory(state.clone(), &single, &alice(), &noop(), 200, "t1", "w1")
-            .await
-            .unwrap();
-        assert_eq!(value, ReadData::Value(Value::String("中文".into())));
-
-        // A value stored as a JSON string is returned as JSON.
-        let mut json_metadata = Metadata::new();
-        json_metadata.insert("user_id".into(), Value::String("alice".into()));
-        json_metadata.insert("key".into(), Value::String("limits".into()));
-        json_metadata.insert("value".into(), Value::String("{\"max\":3}".into()));
-        persist_entry(
-            &state,
-            &prepare_write(plan(
-                Tier::Preferences,
-                "preferences/alice.md",
-                WriteMode::ReplaceInFile,
-                json_metadata,
-                "- limits: {\"max\":3}",
-            )),
-            "t1",
-            "w1",
-        )
-        .unwrap();
-        let mut json_key = read_request("preferences");
-        json_key.key = Some("limits".into());
-        assert_eq!(
-            read_memory(state.clone(), &json_key, &alice(), &noop(), 200, "t1", "w1")
-                .await
-                .unwrap(),
-            ReadData::Value(serde_json::json!({"max": 3}))
-        );
-
-        let mut missing = read_request("preferences");
-        missing.key = Some("nope".into());
-        assert_eq!(
-            read_memory(state.clone(), &missing, &alice(), &noop(), 200, "t1", "w1")
-                .await
-                .unwrap(),
-            ReadData::Value(Value::Null)
-        );
-    }
-
-    #[tokio::test]
-    async fn preferences_are_invisible_to_other_actors() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = state(dir.path());
-        let mut metadata = Metadata::new();
-        metadata.insert("user_id".into(), Value::String("alice".into()));
-        metadata.insert("key".into(), Value::String("lang".into()));
-        metadata.insert("value".into(), Value::String("zh".into()));
-        persist_entry(
-            &state,
-            &prepare_write(plan(
-                Tier::Preferences,
-                "preferences/alice.md",
-                WriteMode::ReplaceInFile,
-                metadata,
-                "- lang: zh",
-            )),
-            "t1",
-            "w1",
-        )
-        .unwrap();
-
-        let bob = Actor::new(Some("bob"), None);
-        let listing = read_memory(
-            state.clone(),
-            &read_request("preferences"),
-            &bob,
-            &noop(),
-            200,
-            "t1",
-            "w1",
-        )
-        .await
-        .unwrap();
-        assert_eq!(listing, ReadData::Map(Map::new()));
-
-        let admin = Actor::new(Some("root"), Some("admin"));
-        let mut for_alice = read_request("preferences");
-        for_alice.user_id = Some("alice".into());
-        let listing = read_memory(state, &for_alice, &admin, &noop(), 200, "t1", "w1")
-            .await
-            .unwrap();
-        assert!(matches!(listing, ReadData::Map(map) if map.len() == 1));
-    }
-
-    #[tokio::test]
-    async fn stm_returns_latest_last_with_limit() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = state(dir.path());
-        for index in 1..=3 {
-            let mut metadata = Metadata::new();
-            metadata.insert("user_id".into(), Value::String("alice".into()));
-            metadata.insert(
-                "stm_summary".into(),
-                serde_json::json!({"final_answer": format!("answer {index}")}),
+        for (key, expected) in values {
+            let mut req = read_request("preferences");
+            req.key = Some(key.to_string());
+            assert_eq!(
+                call(&state, &req, &alice()).await.unwrap(),
+                ReadData::Value(expected)
             );
-            persist_entry(
-                &state,
-                &prepare_write(plan(
-                    Tier::Stm,
-                    "stm/alice/c1.md",
-                    WriteMode::Append,
-                    metadata,
-                    &format!("turn {index}"),
-                )),
-                "t1",
-                "w1",
-            )
-            .unwrap();
+        }
+        match call(&state, &read_request("preferences"), &alice())
+            .await
+            .unwrap()
+        {
+            ReadData::Map(map) => {
+                assert_eq!(map["num"], serde_json::json!(123));
+                assert_eq!(map["strnum"], serde_json::json!("123"));
+                assert_eq!(map["boolv"], serde_json::json!(true));
+                assert_eq!(map["strbool"], serde_json::json!("true"));
+            }
+            other => panic!("unexpected {other:?}"),
         }
 
-        let mut request = read_request("stm");
-        request.conversation_id = Some("c1".into());
-        let items = read_memory(state.clone(), &request, &alice(), &noop(), 200, "t1", "w1")
-            .await
-            .unwrap();
-        assert_eq!(
-            items,
-            ReadData::List(vec![
-                serde_json::json!({"final_answer": "answer 1"}),
-                serde_json::json!({"final_answer": "answer 2"}),
-                serde_json::json!({"final_answer": "answer 3"}),
-            ])
-        );
-
-        request.limit = Some(2);
-        let items = read_memory(state.clone(), &request, &alice(), &noop(), 200, "t1", "w1")
-            .await
-            .unwrap();
-        assert_eq!(
-            items,
-            ReadData::List(vec![
-                serde_json::json!({"final_answer": "answer 2"}),
-                serde_json::json!({"final_answer": "answer 3"}),
-            ])
-        );
-
-        // Another actor's namespace simply does not contain this conversation.
+        // Bob cannot read Alice's preferences.
         let bob = Actor::new(Some("bob"), None);
-        let empty = read_memory(state.clone(), &request, &bob, &noop(), 200, "t1", "w1")
-            .await
-            .unwrap();
-        assert_eq!(empty, ReadData::List(Vec::new()));
+        assert_eq!(
+            call(&state, &read_request("preferences"), &bob)
+                .await
+                .unwrap(),
+            ReadData::Map(Map::new())
+        );
+    }
 
-        // Asking for alice's namespace as bob is a scope violation.
-        let mut for_alice = request.clone();
-        for_alice.user_id = Some("alice".into());
-        let denied = read_memory(state.clone(), &for_alice, &bob, &noop(), 200, "t1", "w1")
+    #[tokio::test]
+    async fn removed_and_semantic_tiers_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        for tier in ["wm", "graph", "WM", "Graph"] {
+            let err = call(&state, &read_request(tier), &alice())
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, 422);
+            assert!(err.message.contains("Unsupported tier"));
+        }
+        let err = call(&state, &read_request("semantic"), &alice())
             .await
             .unwrap_err();
-        assert_eq!(denied.code, 403);
-
-        // An admin defaults to their own namespace, so they must name the owner.
-        let admin = Actor::new(Some("root"), Some("admin"));
-        let mut for_alice = request.clone();
-        for_alice.user_id = Some("alice".into());
-        for_alice.limit = None;
-        let items = read_memory(state.clone(), &for_alice, &admin, &noop(), 200, "t1", "w1")
-            .await
-            .unwrap();
-        assert!(matches!(items, ReadData::List(list) if list.len() == 3));
-
-        let own = read_memory(state.clone(), &request, &admin, &noop(), 200, "t1", "w1")
-            .await
-            .unwrap();
-        assert_eq!(own, ReadData::List(Vec::new()));
-
-        // An admin that sends no identity at all is not confined to a namespace.
-        let identity_less = Actor::new(None, Some("admin"));
-        let mut no_owner = request.clone();
-        no_owner.limit = None;
-        let items = read_memory(state, &no_owner, &identity_less, &noop(), 200, "t1", "w1")
-            .await
-            .unwrap();
-        assert!(matches!(items, ReadData::List(list) if list.len() == 3));
+        assert_eq!(err.code, 422);
+        assert!(err.message.contains("read through search"));
     }
 
     #[tokio::test]
-    async fn wm_returns_state_object_or_null() {
+    async fn stm_canonical_14_keys_chronological_order_and_exclude_recent_turns() {
         let dir = tempfile::tempdir().unwrap();
         let state = state(dir.path());
-        let mut metadata = Metadata::new();
-        metadata.insert("user_id".into(), Value::String("alice".into()));
-        metadata.insert("task_id".into(), Value::String("t1".into()));
-        persist_entry(
-            &state,
-            &prepare_write(plan(
-                Tier::Wm,
-                "wm/alice/t1.md",
-                WriteMode::OverwriteFile,
-                metadata,
-                "```json\n{\"step\":2}\n```",
-            )),
-            "t1",
-            "w1",
-        )
-        .unwrap();
-
-        let mut request = read_request("wm");
-        request.task_id = Some("t1".into());
-        let value = read_memory(state.clone(), &request, &alice(), &noop(), 200, "t1", "w1")
-            .await
+        let ranges = [(1, 3), (4, 6), (7, 9), (10, 12)];
+        for (i, (from, to)) in ranges.into_iter().enumerate() {
+            let req: WriteRequest = serde_json::from_value(serde_json::json!({
+                "tenant_id": "t1", "workspace_id": "w1", "tier": "stm",
+                "actor_user_id": "alice", "conversation_id": "c1",
+                "data": {
+                    "summary": format!("summary {}..{}", from, to),
+                    "covers_from_turn": from,
+                    "covers_to_turn": to,
+                    "key_points": [format!("kp{i}")]
+                }
+            }))
             .unwrap();
-        assert_eq!(
-            value,
-            ReadData::Map([("step".to_string(), Value::from(2))].into_iter().collect())
-        );
-
-        let mut unknown = read_request("wm");
-        unknown.task_id = Some("nope".into());
-        assert_eq!(
-            read_memory(state, &unknown, &alice(), &noop(), 200, "t1", "w1")
-                .await
-                .unwrap(),
-            ReadData::Value(Value::Null)
-        );
-    }
-
-    #[tokio::test]
-    async fn semantic_is_rejected_and_graph_delegates_to_search() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = state(dir.path());
-        let mut metadata = Metadata::new();
-        metadata.insert("subject".into(), Value::String("甲".into()));
-        metadata.insert("relation".into(), Value::String("喜欢".into()));
-        metadata.insert("obj".into(), Value::String("茶".into()));
-        persist_entry(
-            &state,
-            &prepare_write(plan(
-                Tier::Graph,
-                "graph/relations/2026-01-01.md",
-                WriteMode::Append,
-                metadata,
-                "- (甲) -[喜欢]-> (茶)",
-            )),
-            "t1",
-            "w1",
-        )
-        .unwrap();
-
-        let semantic = read_memory(
-            state.clone(),
-            &read_request("semantic"),
-            &alice(),
-            &noop(),
-            200,
-            "t1",
-            "w1",
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(semantic.code, 422);
-        assert!(semantic.message.contains("read through search"));
-
-        let mut graph = read_request("graph");
-        graph.query = Some("甲".into());
-        let data = read_memory(state.clone(), &graph, &alice(), &noop(), 200, "t1", "w1")
-            .await
-            .unwrap();
-        match data {
-            ReadData::Search(response) => {
-                assert_eq!(response.hits.len(), 1);
-                assert_eq!(response.hits[0].tier, Some(Tier::Graph));
-            }
-            other => panic!("unexpected read data: {other:?}"),
+            let plan = plan_write(&req, &alice()).unwrap();
+            persist_entry(&state, &prepare_write(plan), "t1", "w1").unwrap();
         }
+        // Partial overlap entry 9..12 must also be excluded.
+        let partial: WriteRequest = serde_json::from_value(serde_json::json!({
+            "tenant_id": "t1", "workspace_id": "w1", "tier": "stm",
+            "actor_user_id": "alice", "conversation_id": "c1",
+            "content": "partial 9..12", "metadata": {"covers_from_turn": 9, "covers_to_turn": 12}
+        }))
+        .unwrap();
+        let plan = plan_write(&partial, &alice()).unwrap();
+        persist_entry(&state, &prepare_write(plan), "t1", "w1").unwrap();
 
-        let mut no_query = read_request("graph");
-        no_query.query = None;
+        let mut req = read_request("stm");
+        req.conversation_id = Some("c1".into());
+        req.limit = Some(10);
+        let all = call(&state, &req, &alice()).await.unwrap();
+        let ReadData::List(items) = &all else {
+            panic!("list")
+        };
+        assert_eq!(items.len(), 5);
+        for item in items {
+            assert_eq!(
+                item.as_object()
+                    .unwrap()
+                    .keys()
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<_>>(),
+                byrag_types::STM_DATA_KEYS
+                    .iter()
+                    .map(|k| k.to_string())
+                    .collect::<std::collections::BTreeSet<_>>()
+            );
+            assert_eq!(item["summary"], item["content"]);
+        }
+        assert_eq!(items[0]["summary"], serde_json::json!("summary 1..3"));
+        assert_eq!(items[4]["summary"], serde_json::json!("partial 9..12"));
+
+        req.exclude_recent_turns = Some(3);
+        let kept = call(&state, &req, &alice()).await.unwrap();
+        let ReadData::List(kept) = kept else {
+            panic!("list")
+        };
+        let summaries: Vec<&str> = kept.iter().filter_map(|v| v["summary"].as_str()).collect();
         assert_eq!(
-            read_memory(state, &no_query, &alice(), &noop(), 200, "t1", "w1")
-                .await
-                .unwrap_err()
-                .code,
-            422
+            summaries,
+            vec!["summary 1..3", "summary 4..6", "summary 7..9"]
         );
+
+        // Without coverage metadata fallback skips last N items by count.
+        let plain_dir = tempfile::tempdir().unwrap();
+        let plain_state = super::tests::state(plain_dir.path());
+        for i in 1..=5 {
+            let r: WriteRequest = serde_json::from_value(serde_json::json!({
+                "tenant_id": "t1", "workspace_id": "w1", "tier": "stm",
+                "actor_user_id": "alice", "conversation_id": "plain", "content": format!("msg {i}")
+            }))
+            .unwrap();
+            persist_entry(
+                &plain_state,
+                &prepare_write(plan_write(&r, &alice()).unwrap()),
+                "t1",
+                "w1",
+            )
+            .unwrap();
+        }
+        let mut plain_req = read_request("stm");
+        plain_req.conversation_id = Some("plain".into());
+        plain_req.exclude_recent_turns = Some(2);
+        let ReadData::List(plain_items) = call(&plain_state, &plain_req, &alice()).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(plain_items.len(), 3);
+        assert_eq!(plain_items[0]["summary"], serde_json::json!("msg 1"));
+
+        // Alias `skip_recent` works via serde.
+        let alias_req: ReadRequest = serde_json::from_value(serde_json::json!({
+            "tenant_id": "t1", "workspace_id": "w1", "tier": "stm",
+            "conversation_id": "plain", "skip_recent": 4, "limit": 10
+        }))
+        .unwrap();
+        let ReadData::List(alias_items) = call(&plain_state, &alias_req, &alice()).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(alias_items.len(), 1);
+        assert_eq!(alias_items[0]["summary"], serde_json::json!("msg 1"));
     }
 
-    #[tokio::test]
-    async fn missing_identifiers_are_422() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = state(dir.path());
-        assert_eq!(
-            read_memory(
-                state.clone(),
-                &read_request("stm"),
-                &alice(),
-                &noop(),
-                200,
-                "t1",
-                "w1"
-            )
-            .await
-            .unwrap_err()
-            .code,
-            422
-        );
-        assert_eq!(
-            read_memory(
-                state.clone(),
-                &read_request("wm"),
-                &alice(),
-                &noop(),
-                200,
-                "t1",
-                "w1"
-            )
-            .await
-            .unwrap_err()
-            .code,
-            422
-        );
-        assert_eq!(
-            read_memory(
-                state,
-                &read_request("nope"),
-                &alice(),
-                &noop(),
-                200,
-                "t1",
-                "w1"
-            )
-            .await
-            .unwrap_err()
-            .code,
-            422
-        );
+    #[test]
+    fn exclude_recent_pure_boundary_cases() {
+        let row = |from: i64, to: i64| IndexRow {
+            entry_id: format!("{from}-{to}"),
+            path: "stm/alice/c.md".into(),
+            line: from as u64,
+            tier: Tier::Stm,
+            scope: Scope::Project,
+            memory_kind: byrag_types::MemoryKind::StmSummary,
+            owner_user_id: Some("alice".into()),
+            created_at: "2027-01-02T10:00:00Z".into(),
+            content: "x".into(),
+            metadata: [
+                ("covers_from_turn".into(), serde_json::json!(from)),
+                ("covers_to_turn".into(), serde_json::json!(to)),
+            ]
+            .into_iter()
+            .collect::<Metadata>(),
+            pref_key: None,
+            logical_key: None,
+        };
+        let rows = vec![row(1, 3), row(4, 6), row(7, 9), row(10, 12)];
+        let kept = exclude_recent_stm_items(rows, 3);
+        assert_eq!(kept.len(), 3);
+        assert_eq!(kept[2].entry_id, "7-9");
+    }
+
+    #[test]
+    fn write_mode_only_append_and_replace() {
+        assert_ne!(WriteMode::Append, WriteMode::ReplaceInFile);
+        let plan = WritePlan {
+            tier: Tier::Stm,
+            scope: Scope::Project,
+            path: "stm/a/c.md".into(),
+            content: "c".into(),
+            metadata: Metadata::new(),
+            mode: WriteMode::Append,
+            owner: Some("a".into()),
+            pref_key: None,
+            logical_key: None,
+            ttl_s: None,
+            expires_at: None,
+            supersedes: Vec::new(),
+            auto_supersede: false,
+        };
+        assert!(!plan.supersedes_previous());
     }
 }

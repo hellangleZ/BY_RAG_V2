@@ -110,9 +110,9 @@ async fn search_filter_carries_the_actor_visibility_clause() {
     assert_eq!(
         must[2],
         json!({"should": [
-            {"key": "tier", "match": {"any": ["semantic", "graph"]}},
+            {"key": "tier", "match": {"any": ["semantic"]}},
             {"must": [
-                {"key": "tier", "match": {"any": ["private", "stm", "wm", "preferences"]}},
+                {"key": "tier", "match": {"any": ["private", "stm", "preferences"]}},
                 {"key": "owner_user_id", "match": {"value": OWNER}},
             ]},
         ]}),
@@ -131,7 +131,7 @@ async fn anonymous_actor_sees_only_shared_tiers() {
     assert_eq!(must.len(), 3);
     assert_eq!(
         must[2],
-        json!({"should": [{"key": "tier", "match": {"any": ["semantic", "graph"]}}]})
+        json!({"should": [{"key": "tier", "match": {"any": ["semantic"]}}]})
     );
 }
 
@@ -151,10 +151,11 @@ async fn admin_and_owner_skip_the_visibility_clause() {
 
     for request in query_requests(&server) {
         let must = must(&request);
-        assert_eq!(must.len(), 2, "{must:?}");
+        assert_eq!(must.len(), 3, "{must:?}");
         assert!(must
             .iter()
             .all(|condition| condition.get("should").is_none()));
+        assert_eq!(must[2]["key"], "tier");
     }
 }
 
@@ -163,7 +164,7 @@ async fn optional_filters_are_combined_with_must() {
     let server = MockServer::start().await;
     let index = index(&server, &[]);
     let mut query = member_query();
-    query.tiers = Some(vec!["semantic".into(), "graph".into()]);
+    query.tiers = Some(vec!["semantic".into(), "stm".into()]);
     query.scopes = Some(vec!["workspace".into()]);
     query.memory_kinds = Some(vec!["note".into(), "fact".into()]);
 
@@ -173,7 +174,7 @@ async fn optional_filters_are_combined_with_must() {
     assert_eq!(must.len(), 6);
     assert_eq!(
         must[3],
-        json!({"key": "tier", "match": {"any": ["semantic", "graph"]}})
+        json!({"key": "tier", "match": {"any": ["semantic", "stm"]}})
     );
     assert_eq!(
         must[4],
@@ -312,14 +313,19 @@ async fn hits_of_another_tenant_workspace_or_owner_are_dropped() {
         scored(
             "foreign-private",
             0.97,
-            json!({"tier": "private", "owner_user_id": "user-2"}),
+            json!({"tier": "stm", "owner_user_id": "user-2"}),
         ),
         scored(
             "own-private",
             0.5,
-            json!({"tier": "private", "owner_user_id": OWNER}),
+            json!({"tier": "stm", "owner_user_id": OWNER}),
         ),
-        scored("shared", 0.4, json!({"tier": "graph"})),
+        scored(
+            "legacy-wm",
+            0.45,
+            json!({"tier": "wm", "owner_user_id": OWNER}),
+        ),
+        scored("legacy-graph", 0.43, json!({"tier": "graph"})),
     ];
     server
         .state
@@ -331,7 +337,7 @@ async fn hits_of_another_tenant_workspace_or_owner_are_dropped() {
     let ids: Vec<&str> = hits.iter().map(|hit| hit.entry_id.as_str()).collect();
     assert_eq!(
         ids,
-        vec!["own-private", "shared"],
+        vec!["own-private"],
         "a server that ignores the filter must not leak entries"
     );
 
@@ -344,7 +350,7 @@ async fn hits_of_another_tenant_workspace_or_owner_are_dropped() {
     let admin_ids: Vec<&str> = admin_hits.iter().map(|hit| hit.entry_id.as_str()).collect();
     assert_eq!(
         admin_ids,
-        vec!["foreign-private", "own-private", "shared"],
+        vec!["foreign-private", "own-private"],
         "admins still never see other tenants or workspaces"
     );
 }

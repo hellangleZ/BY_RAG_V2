@@ -17,9 +17,10 @@
 //! ## Isolation model
 //!
 //! * one storage root and one SQLite index per `(tenant_id, workspace_id)`;
-//! * `stm`, `wm` and `preferences` are owner-scoped: only `actor_user_id == owner`
+//! * `stm` and `preferences` are owner-scoped: only `actor_user_id == owner`
 //!   (or an `admin` / `owner` / `system` / `service` role) may read them;
-//! * `semantic` and `graph` are shared inside the workspace;
+//! * `semantic` is shared inside the workspace;
+//! * legacy `wm` and `graph` memory tiers are removed and rejected with `422`;
 //! * visibility is applied inside SQL, before `top_k` truncation;
 //! * search is pure retrieval: no LLM, embedding or groundedness call is made.
 //!
@@ -47,6 +48,7 @@ pub mod config;
 pub mod files;
 pub mod http;
 pub mod index;
+pub mod lifecycle;
 pub mod metrics;
 pub mod path_id;
 pub mod persist;

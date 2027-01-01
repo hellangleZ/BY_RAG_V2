@@ -97,9 +97,9 @@ impl MemoryService {
         let state = self.scoped(&request.tenant_id, &request.workspace_id)?;
         let actor = Self::write_actor(&request);
         let plan = plan_write(&request, &actor)?;
-        // The persisted body, not the raw request: for `wm` / `graph` /
-        // `preferences` fallbacks it is the rendered entry, and it is the same
-        // text an index rebuild would re-embed.
+        // The persisted body, not the raw request: for `preferences` fallback
+        // it is the rendered entry, and it is the same text an index rebuild
+        // would re-embed.
         let indexed = IndexedEntry {
             tier: plan.tier,
             scope: plan.scope.clone(),
@@ -113,6 +113,7 @@ impl MemoryService {
             plan,
             request.tenant_id.trim().to_string(),
             request.workspace_id.trim().to_string(),
+            &actor,
         )
         .await?;
         if self.config.vector.is_enabled() {
@@ -201,17 +202,8 @@ impl MemoryService {
             request.actor_user_id.as_deref(),
             request.actor_role.as_deref(),
         );
-        let data = read_memory_primed(
-            state,
-            &request,
-            &actor,
-            &self.config.vector,
-            primed,
-            self.config.snippet_chars,
-            &request.tenant_id,
-            &request.workspace_id,
-        )
-        .await?;
+        let _ = primed;
+        let data = read_memory_primed(state, &request, &actor, None).await?;
         self.metrics.inc_reads();
         Ok(data)
     }
@@ -385,10 +377,6 @@ impl MemoryService {
     }
 
     /// `GET /v1/memory/status`
-    ///
-    /// The memory `graph` tier is relation-triple text memory, not a graph
-    /// database; the status reports the `knowledge_graph` stats key for
-    /// AMF compatibility only.
     pub fn status(&self, _request: StatusRequest) -> StatusResponse {
         let capabilities = Capabilities::from_env();
         let vector_enabled = self.config.vector.is_enabled();
@@ -436,7 +424,7 @@ impl MemoryService {
             tenant_id: request.tenant_id.trim().to_string(),
             workspace_id: request.workspace_id.trim().to_string(),
             entry_id: response.entry_id.clone(),
-            content: indexed.content.clone(),
+            content: byrag_types::enriched_text(&indexed.metadata, &indexed.content),
             path: response.path.clone(),
             line: response.line_start,
             tier: indexed.tier,
@@ -532,7 +520,7 @@ fn all_vector_docs(state: &WorkspaceState, tenant_id: &str, workspace_id: &str) 
             tenant_id: tenant_id.to_string(),
             workspace_id: workspace_id.to_string(),
             entry_id: row.entry_id,
-            content: row.content,
+            content: byrag_types::enriched_text(&row.metadata, &row.content),
             path: row.path,
             line: row.line,
             tier: row.tier,

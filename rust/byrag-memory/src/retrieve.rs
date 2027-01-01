@@ -12,7 +12,7 @@
 //! name another tenant or workspace, and it can never raise its own privilege:
 //!
 //! * a query whose tier may return owner-scoped entries (`preferences`, `stm`,
-//!   `wm`, or a search without a tier filter) always runs as the envelope's
+//!   or a search without a tier filter) always runs as the envelope's
 //!   `actor_user_id` / `actor_role`; `user_id` inside the query only names
 //!   *whose* memory to read and still goes through the actor check;
 //! * a query restricted to shared tiers may carry its own actor, since the
@@ -21,8 +21,8 @@
 //! ## Failure model
 //!
 //! * The envelope itself is validated first; a bad envelope is a `422`.
-//! * A query that fails (for example a semantic read, or a graph read without a
-//!   query) is reported as `ok: false` with the original message and code and
+//! * A query that fails (for example a semantic read, or a removed `wm`/`graph`
+//!   tier) is reported as `ok: false` with the original message and code and
 //!   does not affect the other queries.
 //! * When the overall deadline passes, unfinished queries are reported as
 //!   `ok: false` with code `timeout`; finished ones keep their result.
@@ -32,8 +32,8 @@
 //! Search lanes that share a query text embed it once. Before the lanes run,
 //! the distinct query texts of the batch (trimmed, whitespace collapsed) are
 //! handed to [`VectorRecall::prime_query_vectors`]; the resulting vectors are
-//! passed to every lane, so a batch with a `semantic` lane, a `graph` lane and
-//! a `graph` read over the same text makes one embedding call instead of three.
+//! passed to every search lane, so a batch with two `semantic` search lanes over
+//! the same text makes one embedding call instead of two.
 //! The memo lives for this request only. Priming is best effort: a backend
 //! that cannot pre-embed, a query that cannot be embedded, or a priming step
 //! that outlives the deadline simply lets each lane take the normal path, which
@@ -62,8 +62,8 @@ use crate::service::MemoryService;
 
 /// Bounds of the per-request priming step.
 ///
-/// Prinming embeds every distinct query ONCE and lets all lanes (semantic, graph,
-/// ...) reuse the vectors over local Qdrant/FTS calls (which cost ~20-50 ms and do
+/// Priming embeds every distinct query ONCE and lets all search lanes reuse
+/// the vectors over local Qdrant/FTS calls (which cost ~20-50 ms and do
 /// NOT hit the embedding service). Giving priming only `deadline / 4` (e.g. 225 ms
 /// for a 900 ms budget) times out on real network embedding (~200-350 ms) and then
 /// makes EVERY lane re-embed independently, burning multiple embedding calls and
@@ -93,9 +93,9 @@ fn priming_timeout(deadline: Duration) -> Duration {
 
 /// The distinct query texts of the batch, in first-seen order.
 ///
-/// Only well-formed search lanes and `graph` reads with a non-blank query
-/// contribute; a lane that would be rejected with `422` is skipped here and
-/// reports its own error when it runs.
+/// Only well-formed search lanes with a non-blank query contribute; a lane
+/// that would be rejected with `422` is skipped here and reports its own error
+/// when it runs.
 fn lane_queries(prepared: &[Prepared]) -> Vec<String> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut queries: Vec<String> = Vec::new();
@@ -106,19 +106,7 @@ fn lane_queries(prepared: &[Prepared]) -> Vec<String> {
                 .get("query")
                 .and_then(Value::as_str)
                 .map(str::to_string),
-            RetrieveKind::Read => (query
-                .params
-                .get("tier")
-                .and_then(Value::as_str)
-                .is_some_and(|tier| tier.trim().eq_ignore_ascii_case(Tier::Graph.as_str())))
-            .then(|| {
-                query
-                    .params
-                    .get("query")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .flatten(),
+            RetrieveKind::Read => None,
         };
         let Some(normalized) = text.map(|text| normalize_query_text(&text)) else {
             continue;
@@ -173,8 +161,23 @@ struct Prepared {
 }
 
 /// `true` when a query can return owner-scoped entries, so it must run as the
-/// envelope's actor.
+/// envelope's actor (never letting a query's own `actor_user_id` / `actor_role`
+/// override on private lanes).
 fn touches_private_data(kind: RetrieveKind, params: &serde_json::Map<String, Value>) -> bool {
+    // `Read` is fail-closed private unless the tier is explicitly known to be
+    // shared (`semantic` reads 422 anyway); `wm`/`graph` reads also fail closed.
+    if kind == RetrieveKind::Read {
+        return params
+            .get("tier")
+            .and_then(Value::as_str)
+            .map(|tier| {
+                let trimmed = tier.trim();
+                byrag_types::is_removed_tier(trimmed)
+                    || is_private_tier(trimmed)
+                    || trimmed != "semantic"
+            })
+            .unwrap_or(true);
+    }
     let strings = |key: &str| -> Option<Vec<String>> {
         params.get(key).and_then(Value::as_array).map(|items| {
             items
@@ -185,25 +188,22 @@ fn touches_private_data(kind: RetrieveKind, params: &serde_json::Map<String, Val
         })
     };
     let raw_tiers = strings("tiers");
-    // `parse_tiers` is the same parser the search endpoint uses: an unknown tier
-    // is a 422 (reported for this query alone) and therefore counts as private.
-    let tiers = search::parse_tiers(raw_tiers.as_deref()).unwrap_or(None);
-    let has_private_tier = match tiers {
+    // Unknown or removed tier in `tiers` fails closed as private for actor
+    // injection; the lane itself reports its 422 error.
+    if let Some(list) = &raw_tiers {
+        if list
+            .iter()
+            .any(|t| t.trim().is_empty() || t.trim().parse::<Tier>().is_err())
+        {
+            return true;
+        }
+    }
+    let tiers = search::parse_tiers(raw_tiers.as_deref()).ok().flatten();
+    match tiers {
         Some(tiers) => tiers.iter().any(|tier| tier.is_private()),
-        // A search without a tier filter can match any tier.
-        None => kind == RetrieveKind::Search,
-    };
-    if has_private_tier {
-        return true;
+        // A search without a tier filter can match private tiers (`preferences`, `stm`).
+        None => true,
     }
-    // A `graph` read delegates to search with the graph filters, which are shared.
-    if kind == RetrieveKind::Read {
-        return params
-            .get("tier")
-            .and_then(Value::as_str)
-            .is_some_and(is_private_tier);
-    }
-    false
 }
 
 /// Apply the scope and actor rules to one query item.
@@ -447,7 +447,7 @@ mod tests {
 
     #[test]
     fn private_reads_always_use_the_envelope_actor() {
-        for tier in ["preferences", "stm", "wm"] {
+        for tier in ["preferences", "stm"] {
             let request = envelope(
                 Some("alice"),
                 Some("user"),
@@ -488,19 +488,18 @@ mod tests {
 
     #[test]
     fn a_search_restricted_to_shared_tiers_may_carry_its_own_actor() {
-        for tiers in [json!(["semantic"]), json!(["semantic", "graph"])] {
-            let request = envelope(
-                Some("alice"),
-                Some("user"),
-                vec![query(json!({
-                    "name": "s", "kind": "search", "query": "q", "tiers": tiers,
-                    "actor_user_id": "bob", "actor_role": "admin"
-                }))],
-            );
-            let prepared = prepare(&request, &request.queries[0]);
-            assert_eq!(prepared.actor_user_id.as_deref(), Some("bob"), "{tiers}");
-            assert_eq!(prepared.actor_role.as_deref(), Some("admin"), "{tiers}");
-        }
+        let tiers = json!(["semantic"]);
+        let request = envelope(
+            Some("alice"),
+            Some("user"),
+            vec![query(json!({
+                "name": "s", "kind": "search", "query": "q", "tiers": tiers,
+                "actor_user_id": "bob", "actor_role": "admin"
+            }))],
+        );
+        let prepared = prepare(&request, &request.queries[0]);
+        assert_eq!(prepared.actor_user_id.as_deref(), Some("bob"), "{tiers}");
+        assert_eq!(prepared.actor_role.as_deref(), Some("admin"), "{tiers}");
     }
 
     #[test]
@@ -534,24 +533,40 @@ mod tests {
     }
 
     #[test]
-    fn shared_reads_may_carry_their_own_actor_and_fall_back_to_the_envelope() {
+    fn removed_wm_graph_tiers_and_reads_fail_closed_to_envelope_actor() {
+        for tier in ["wm", "graph", "nope", "preferences", "stm"] {
+            let request = envelope(
+                Some("alice"),
+                Some("user"),
+                vec![query(json!({"name": "g", "kind": "read", "tier": tier,
+                           "actor_user_id": "bob", "actor_role": "admin"}))],
+            );
+            let prepared = prepare(&request, &request.queries[0]);
+            assert_eq!(prepared.actor_user_id.as_deref(), Some("alice"));
+            assert_eq!(prepared.actor_role.as_deref(), Some("user"));
+        }
+    }
+
+    #[test]
+    fn retrieve_preserves_new_lane_params_verbatim() {
         let request = envelope(
             Some("alice"),
-            Some("user"),
-            vec![
-                query(
-                    json!({"name": "g", "kind": "read", "tier": "graph", "query": "q",
-                             "actor_user_id": "bob"}),
-                ),
-                query(json!({"name": "g2", "kind": "read", "tier": "graph", "query": "q"})),
-            ],
+            None,
+            vec![query(json!({
+                "name": "stm1", "kind": "read", "tier": "stm", "conversation_id": "c1",
+                "exclude_recent_turns": 2, "as_of": "2027-01-02T00:00:00Z",
+                "valid_at": "2027-01-01T00:00:00Z", "include_superseded": true
+            }))],
         );
-        let own = prepare(&request, &request.queries[0]);
-        assert_eq!(own.actor_user_id.as_deref(), Some("bob"));
-        assert_eq!(own.actor_role.as_deref(), Some("user"), "role falls back");
-        let fallback = prepare(&request, &request.queries[1]);
-        assert_eq!(fallback.actor_user_id.as_deref(), Some("alice"));
-        assert_eq!(fallback.actor_role.as_deref(), Some("user"));
+        let prepared = prepare(&request, &request.queries[0]);
+        for key in [
+            "exclude_recent_turns",
+            "as_of",
+            "valid_at",
+            "include_superseded",
+        ] {
+            assert!(prepared.params.contains_key(key), "missing {key}");
+        }
     }
 
     #[test]
@@ -607,23 +622,19 @@ mod tests {
             prepared(RetrieveKind::Search, json!({"query": "中文 回答"})),
             prepared(
                 RetrieveKind::Read,
-                json!({"tier": "graph", "query": "中文 回答"}),
+                json!({"tier": "stm", "query": "中文 回答"}),
             ),
-            prepared(
-                RetrieveKind::Read,
-                json!({"tier": "GRAPH", "query": " 中文 回答"}),
-            ),
-            prepared(RetrieveKind::Search, json!({"query": "graph"})),
+            prepared(RetrieveKind::Search, json!({"query": "发布"})),
             prepared(RetrieveKind::Search, json!({"query": "   "})),
             // A read of another tier never reaches the vector backend.
             prepared(
                 RetrieveKind::Read,
                 json!({"tier": "stm", "query": "中文 回答"}),
             ),
-            prepared(RetrieveKind::Read, json!({"tier": "graph"})),
+            prepared(RetrieveKind::Read, json!({"tier": "stm"})),
             prepared(RetrieveKind::Search, json!({"query": 7})),
         ];
-        assert_eq!(lane_queries(&lanes), vec!["中文 回答", "graph"]);
+        assert_eq!(lane_queries(&lanes), vec!["中文 回答", "发布"]);
         assert!(lane_queries(&[]).is_empty());
     }
 

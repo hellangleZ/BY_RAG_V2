@@ -158,10 +158,10 @@ fn filters_combine_tiers_kinds_and_prefixes() {
     index
         .insert_rows(&[
             row(
-                "g",
-                "graph/relations/2026-01-01.md",
-                Tier::Graph,
-                None,
+                "p",
+                "preferences/alice.md",
+                Tier::Preferences,
+                Some("alice"),
                 "alice knows bob",
             ),
             row(
@@ -177,17 +177,17 @@ fn filters_combine_tiers_kinds_and_prefixes() {
         .search(
             &tokenizer::build_match_queries("alice")[0],
             &SearchFilters {
-                tiers: Some(vec![Tier::Graph]),
-                memory_kinds: Some(vec![MemoryKind::KgRelation]),
-                path_prefixes: Some(vec!["graph/relations/".to_string()]),
-                viewer: Some(Viewer::User(None)),
+                tiers: Some(vec![Tier::Preferences]),
+                memory_kinds: Some(vec![MemoryKind::Preference]),
+                path_prefixes: Some(vec!["preferences/".to_string()]),
+                viewer: Some(Viewer::Privileged),
                 ..SearchFilters::default()
             },
             10,
         )
         .unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].row.entry_id, "g");
+    assert_eq!(hits[0].row.entry_id, "p");
 }
 
 #[test]
@@ -196,19 +196,19 @@ fn replace_path_removes_stale_rows() {
     index
         .insert_rows(&[row(
             "old",
-            "wm/alice/t1.md",
-            Tier::Wm,
+            "stm/alice/t1.md",
+            Tier::Stm,
             Some("alice"),
             "old state",
         )])
         .unwrap();
     index
         .replace_path(
-            "wm/alice/t1.md",
+            "stm/alice/t1.md",
             &[row(
                 "new",
-                "wm/alice/t1.md",
-                Tier::Wm,
+                "stm/alice/t1.md",
+                Tier::Stm,
                 Some("alice"),
                 "new state",
             )],
@@ -363,7 +363,7 @@ fn grouped_counts_and_path_count_are_computed_in_sql() {
     index
         .insert_rows(&[
             row("a", "memory/x.md", Tier::Semantic, None, "alpha"),
-            row("b", "memory/x.md", Tier::Graph, None, "beta"),
+            row("b", "memory/x.md", Tier::Semantic, None, "beta"),
             row("c", "stm/alice/c1.md", Tier::Stm, Some("alice"), "gamma"),
         ])
         .unwrap();
@@ -372,11 +372,7 @@ fn grouped_counts_and_path_count_are_computed_in_sql() {
     assert_eq!(index.count_paths().unwrap(), 2);
     assert_eq!(
         index.counts_by_tier().unwrap(),
-        BTreeMap::from([
-            ("graph".to_string(), 1),
-            ("semantic".to_string(), 1),
-            ("stm".to_string(), 1),
-        ])
+        BTreeMap::from([("semantic".to_string(), 2), ("stm".to_string(), 1),])
     );
     assert_eq!(
         index.counts_by_scope().unwrap(),
@@ -385,8 +381,7 @@ fn grouped_counts_and_path_count_are_computed_in_sql() {
     assert_eq!(
         index.counts_by_memory_kind().unwrap(),
         BTreeMap::from([
-            ("kg_relation".to_string(), 1),
-            ("semantic_fact".to_string(), 1),
+            ("semantic_fact".to_string(), 2),
             ("stm_summary".to_string(), 1),
         ])
     );

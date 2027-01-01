@@ -81,7 +81,8 @@ pub async fn get_memory(
 /// A file under a private tier must be owned end-to-end by the caller.
 fn ensure_file_readable(relative: &str, text: &str, actor: &Actor) -> ApiResult<()> {
     let tier = tier_of_path(relative);
-    if !tier.is_private() || actor.is_privileged() {
+    let private_path = tier.is_private() || relative.starts_with("wm/");
+    if !private_path || actor.is_privileged() {
         return Ok(());
     }
     let entries = iter_entries(text);
@@ -284,6 +285,9 @@ mod tests {
             pref_key: None,
             logical_key: None,
             ttl_s: None,
+            expires_at: None,
+            supersedes: Vec::new(),
+            auto_supersede: false,
         };
         persist_entry(state, &prepare_write(plan), "t1", "w1")
             .unwrap()
@@ -532,10 +536,11 @@ mod tests {
     #[test]
     fn tier_of_path_reads_the_first_segment() {
         assert_eq!(tier_of_path("stm/alice/c1.md"), Tier::Stm);
-        assert_eq!(tier_of_path("wm/alice/t1.md"), Tier::Wm);
         assert_eq!(tier_of_path("preferences/alice.md"), Tier::Preferences);
         assert_eq!(tier_of_path("memory/2026-01-01.md"), Tier::Semantic);
-        assert_eq!(tier_of_path("graph/relations/x.md"), Tier::Graph);
+        // Removed memory tiers fall back to Semantic label (never used for writes).
+        assert_eq!(tier_of_path("wm/alice/t1.md"), Tier::Semantic);
+        assert_eq!(tier_of_path("graph/relations/x.md"), Tier::Semantic);
         assert_eq!(tier_of_path("other/x.md"), Tier::Semantic);
     }
 }

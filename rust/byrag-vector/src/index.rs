@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt};
-use tokio::sync::Semaphore;
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 
 use crate::config::VectorConfig;
 use crate::error::VectorError;
@@ -67,7 +67,14 @@ impl MemoryVectorIndex {
             let cfg = embed_cfg.clone();
             let http = embed_http.clone();
             Box::pin(async move {
-                embedding::embed_query_batch_raw(&http, &cfg, cfg.query_timeout, expected_dim, &texts).await
+                embedding::embed_query_batch_raw(
+                    &http,
+                    &cfg,
+                    cfg.query_timeout,
+                    expected_dim,
+                    &texts,
+                )
+                .await
             })
         });
         let batcher = crate::batcher::QueryBatcher::new(

@@ -5,8 +5,8 @@ use std::time::Duration;
 use std::sync::Arc;
 
 use futures_util::stream::{self, StreamExt};
-use tokio::sync::Semaphore;
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 
 use crate::config::EmbeddingConfig;
 use crate::error::VectorError;
@@ -49,17 +49,19 @@ pub(crate) async fn embed_texts(
             let sem = Arc::clone(semaphore);
             let url = url.clone();
             async move {
-                let _permit = sem.acquire_owned().await.map_err(|_| VectorError::Response {
-                    service: SERVICE,
-                    reason: "embedding concurrency semaphore closed".into(),
-                })?;
+                let _permit = sem
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| VectorError::Response {
+                        service: SERVICE,
+                        reason: "embedding concurrency semaphore closed".into(),
+                    })?;
                 embed_batch(http, config, timeout, &url, expected_dim, index, batch).await
             }
         })
         .collect();
     let max_inflight = config.max_concurrency.max(1);
-    let mut pending =
-        std::pin::pin!(stream::iter(futures).buffer_unordered(max_inflight));
+    let mut pending = std::pin::pin!(stream::iter(futures).buffer_unordered(max_inflight));
     while let Some(result) = pending.next().await {
         let (index, vectors) = result?;
         slots[index] = Some(vectors);

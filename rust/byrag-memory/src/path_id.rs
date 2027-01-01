@@ -91,7 +91,7 @@ pub fn decode_dir_component(encoded: &str) -> String {
 ///
 /// For non-private paths (and already-canonical private paths) the normalized
 /// input is returned unchanged. Only the owner segment is encoded; conversation
-/// and task file names stay verbatim (validated by `validate_opaque_id`).
+/// file names stay verbatim (validated by `validate_opaque_id`).
 pub fn canonical_private_path(relative: &str) -> ApiResult<String> {
     let parts: Vec<&str> = relative.split('/').collect();
     match parts.as_slice() {
@@ -106,7 +106,7 @@ pub fn canonical_private_path(relative: &str) -> ApiResult<String> {
             let encoded = encode_dir_component(&owner, "actor_user_id")?;
             Ok(format!("preferences/{encoded}.md"))
         }
-        ["stm", owner_seg, rest @ ..] | ["wm", owner_seg, rest @ ..] if !rest.is_empty() => {
+        ["stm", owner_seg, rest @ ..] if !rest.is_empty() => {
             let owner = decode_dir_component(owner_seg);
             let encoded = encode_dir_component(&owner, "actor_user_id")?;
             let prefix = parts[0];
@@ -125,7 +125,7 @@ pub fn owner_from_private_path(relative: &str) -> Option<String> {
             .strip_suffix(".md")
             .map(decode_dir_component)
             .filter(|owner| !owner.is_empty()),
-        ["stm", owner_seg, _, ..] | ["wm", owner_seg, _, ..] => {
+        ["stm", owner_seg, _, ..] => {
             let owner = decode_dir_component(owner_seg);
             (!owner.is_empty()).then_some(owner)
         }

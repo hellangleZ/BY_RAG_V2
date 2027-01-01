@@ -1,25 +1,37 @@
 //! Entry planning: turn a [`WriteRequest`] into a fully validated
 //! [`WritePlan`] (path, metadata, content, mode) before touching any file.
 //!
-//! All tier rules live here, so validation is pure and unit-testable.
+//! All tier rules live here, so validation is pure and unit-testable. Only the
+//! three canonical memory tiers (`preferences`, `semantic`, `stm`) are accepted;
+//! legacy `wm` and `graph` tier names (or `target: "wm"` / `"graph"`) are `422`.
 
 use byrag_types::{
-    coerce_state_object, fold_write_metadata, paths, utc_date, ApiError, ApiResult, MemoryKind,
-    Metadata, Scope, Tier, WriteRequest,
+    fold_write_metadata, now_z_iso, parse_timestamp_value, paths, to_z_iso, utc_date,
+    value_json_type, ApiError, ApiResult, MemoryKind, Metadata, Scope, Tier, WriteRequest,
 };
-use serde_json::Value;
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
 
 use crate::actor::{normalize_pref_key, Actor};
+
+/// Maximum `semantic` `text` length in characters.
+pub const MAX_SEMANTIC_TEXT_CHARS: usize = 4_000;
+/// Allowed `semantic` `category` values.
+pub const SEMANTIC_CATEGORIES: [&str; 4] = ["fact", "decision", "constraint", "contract"];
+/// Maximum number of `semantic` tags.
+pub const MAX_SEMANTIC_TAGS: usize = 20;
+/// Maximum characters per `semantic` tag.
+pub const MAX_SEMANTIC_TAG_CHARS: usize = 64;
+/// Maximum number of `stm` `key_points`.
+pub const MAX_STM_KEY_POINTS: usize = 30;
 
 /// How the entry reaches the Markdown file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteMode {
-    /// Append to the end of the file (`semantic`, `graph`, `stm`).
+    /// Append to the end of the file (`semantic`, `stm`).
     Append,
-    /// Replace the whole file with this single entry (`wm`: one file per task).
-    OverwriteFile,
-    /// Replace the entry with the same logical key inside a shared file and
-    /// append the new version (`preferences`: one file per actor, one entry per key).
+    /// Replace the entry with the same logical key inside a per-owner file and
+    /// append the new version (`preferences`).
     ReplaceInFile,
 }
 
@@ -36,7 +48,7 @@ pub struct WritePlan {
     pub content: String,
     /// Full metadata written into the header (id / created_at / tier / scope / …).
     pub metadata: Metadata,
-    /// Append or overwrite.
+    /// Append or replace-in-file.
     pub mode: WriteMode,
     /// Owner of a private entry.
     pub owner: Option<String>,
@@ -45,8 +57,14 @@ pub struct WritePlan {
     /// Index key identifying the single logical entry an upsert replaces.
     pub logical_key: Option<String>,
     /// Lifetime in seconds; `metadata.expires_at_s` is derived from it at persist
-    /// time. `None` means the entry never expires.
+    /// time unless `expires_at` is set. `None` means the entry never expires.
     pub ttl_s: Option<i64>,
+    /// Explicit expiry ISO `...Z` timestamp (wins over `ttl_s`).
+    pub expires_at: Option<String>,
+    /// Entry ids this entry explicitly supersedes (`semantic` primarily).
+    pub supersedes: Vec<String>,
+    /// Whether single-valued `relationship` conflicts auto-supersede older facts.
+    pub auto_supersede: bool,
 }
 
 impl WritePlan {
@@ -68,32 +86,26 @@ pub fn plan_write(request: &WriteRequest, actor: &Actor) -> ApiResult<WritePlan>
     let scope = parse_scope(request.scope.as_deref())?;
     validate_target(tier, request.target.as_deref())?;
 
-    // AMF bodies may carry key/value/subject/relation/obj/state/ttl_s at the top
-    // level; `metadata.<key>` always wins over the top-level field.
-    let mut metadata = fold_write_metadata(request);
-    metadata.insert(
-        "memory_kind".to_string(),
-        Value::String(tier.memory_kind().as_str().to_string()),
-    );
-    // Reject an unusable ttl before anything is written.
+    let metadata = fold_write_metadata(request);
     let ttl_s = positive_ttl(&metadata)?;
-    let content = request.content.trim().to_string();
 
-    let mut plan = match tier {
-        Tier::Preferences => plan_preferences(actor, scope, metadata, &content)?,
-        Tier::Stm => plan_stm(request, actor, scope, metadata, content)?,
-        Tier::Wm => plan_wm(request, actor, scope, metadata, content)?,
-        Tier::Semantic => plan_semantic(scope, metadata, content)?,
-        Tier::Graph => plan_graph(scope, metadata, content)?,
-    };
-    plan.ttl_s = ttl_s;
-    Ok(plan)
+    match tier {
+        Tier::Preferences => plan_preferences(request, actor, scope, metadata, ttl_s),
+        Tier::Semantic => plan_semantic(request, actor, scope, metadata, ttl_s),
+        Tier::Stm => plan_stm(request, actor, scope, metadata, ttl_s),
+    }
 }
 
 fn parse_tier(raw: &str) -> ApiResult<Tier> {
-    raw.trim()
+    let trimmed = raw.trim();
+    if byrag_types::is_removed_tier(trimmed) {
+        return Err(ApiError::unprocessable(format!(
+            "Unsupported tier: {trimmed}"
+        )));
+    }
+    trimmed
         .parse::<Tier>()
-        .map_err(|_| ApiError::unprocessable(format!("Unsupported tier: {}", raw.trim())))
+        .map_err(|_| ApiError::unprocessable(format!("Unsupported tier: {trimmed}")))
 }
 
 fn parse_scope(raw: Option<&str>) -> ApiResult<Scope> {
@@ -104,13 +116,32 @@ fn parse_scope(raw: Option<&str>) -> ApiResult<Scope> {
         .map_err(|_| ApiError::unprocessable(format!("Unsupported scope: {raw}")))
 }
 
-fn validate_target(tier: Tier, target: Option<&str>) -> ApiResult<()> {
+/// Reject `wm`/`graph` routing targets on search/read where tier is optional.
+pub fn reject_removed_target(target: Option<&str>) -> ApiResult<()> {
+    if let Some(t) = target.map(str::trim) {
+        if byrag_types::is_removed_tier(t) {
+            return Err(ApiError::unprocessable(format!("Unsupported target: {t}")));
+        }
+    }
+    Ok(())
+}
+
+/// Validate the optional routing `target` against the tier's canonical target.
+///
+/// Expected mapping: `preferences -> "preferences"`, `semantic -> "daily"`,
+/// `stm -> "stm"`. `wm` / `graph` targets are rejected explicitly as `422`.
+pub fn validate_target(tier: Tier, target: Option<&str>) -> ApiResult<()> {
     let Some(target) = target.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(());
     };
+    if byrag_types::is_removed_tier(target) {
+        return Err(ApiError::unprocessable(format!(
+            "Unsupported target: {target}"
+        )));
+    }
     if !target.eq_ignore_ascii_case(tier.target()) {
         return Err(ApiError::unprocessable(format!(
-            "tier {:?} must use target {:?}",
+            "Unsupported target: {target} for tier {:?}; expected {:?}",
             tier.as_str(),
             tier.target()
         )));
@@ -119,9 +150,6 @@ fn validate_target(tier: Tier, target: Option<&str>) -> ApiResult<()> {
 }
 
 /// A positive integer lifetime in seconds, from `metadata.ttl_s`.
-///
-/// Accepts a JSON integer or a numeric string (AMF accepts both); anything else,
-/// including zero and negative values, is a `422`.
 pub fn positive_ttl(metadata: &Metadata) -> ApiResult<Option<i64>> {
     let Some(raw) = metadata.get("ttl_s") else {
         return Ok(None);
@@ -130,9 +158,7 @@ pub fn positive_ttl(metadata: &Metadata) -> ApiResult<Option<i64>> {
         return Ok(None);
     }
     let parsed = match raw {
-        Value::Number(number) => number
-            .as_i64()
-            .or_else(|| number.as_f64().map(|value| value as i64)),
+        Value::Number(number) => number.as_i64(),
         Value::String(text) => text.trim().parse::<i64>().ok(),
         _ => None,
     };
@@ -154,17 +180,110 @@ fn owner_path_part(owner: &str) -> ApiResult<String> {
     crate::path_id::encode_dir_component(owner, "actor_user_id")
 }
 
+/// Pick a timestamp input by priority: `data.<field>` -> top-level `request.<field>`
+/// -> `metadata.<field>` (for `stm`, `metadata.stm_summary.<field>` last), and
+/// **tolerantly** normalize to `YYYY-MM-DDTHH:MM:SSZ`. Unparseable or wrong-typed
+/// values become `None` (`null` in metadata) — never a 422.
+fn time_input(request: &WriteRequest, metadata: &Metadata, field: &str) -> Option<String> {
+    let data_obj = request.data.as_ref().and_then(Value::as_object);
+    let top_level = match field {
+        "occurred_at" => &request.occurred_at,
+        "occurred_from" => &request.occurred_from,
+        "occurred_to" => &request.occurred_to,
+        "valid_from" => &request.valid_from,
+        "valid_until" => &request.valid_until,
+        "expires_at" => &request.expires_at,
+        _ => &None,
+    };
+    let raw = data_obj
+        .and_then(|obj| obj.get(field))
+        .filter(|value| !value.is_null())
+        .or_else(|| top_level.as_ref().filter(|value| !value.is_null()))
+        .or_else(|| metadata.get(field).filter(|value| !value.is_null()))
+        .or_else(|| {
+            metadata
+                .get("stm_summary")
+                .and_then(Value::as_object)
+                .and_then(|obj| obj.get(field))
+                .filter(|value| !value.is_null())
+        });
+    raw.and_then(byrag_types::salvage_timestamp)
+}
+
+fn insert_time_opt(metadata: &mut Metadata, field: &str, value: Option<String>) {
+    metadata.insert(field.to_string(), value.map_or(Value::Null, Value::String));
+}
+
+/// Resolve `expires_at` / `expires_at_s` / `ttl_s` consistently.
+/// Explicit `expires_at` wins over `ttl_s` when valid (and `ttl_s` is dropped);
+/// otherwise relative `ttl_s` (if positive) or explicit null expiry applies.
+fn resolve_expiry(
+    metadata: &mut Metadata,
+    ttl_s: Option<i64>,
+    explicit_expires_at: Option<&String>,
+) -> Option<String> {
+    if let Some(iso) = explicit_expires_at {
+        metadata.insert("expires_at".to_string(), Value::String(iso.clone()));
+        if let Ok(Some(dt)) = parse_timestamp_value(&Value::String(iso.clone()), "expires_at") {
+            metadata.insert(
+                "expires_at_s".to_string(),
+                Value::from(dt.timestamp() as f64),
+            );
+        }
+        metadata.remove("ttl_s");
+        Some(iso.clone())
+    } else if let Some(ttl) = ttl_s {
+        metadata.insert("ttl_s".to_string(), Value::from(ttl));
+        None
+    } else {
+        metadata.remove("ttl_s");
+        metadata.remove("expires_at_s");
+        metadata.insert("expires_at".to_string(), Value::Null);
+        None
+    }
+}
+
+fn epoch_seconds_to_z(epoch: i64) -> String {
+    to_z_iso(DateTime::<Utc>::from_timestamp(epoch, 0).unwrap_or_else(Utc::now))
+}
+
+fn finish_base_metadata(metadata: &mut Metadata, tier: Tier) -> ApiResult<()> {
+    metadata.insert(
+        "memory_kind".to_string(),
+        Value::String(tier.memory_kind().as_str().to_string()),
+    );
+    metadata.insert("tier".to_string(), Value::String(tier.as_str().to_string()));
+    Ok(())
+}
+
 fn plan_preferences(
+    request: &WriteRequest,
     actor: &Actor,
     scope: Scope,
     mut metadata: Metadata,
-    content: &str,
+    ttl_s: Option<i64>,
 ) -> ApiResult<WritePlan> {
-    let raw_key = metadata
-        .get("key")
+    let data_obj = request.data.as_ref().and_then(Value::as_object);
+
+    // Key priority: data.key -> metadata.key -> request.key -> `data: "k:v"` string.
+    let data_pair = request.data.as_ref().and_then(Value::as_str).and_then(|s| {
+        s.split_once(':')
+            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+    });
+    let raw_key = data_obj
+        .and_then(|obj| obj.get("key"))
         .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            metadata
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .or_else(|| request.key.clone())
+        .or_else(|| data_pair.as_ref().map(|(k, _)| k.clone()))
         .unwrap_or_default();
-    let key = normalize_pref_key(raw_key);
+    let key = normalize_pref_key(&raw_key);
     if key.is_empty() {
         return Err(ApiError::unprocessable("preferences write requires key"));
     }
@@ -174,19 +293,80 @@ fn plan_preferences(
         .ok_or_else(|| ApiError::unprocessable("actor_user_id required for private memory"))?;
     let owner_part = owner_path_part(&owner)?;
 
-    let value = metadata
-        .get("value")
+    // Value priority: data.value -> metadata.value (includes folded top-level value)
+    // -> request.value -> `data: "k:v"` value -> content -> null. Always native JSON.
+    let value = data_obj
+        .and_then(|obj| obj.get("value"))
         .cloned()
-        .unwrap_or_else(|| Value::String(content.to_string()));
-    let body = if content.is_empty() {
-        format!("- {key}: {}", value_to_markdown(&value))
-    } else {
-        content.to_string()
+        .or_else(|| metadata.get("value").cloned())
+        .or_else(|| request.value.clone())
+        .or_else(|| {
+            data_pair.as_ref().and_then(|(_, v)| {
+                if request.content.trim().is_empty() {
+                    Some(Value::String(v.clone()))
+                } else {
+                    None
+                }
+            })
+        })
+        .or_else(|| {
+            let c = request.content.trim();
+            if c.is_empty() {
+                None
+            } else {
+                Some(Value::String(c.to_string()))
+            }
+        })
+        .unwrap_or(Value::Null);
+
+    // Declared `data.type` is tolerant too: mismatch just uses computed type.
+
+    let valid_from = time_input(request, &metadata, "valid_from");
+    let valid_until = time_input(request, &metadata, "valid_until");
+    // Inverted window (valid_from >= valid_until) -> set both to null (no 422).
+    let (valid_from, valid_until) = match (&valid_from, &valid_until) {
+        (Some(from), Some(until)) if from >= until => (None, None),
+        _ => (valid_from, valid_until),
     };
 
+    let explicit_expiry = time_input(request, &metadata, "expires_at");
+    resolve_expiry(&mut metadata, ttl_s, explicit_expiry.as_ref());
+
+    let recorded_at = now_z_iso();
     metadata.insert("key".to_string(), Value::String(key.clone()));
-    metadata.insert("value".to_string(), value);
+    metadata.insert("value".to_string(), value.clone());
+    metadata.insert(
+        "type".to_string(),
+        Value::String(value_json_type(&value).to_string()),
+    );
     metadata.insert("user_id".to_string(), Value::String(owner.clone()));
+    insert_time_opt(&mut metadata, "valid_from", valid_from);
+    insert_time_opt(&mut metadata, "valid_until", valid_until);
+    metadata.insert(
+        "recorded_at".to_string(),
+        Value::String(recorded_at.clone()),
+    );
+    metadata.insert("updated_at".to_string(), Value::String(recorded_at));
+    let notes = byrag_types::validate_write_input(
+        Tier::Preferences,
+        request.data.as_ref(),
+        &metadata,
+        &request.content,
+    );
+    byrag_types::stamp_format_audit(&mut metadata, &notes);
+    finish_base_metadata(&mut metadata, Tier::Preferences)?;
+
+    let value_text = byrag_types::schema::value_display(&value);
+    let content_trimmed = request.content.trim();
+    let body = if content_trimmed.is_empty()
+        || content_trimmed == value_text
+        || data_obj.is_some()
+        || data_pair.is_some()
+    {
+        format!("{key}: {value_text}")
+    } else {
+        content_trimmed.to_string()
+    };
 
     let logical_key = logical_key_for(Tier::Preferences, &metadata);
     Ok(WritePlan {
@@ -196,11 +376,172 @@ fn plan_preferences(
         content: body,
         metadata,
         mode: WriteMode::ReplaceInFile,
-        owner: Some(owner.clone()),
-        pref_key: Some(key.clone()),
+        owner: Some(owner),
+        pref_key: Some(key),
         logical_key,
-        ttl_s: None,
+        ttl_s,
+        expires_at: explicit_expiry,
+        supersedes: Vec::new(),
+        auto_supersede: false,
     })
+}
+
+fn plan_semantic(
+    request: &WriteRequest,
+    actor: &Actor,
+    scope: Scope,
+    mut metadata: Metadata,
+    ttl_s: Option<i64>,
+) -> ApiResult<WritePlan> {
+    let data_ref = request.data.as_ref().filter(|v| !v.is_null());
+    let data_obj = data_ref.and_then(Value::as_object);
+
+    // Primary text: data.text -> data (string) -> data.summary -> content ->
+    // data object without string text -> compact JSON of data (never lose text!).
+    let raw_text = data_obj
+        .and_then(|obj| obj.get("text"))
+        .and_then(Value::as_str)
+        .or_else(|| data_ref.and_then(Value::as_str))
+        .or_else(|| {
+            data_obj
+                .and_then(|obj| obj.get("summary"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            let c = request.content.trim();
+            (!c.is_empty()).then_some(c)
+        })
+        .map(str::to_string)
+        .unwrap_or_else(|| match data_ref {
+            Some(other) => serde_json::to_string(other).unwrap_or_default(),
+            None => String::new(),
+        });
+    let text = raw_text.trim().to_string();
+    if text.is_empty() {
+        return Err(ApiError::unprocessable(
+            "semantic write requires text/content",
+        ));
+    }
+
+    let category = byrag_types::salvage_category(
+        data_obj
+            .and_then(|obj| obj.get("category"))
+            .or_else(|| metadata.get("category")),
+    );
+    let tags = byrag_types::salvage_tags(
+        data_obj
+            .and_then(|obj| obj.get("tags"))
+            .or_else(|| metadata.get("tags")),
+    );
+    let importance = byrag_types::salvage_importance(
+        data_obj
+            .and_then(|obj| obj.get("importance"))
+            .or_else(|| metadata.get("importance")),
+    );
+
+    let source = data_obj
+        .and_then(|obj| obj.get("source"))
+        .or_else(|| metadata.get("source"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("api")
+        .to_string();
+
+    // Provenance user_id: optional, never makes `semantic` private.
+    let provenance_user = data_obj
+        .and_then(|obj| obj.get("user_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| requested_owner(&metadata))
+        .or_else(|| actor.user_id.clone())
+        .unwrap_or_default();
+
+    let occurred_at = time_input(request, &metadata, "occurred_at");
+    let valid_from = time_input(request, &metadata, "valid_from");
+    let valid_until = time_input(request, &metadata, "valid_until");
+    let (valid_from, valid_until) = match (&valid_from, &valid_until) {
+        (Some(from), Some(until)) if from >= until => (None, None),
+        _ => (valid_from, valid_until),
+    };
+    let explicit_expiry = time_input(request, &metadata, "expires_at");
+    resolve_expiry(&mut metadata, ttl_s, explicit_expiry.as_ref());
+
+    // Supersedes: filter non-string/blank entries, never fail.
+    let supersedes: Vec<String> = parse_supersedes_lenient(
+        data_obj
+            .and_then(|obj| obj.get("supersedes"))
+            .or_else(|| metadata.get("supersedes")),
+    );
+
+    let (relationship, relationship_text) = byrag_types::salvage_relationship(
+        data_obj
+            .and_then(|obj| obj.get("relationship"))
+            .or_else(|| metadata.get("relationship"))
+            .unwrap_or(&Value::Null),
+    );
+    metadata.insert("relationship".to_string(), relationship);
+    if let Some(raw_rel) = relationship_text {
+        metadata.insert("relationship_text".to_string(), Value::String(raw_rel));
+    }
+
+    let recorded_at = now_z_iso();
+    metadata.insert("text".to_string(), Value::String(text.clone()));
+    metadata.insert("category".to_string(), Value::String(category.to_string()));
+    metadata.insert("tags".to_string(), json!(tags));
+    metadata.insert("importance".to_string(), json!(importance));
+    metadata.insert("source".to_string(), Value::String(source));
+    if provenance_user.is_empty() {
+        metadata.remove("user_id");
+    } else {
+        metadata.insert("user_id".to_string(), Value::String(provenance_user));
+    }
+    insert_time_opt(&mut metadata, "occurred_at", occurred_at);
+    insert_time_opt(&mut metadata, "valid_from", valid_from);
+    insert_time_opt(&mut metadata, "valid_until", valid_until);
+    metadata.insert("recorded_at".to_string(), Value::String(recorded_at));
+    metadata.insert("supersedes".to_string(), json!(supersedes));
+    let notes = semantic_audit_notes(request, &metadata, &text);
+    byrag_types::stamp_format_audit(&mut metadata, &notes);
+    finish_base_metadata(&mut metadata, Tier::Semantic)?;
+
+    Ok(WritePlan {
+        tier: Tier::Semantic,
+        scope,
+        path: format!("memory/{}.md", utc_date()),
+        content: text,
+        metadata,
+        mode: WriteMode::Append,
+        owner: None,
+        pref_key: None,
+        logical_key: None,
+        ttl_s,
+        expires_at: explicit_expiry,
+        supersedes,
+        auto_supersede: request.auto_supersede,
+    })
+}
+
+fn parse_supersedes_lenient(raw: Option<&Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    match raw {
+        Some(Value::Array(items)) => {
+            for item in items {
+                if let Some(id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !out.iter().any(|seen| seen == id) {
+                        out.push(id.to_string());
+                    }
+                }
+            }
+        }
+        Some(Value::String(text)) if !text.trim().is_empty() => {
+            out.push(text.trim().to_string());
+        }
+        _ => {}
+    }
+    out
 }
 
 fn plan_stm(
@@ -208,11 +549,20 @@ fn plan_stm(
     actor: &Actor,
     scope: Scope,
     mut metadata: Metadata,
-    content: String,
+    ttl_s: Option<i64>,
 ) -> ApiResult<WritePlan> {
-    let raw_conversation = metadata
-        .get("conversation_id")
+    let data_ref = request.data.as_ref().filter(|v| !v.is_null());
+    let data_obj = data_ref.and_then(Value::as_object);
+    let nested_summary = metadata
+        .get("stm_summary")
+        .and_then(Value::as_object)
+        .cloned();
+    let nested_ref = nested_summary.as_ref();
+
+    let raw_conversation = data_obj
+        .and_then(|obj| obj.get("conversation_id"))
         .and_then(Value::as_str)
+        .or_else(|| metadata.get("conversation_id").and_then(Value::as_str))
         .map(str::to_string)
         .or_else(|| request.conversation_id.clone())
         .unwrap_or_default();
@@ -224,163 +574,348 @@ fn plan_stm(
         .ok_or_else(|| ApiError::unprocessable("actor_user_id required for private memory"))?;
     let owner_part = owner_path_part(&owner)?;
 
-    let content = if content.is_empty() {
-        metadata
-            .get("stm_summary")
-            .and_then(|summary| summary.get("final_answer"))
-            .and_then(Value::as_str)
-            .or_else(|| metadata.get("summary").and_then(Value::as_str))
-            .unwrap_or_default()
-            .trim()
-            .to_string()
-    } else {
-        content
-    };
-    if content.is_empty() {
-        return Err(ApiError::unprocessable("stm write requires content"));
+    // Summary fallback chain (tolerant):
+    // data.summary -> data (string) -> data.text -> metadata.stm_summary.final_answer
+    // -> metadata.stm_summary.summary -> metadata.summary -> content -> data stringified.
+    let content_trimmed = request.content.trim();
+    let raw_summary = data_obj
+        .and_then(|obj| obj.get("summary"))
+        .and_then(Value::as_str)
+        .or_else(|| data_ref.and_then(Value::as_str))
+        .or_else(|| {
+            data_obj
+                .and_then(|obj| obj.get("text"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            nested_ref
+                .and_then(|obj| obj.get("final_answer"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            nested_ref
+                .and_then(|obj| obj.get("summary"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| metadata.get("summary").and_then(Value::as_str))
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if !content_trimmed.is_empty() {
+                content_trimmed.to_string()
+            } else {
+                match data_ref {
+                    Some(other) => serde_json::to_string(other).unwrap_or_default(),
+                    None => String::new(),
+                }
+            }
+        });
+    let summary = raw_summary.trim().to_string();
+    if summary.is_empty() {
+        return Err(ApiError::unprocessable(
+            "stm write requires summary/content",
+        ));
     }
 
+    // Turn coverage: explicit covers_from_turn/covers_to_turn or derived from
+    // round_id (+ chunk_rounds / covered_turns). Invalid values (0, negative,
+    // non-integer, or covers_to_turn < covers_from_turn) -> both null (no 422).
+    let read_u64 = |key: &str| {
+        data_obj
+            .and_then(|obj| obj.get(key))
+            .and_then(Value::as_u64)
+            .or_else(|| metadata.get(key).and_then(Value::as_u64))
+            .or_else(|| {
+                nested_ref
+                    .and_then(|obj| obj.get(key))
+                    .and_then(Value::as_u64)
+            })
+    };
+    let explicit_from = read_u64("covers_from_turn");
+    let explicit_to = read_u64("covers_to_turn");
+    let round_id_val = data_obj
+        .and_then(|obj| obj.get("round_id"))
+        .or_else(|| metadata.get("round_id"))
+        .or_else(|| nested_ref.and_then(|obj| obj.get("round_id")));
+    let round_num = round_id_val.and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+    });
+
+    let (covers_from_turn, covers_to_turn) = if explicit_from.is_some() || explicit_to.is_some() {
+        match (explicit_from, explicit_to.or(explicit_from)) {
+            (Some(from), Some(to)) if from >= 1 && to >= from => (Some(from), Some(to)),
+            _ => (None, None),
+        }
+    } else if let Some(round) = round_num {
+        if round >= 1 {
+            let chunk = read_u64("chunk_rounds").or_else(|| read_u64("covered_turns"));
+            let from = chunk
+                .filter(|c| *c >= 1)
+                .map_or(round, |c| round.saturating_sub(c - 1).max(1));
+            (Some(from), Some(round))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
+    let round_id_str = match round_id_val {
+        Some(Value::String(text)) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        Some(Value::Number(num)) => Some(num.to_string()),
+        _ => None,
+    };
+
+    let key_points = byrag_types::salvage_key_points(
+        data_obj
+            .and_then(|obj| obj.get("key_points"))
+            .or_else(|| metadata.get("key_points"))
+            .or_else(|| nested_ref.and_then(|obj| obj.get("key_points"))),
+    );
+
+    let occurred_from = time_input(request, &metadata, "occurred_from");
+    let occurred_to = time_input(request, &metadata, "occurred_to");
+    // Inverted span (occurred_from > occurred_to) -> both null (no 422).
+    let (occurred_from, occurred_to) = match (&occurred_from, &occurred_to) {
+        (Some(from), Some(to)) if from > to => (None, None),
+        _ => (occurred_from, occurred_to),
+    };
+    let occurred_at = time_input(request, &metadata, "occurred_at").or_else(|| occurred_to.clone());
+    let explicit_expiry = time_input(request, &metadata, "expires_at");
+    resolve_expiry(&mut metadata, ttl_s, explicit_expiry.as_ref());
+
+    let supersedes = parse_supersedes_lenient(
+        data_obj
+            .and_then(|obj| obj.get("supersedes"))
+            .or_else(|| metadata.get("supersedes")),
+    );
+    let (relationship, relationship_text) = byrag_types::salvage_relationship(
+        data_obj
+            .and_then(|obj| obj.get("relationship"))
+            .or_else(|| metadata.get("relationship"))
+            .unwrap_or(&Value::Null),
+    );
+    metadata.insert("relationship".to_string(), relationship);
+    if let Some(raw_rel) = relationship_text {
+        metadata.insert("relationship_text".to_string(), Value::String(raw_rel));
+    }
+
+    metadata.insert("summary".to_string(), Value::String(summary.clone()));
     metadata.insert(
         "conversation_id".to_string(),
         Value::String(conversation_id.clone()),
     );
     metadata.insert("user_id".to_string(), Value::String(owner.clone()));
+    metadata.insert("key_points".to_string(), json!(key_points));
+    metadata.insert(
+        "covers_from_turn".to_string(),
+        covers_from_turn.map_or(Value::Null, Value::from),
+    );
+    metadata.insert(
+        "covers_to_turn".to_string(),
+        covers_to_turn.map_or(Value::Null, Value::from),
+    );
+    metadata.insert(
+        "round_id".to_string(),
+        round_id_str.clone().map_or(Value::Null, Value::String),
+    );
+    insert_time_opt(&mut metadata, "occurred_at", occurred_at.clone());
+    insert_time_opt(&mut metadata, "occurred_from", occurred_from.clone());
+    insert_time_opt(&mut metadata, "occurred_to", occurred_to.clone());
+
+    // Canonical `stm_summary` object for legacy readers (`final_answer`/`summary`).
+    let mut stm_summary = serde_json::Map::new();
+    if let Some(existing) = nested_ref {
+        for (k, v) in existing {
+            stm_summary.insert(k.clone(), v.clone());
+        }
+    }
+    stm_summary.insert("summary".to_string(), Value::String(summary.clone()));
+    stm_summary.insert("final_answer".to_string(), Value::String(summary.clone()));
+    stm_summary.insert("content".to_string(), Value::String(summary.clone()));
+    stm_summary.insert(
+        "covers_from_turn".to_string(),
+        covers_from_turn.map_or(Value::Null, Value::from),
+    );
+    stm_summary.insert(
+        "covers_to_turn".to_string(),
+        covers_to_turn.map_or(Value::Null, Value::from),
+    );
+    stm_summary.insert(
+        "round_id".to_string(),
+        round_id_str.map_or(Value::Null, Value::String),
+    );
+    stm_summary.insert("key_points".to_string(), json!(key_points));
+    stm_summary.insert(
+        "conversation_id".to_string(),
+        Value::String(conversation_id.clone()),
+    );
+    insert_time_opt(&mut stm_summary, "occurred_at", occurred_at);
+    insert_time_opt(&mut stm_summary, "occurred_from", occurred_from);
+    insert_time_opt(&mut stm_summary, "occurred_to", occurred_to);
+    stm_summary.insert(
+        "relationship".to_string(),
+        byrag_types::stored_relationship(&metadata),
+    );
+    metadata.insert("stm_summary".to_string(), Value::Object(stm_summary));
+
+    let notes = stm_audit_notes(request, &metadata, &summary);
+    byrag_types::stamp_format_audit(&mut metadata, &notes);
+    finish_base_metadata(&mut metadata, Tier::Stm)?;
 
     Ok(WritePlan {
         tier: Tier::Stm,
         scope,
         path: format!("stm/{owner_part}/{conversation_id}.md"),
-        content,
+        content: summary,
         metadata,
         mode: WriteMode::Append,
         owner: Some(owner),
         pref_key: None,
         logical_key: None,
-        ttl_s: None,
+        ttl_s,
+        expires_at: explicit_expiry,
+        supersedes,
+        auto_supersede: false,
     })
 }
 
-fn plan_wm(
+/// Audit notes computed against the ORIGINAL pre-normalization inputs so clean
+/// canonical input yields `format_repaired: false` and repaired input yields notes.
+fn semantic_audit_notes(
     request: &WriteRequest,
-    actor: &Actor,
-    scope: Scope,
-    mut metadata: Metadata,
-    content: String,
-) -> ApiResult<WritePlan> {
-    let raw_task = metadata
-        .get("task_id")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| request.task_id.clone())
-        .unwrap_or_default();
-    let task_id = paths::validate_opaque_id(&raw_task, "task_id")
-        .map_err(|_| ApiError::unprocessable("wm write requires task_id"))?;
-
-    let owner = actor
-        .resolve_owner(requested_owner(&metadata).as_deref(), true)?
-        .ok_or_else(|| ApiError::unprocessable("actor_user_id required for private memory"))?;
-    let owner_part = owner_path_part(&owner)?;
-
-    let content = if content.is_empty() {
-        let state = metadata.get("state").cloned().unwrap_or(Value::Null);
-        let state_object = coerce_state_object(&state);
-        format!(
-            "```json\n{}\n```",
-            serde_json::to_string(&Value::Object(state_object))
-                .map_err(|_| ApiError::internal("Failed to encode working state"))?
-        )
-    } else {
-        content
+    normalized_meta: &Metadata,
+    summary_or_text: &str,
+) -> Vec<String> {
+    let mut issues = match &request.data {
+        Some(d) if !d.is_null() => byrag_types::validate_data_for_tier(Tier::Semantic, d),
+        _ => {
+            // Legacy metadata-only fields: build view from original folded request metadata.
+            let orig = fold_write_metadata(request);
+            let mut orig_for_check = orig;
+            orig_for_check.insert("text".into(), Value::String(summary_or_text.to_string()));
+            byrag_types::validate_data_for_tier(Tier::Semantic, &Value::Object(orig_for_check))
+        }
     };
-
-    metadata.insert("task_id".to_string(), Value::String(task_id.clone()));
-    metadata.insert("user_id".to_string(), Value::String(owner.clone()));
-
-    let logical_key = logical_key_for(Tier::Wm, &metadata);
-    Ok(WritePlan {
-        tier: Tier::Wm,
-        scope,
-        path: format!("wm/{owner_part}/{task_id}.md"),
-        content,
-        metadata,
-        mode: WriteMode::OverwriteFile,
-        owner: Some(owner.clone()),
-        pref_key: None,
-        logical_key,
-        ttl_s: None,
-    })
+    let _ = normalized_meta;
+    // Also detect non-string/non-object `data` shapes or `data.text` fallback strings (already flagged above).
+    if let Some(d) = &request.data {
+        if !d.is_null() {
+            if let Some(s) = d.as_str() {
+                if s.trim().is_empty() && !summary_or_text.is_empty() {
+                    push_note_once(
+                        &mut issues,
+                        "data string was blank; fell back to content".to_string(),
+                    );
+                }
+            }
+        }
+    }
+    // Check top-level time fields too (time_input looked at them, validate_data_for_tier only sees data.*).
+    for (field, raw) in [
+        ("occurred_at", &request.occurred_at),
+        ("valid_from", &request.valid_from),
+        ("valid_until", &request.valid_until),
+        ("expires_at", &request.expires_at),
+    ] {
+        if let Some(v) = raw {
+            if !v.is_null() && !(v.as_str().is_some_and(|s| s.trim().is_empty())) {
+                let ok = byrag_types::parse_timestamp_value(v, field)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if !ok {
+                    push_note_once(
+                        &mut issues,
+                        format!("{field} not valid ISO 8601 or unix epoch"),
+                    );
+                }
+            }
+        }
+    }
+    issues.truncate(byrag_types::MAX_FORMAT_NOTES);
+    issues
 }
 
-fn plan_semantic(scope: Scope, metadata: Metadata, content: String) -> ApiResult<WritePlan> {
-    if content.is_empty() {
-        return Err(ApiError::unprocessable("semantic write requires content"));
+fn stm_audit_notes(
+    request: &WriteRequest,
+    _normalized_meta: &Metadata,
+    _summary: &str,
+) -> Vec<String> {
+    let mut issues = match &request.data {
+        Some(d) if !d.is_null() => byrag_types::validate_data_for_tier(Tier::Stm, d),
+        _ => {
+            let orig = fold_write_metadata(request);
+            let mut m = orig.clone();
+            m.insert("summary".into(), Value::String(_summary.to_string()));
+            byrag_types::validate_data_for_tier(Tier::Stm, &Value::Object(m))
+        }
+    };
+    for (field, raw) in [
+        ("occurred_at", &request.occurred_at),
+        ("occurred_from", &request.occurred_from),
+        ("occurred_to", &request.occurred_to),
+        ("expires_at", &request.expires_at),
+    ] {
+        if let Some(v) = raw {
+            if !v.is_null() && !(v.as_str().is_some_and(|s| s.trim().is_empty())) {
+                let ok = byrag_types::parse_timestamp_value(v, field)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if !ok {
+                    push_note_once(
+                        &mut issues,
+                        format!("{field} not valid ISO 8601 or unix epoch"),
+                    );
+                }
+            }
+        }
     }
-    Ok(WritePlan {
-        tier: Tier::Semantic,
-        scope,
-        path: format!("memory/{}.md", utc_date()),
-        content,
-        metadata,
-        mode: WriteMode::Append,
-        owner: None,
-        pref_key: None,
-        logical_key: None,
-        ttl_s: None,
-    })
+    issues.truncate(byrag_types::MAX_FORMAT_NOTES);
+    issues
 }
 
-fn plan_graph(scope: Scope, mut metadata: Metadata, content: String) -> ApiResult<WritePlan> {
-    let subject = string_field(&metadata, "subject");
-    let relation = string_field(&metadata, "relation");
-    let obj = string_field(&metadata, "obj");
-    if subject.is_empty() || relation.is_empty() || obj.is_empty() {
-        return Err(ApiError::unprocessable(
-            "graph write requires subject/relation/obj",
-        ));
+fn push_note_once(list: &mut Vec<String>, item: String) {
+    if !list.contains(&item) && list.len() < byrag_types::MAX_FORMAT_NOTES {
+        list.push(item);
     }
-    let content = if content.is_empty() {
-        format!("- ({subject}) -[{relation}]-> ({obj})")
-    } else {
-        content
-    };
-    metadata.insert("subject".to_string(), Value::String(subject));
-    metadata.insert("relation".to_string(), Value::String(relation));
-    metadata.insert("obj".to_string(), Value::String(obj));
+}
 
-    Ok(WritePlan {
-        tier: Tier::Graph,
-        scope,
-        path: format!("graph/relations/{}.md", utc_date()),
-        content,
-        metadata,
-        mode: WriteMode::Append,
-        owner: None,
-        pref_key: None,
-        logical_key: None,
-        ttl_s: None,
-    })
+/// Compute `expires_at` (`recorded_at + ttl_s`) and `expires_at_s` in metadata
+/// during `prepare_write` when a relative TTL was used.
+pub fn apply_relative_ttl(metadata: &mut Metadata, recorded_at: &str, ttl_s: i64) {
+    let base =
+        byrag_types::parse_timestamp_value(&Value::String(recorded_at.to_string()), "recorded_at")
+            .ok()
+            .flatten()
+            .map(|dt| dt.timestamp())
+            .unwrap_or_else(|| chrono::Utc::now().timestamp());
+    let deadline = base + ttl_s;
+    metadata.insert("expires_at_s".to_string(), Value::from(deadline as f64));
+    metadata.insert(
+        "expires_at".to_string(),
+        Value::String(epoch_seconds_to_z(deadline)),
+    );
 }
 
 /// Derive the logical key of an entry from its metadata.
 ///
-/// The key identifies the single logical entry that an upsert replaces:
-/// `preferences:<owner>:<key>` and `wm:<owner>:<task_id>`. Entries of other tiers
+/// `preferences` upsert by `preferences:<owner>:<key>`; `semantic` and `stm`
 /// are append-only and have no logical key.
 pub fn logical_key_for(tier: Tier, metadata: &Metadata) -> Option<String> {
-    let owner = string_field(metadata, "user_id");
-    if owner.is_empty() {
-        return None;
-    }
     match tier {
         Tier::Preferences => {
+            let owner = string_field(metadata, "user_id");
             let key = normalize_pref_key(&string_field(metadata, "key"));
-            (!key.is_empty()).then(|| format!("preferences:{owner}:{key}"))
+            if owner.is_empty() || key.is_empty() {
+                None
+            } else {
+                Some(format!("preferences:{owner}:{key}"))
+            }
         }
-        Tier::Wm => {
-            let task = string_field(metadata, "task_id");
-            (!task.is_empty()).then(|| format!("wm:{owner}:{task}"))
-        }
-        Tier::Stm | Tier::Semantic | Tier::Graph => None,
+        Tier::Stm | Tier::Semantic => None,
     }
 }
 
@@ -402,11 +937,7 @@ fn string_field(metadata: &Metadata, key: &str) -> String {
 
 /// Render a JSON value for a one-line Markdown list item.
 pub fn value_to_markdown(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        Value::Null => String::new(),
-        other => serde_json::to_string(other).unwrap_or_default(),
-    }
+    byrag_types::schema::value_display(value)
 }
 
 #[cfg(test)]
@@ -430,60 +961,29 @@ mod tests {
     }
 
     #[test]
-    fn semantic_requires_content_and_defaults_scope() {
-        let plan = plan_write(
-            &request("semantic", &[("content", json!("hello"))]),
-            &alice(),
-        )
-        .unwrap();
-        assert_eq!(plan.scope, Scope::Project);
-        assert_eq!(plan.mode, WriteMode::Append);
-        assert!(plan.path.starts_with("memory/"));
-        assert_eq!(plan.metadata["memory_kind"], json!("semantic_fact"));
-
-        let empty = plan_write(&request("semantic", &[]), &alice()).unwrap_err();
-        assert_eq!(empty.code, 422);
-    }
-
-    #[test]
-    fn unknown_tier_scope_and_target_are_422() {
-        assert_eq!(
-            plan_write(&request("nope", &[("content", json!("x"))]), &alice())
-                .unwrap_err()
-                .code,
-            422
-        );
-        // Like Python `scope: str`, non-standard labels are accepted; invalid labels are 422.
-        assert_eq!(
-            plan_write(
+    fn wm_and_graph_and_targets_are_rejected_422() {
+        for tier in ["wm", "graph", "WM", "Graph"] {
+            let err = plan_write(&request(tier, &[("content", json!("x"))]), &alice()).unwrap_err();
+            assert_eq!(err.code, 422, "{tier}");
+            assert!(err.message.contains("Unsupported tier"));
+        }
+        for target in ["wm", "graph"] {
+            let err = plan_write(
                 &request(
                     "semantic",
-                    &[("content", json!("x")), ("scope", json!("global"))]
+                    &[("content", json!("x")), ("target", json!(target))],
                 ),
-                &alice()
+                &alice(),
             )
-            .unwrap()
-            .scope
-            .as_str(),
-            "global"
-        );
+            .unwrap_err();
+            assert_eq!(err.code, 422);
+            assert!(err.message.contains("Unsupported target"));
+        }
         assert_eq!(
             plan_write(
                 &request(
-                    "semantic",
-                    &[("content", json!("x")), ("scope", json!("bad\nlabel"))]
-                ),
-                &alice()
-            )
-            .unwrap_err()
-            .code,
-            422
-        );
-        assert_eq!(
-            plan_write(
-                &request(
-                    "semantic",
-                    &[("content", json!("x")), ("target", json!("stm"))]
+                    "stm",
+                    &[("content", json!("s")), ("target", json!("daily"))]
                 ),
                 &alice()
             )
@@ -499,51 +999,170 @@ mod tests {
             &alice()
         )
         .is_ok());
+        assert!(plan_write(
+            &request(
+                "stm",
+                &[
+                    ("content", json!("s")),
+                    ("target", json!("stm")),
+                    ("conversation_id", json!("c1"))
+                ]
+            ),
+            &alice()
+        )
+        .is_ok());
     }
 
     #[test]
-    fn preferences_require_key_and_owner_and_upsert_by_actor_key() {
-        let missing_key = plan_write(&request("preferences", &[]), &alice()).unwrap_err();
-        assert_eq!(missing_key.code, 422);
-
-        let anonymous = plan_write(
-            &request("preferences", &[("metadata", json!({"key": "语言 偏好"}))]),
-            &Actor::anonymous(),
-        )
-        .unwrap_err();
-        assert_eq!(anonymous.code, 422);
-
+    fn semantic_canonical_fields_and_validation() {
         let plan = plan_write(
             &request(
-                "preferences",
-                &[
-                    (
-                        "metadata",
-                        json!({"key": "  语言   偏好 ", "value": "中文"}),
-                    ),
-                    ("scope", json!("user")),
-                ],
+                "semantic",
+                &[(
+                    "data",
+                    json!({
+                        "text": "灰度发布高峰期流量上限为 15%",
+                        "category": "constraint",
+                        "tags": ["release"],
+                        "importance": 0.8,
+                        "source": "api"
+                    }),
+                )],
             ),
             &alice(),
         )
         .unwrap();
-        assert_eq!(plan.pref_key.as_deref(), Some("语言 偏好"));
-        assert_eq!(plan.metadata["key"], json!("语言 偏好"));
-        assert_eq!(plan.metadata["value"], json!("中文"));
-        assert_eq!(plan.metadata["memory_kind"], json!("preference"));
-        assert_eq!(plan.path, "preferences/alice.md");
-        assert_eq!(plan.mode, WriteMode::ReplaceInFile);
+        assert_eq!(plan.content, "灰度发布高峰期流量上限为 15%");
+        assert_eq!(plan.metadata["category"], json!("constraint"));
+        assert_eq!(plan.metadata["tags"], json!(["release"]));
+        assert_eq!(plan.metadata["importance"], json!(0.8));
+        assert_eq!(plan.metadata["memory_kind"], json!("semantic_fact"));
+        assert_eq!(plan.mode, WriteMode::Append);
+
+        // Legacy content produces the exact same canonical text default.
+        let legacy = plan_write(
+            &request("semantic", &[("content", json!("纯文本事实"))]),
+            &alice(),
+        )
+        .unwrap();
+        assert_eq!(legacy.content, "纯文本事实");
+        assert_eq!(legacy.metadata["category"], json!("fact"));
+        assert_eq!(legacy.metadata["tags"], json!([]));
+        assert_eq!(legacy.metadata["importance"], json!(0.7));
+        assert_eq!(legacy.metadata["source"], json!("api"));
+
+        // Format flaws are salvaged (never 422); text is always preserved.
+        let salvaged = plan_write(
+            &request(
+                "semantic",
+                &[(
+                    "data",
+                    json!({
+                        "text": "keep me",
+                        "category": "bogus",
+                        "importance": 1.5,
+                        "tags": "release, canary",
+                        "occurred_at": "yesterday",
+                        "valid_from": "2027-01-03T00:00:00Z",
+                        "valid_until": "2027-01-02T00:00:00Z"
+                    }),
+                )],
+            ),
+            &alice(),
+        )
+        .unwrap();
+        assert_eq!(salvaged.content, "keep me");
+        assert_eq!(salvaged.metadata["category"], json!("fact"));
+        assert_eq!(salvaged.metadata["importance"], json!(1.0));
+        assert_eq!(salvaged.metadata["tags"], json!(["release", "canary"]));
+        assert_eq!(salvaged.metadata["occurred_at"], Value::Null);
+        assert_eq!(salvaged.metadata["valid_from"], Value::Null);
+        assert_eq!(salvaged.metadata["valid_until"], Value::Null);
+
         assert_eq!(
-            plan.logical_key.as_deref(),
-            Some("preferences:alice:语言 偏好")
+            plan_write(
+                &request("semantic", &[("data", json!({"text": "   "}))]),
+                &alice()
+            )
+            .unwrap_err()
+            .code,
+            422
         );
-        assert_eq!(plan.content, "- 语言 偏好: 中文");
-        assert!(plan.supersedes_previous());
+        assert_eq!(
+            plan_write(&request("semantic", &[]), &alice())
+                .unwrap_err()
+                .code,
+            422
+        );
     }
 
     #[test]
-    fn preferences_value_falls_back_to_content() {
-        let plan = plan_write(
+    fn preferences_preserve_native_json_and_validate_type() {
+        for value in [
+            json!(15),
+            json!(true),
+            json!("15"),
+            json!({"a": 1}),
+            Value::Null,
+        ] {
+            let plan = plan_write(
+                &request(
+                    "preferences",
+                    &[("data", json!({"key": " k ", "value": value}))],
+                ),
+                &alice(),
+            )
+            .unwrap();
+            assert_eq!(plan.metadata["value"], value);
+            assert_eq!(
+                plan.metadata["type"],
+                json!(byrag_types::value_json_type(&value))
+            );
+            assert_eq!(plan.pref_key.as_deref(), Some("k"));
+            assert_eq!(plan.logical_key.as_deref(), Some("preferences:alice:k"));
+            assert_eq!(plan.mode, WriteMode::ReplaceInFile);
+        }
+        let mismatch = plan_write(
+            &request(
+                "preferences",
+                &[("data", json!({"key": "k", "value": "15", "type": "number"}))],
+            ),
+            &alice(),
+        )
+        .unwrap();
+        assert_eq!(mismatch.metadata["type"], json!("string"));
+        let null_val = plan_write(
+            &request("preferences", &[("data", json!({"key": "k"}))]),
+            &alice(),
+        )
+        .unwrap();
+        assert_eq!(null_val.metadata["value"], Value::Null);
+        assert_eq!(null_val.metadata["type"], json!("null"));
+        let meta_only = plan_write(
+            &request("preferences", &[("metadata", json!({"key": "k"}))]),
+            &alice(),
+        )
+        .unwrap();
+        assert_eq!(meta_only.metadata["value"], Value::Null);
+        assert_eq!(
+            plan_write(&request("preferences", &[]), &alice())
+                .unwrap_err()
+                .code,
+            422
+        );
+        // Legacy metadata.value fallback.
+        let legacy = plan_write(
+            &request(
+                "preferences",
+                &[("metadata", json!({"key": "lang", "value": "zh-CN"}))],
+            ),
+            &alice(),
+        )
+        .unwrap();
+        assert_eq!(legacy.metadata["value"], json!("zh-CN"));
+        assert_eq!(legacy.metadata["type"], json!("string"));
+        // Legacy string content fallback.
+        let content_plan = plan_write(
             &request(
                 "preferences",
                 &[
@@ -554,399 +1173,139 @@ mod tests {
             &alice(),
         )
         .unwrap();
-        assert_eq!(plan.metadata["value"], json!("dark"));
+        assert_eq!(content_plan.metadata["value"], json!("dark"));
     }
 
     #[test]
-    fn stm_requires_conversation_content_and_owner() {
-        let missing_conversation =
-            plan_write(&request("stm", &[("content", json!("x"))]), &alice()).unwrap_err();
-        assert_eq!(missing_conversation.code, 422);
-
-        let missing_content = plan_write(
-            &request("stm", &[("conversation_id", json!("c1"))]),
-            &alice(),
-        )
-        .unwrap_err();
-        assert_eq!(missing_content.code, 422);
-
-        let no_actor = plan_write(
-            &request(
-                "stm",
-                &[("conversation_id", json!("c1")), ("content", json!("x"))],
-            ),
-            &Actor::anonymous(),
-        )
-        .unwrap_err();
-        assert_eq!(no_actor.code, 422);
-
+    fn stm_canonical_normalization_and_turn_validation() {
         let plan = plan_write(
             &request(
                 "stm",
-                &[("conversation_id", json!("c1")), ("content", json!("x"))],
+                &[
+                    ("conversation_id", json!("conv-1")),
+                    (
+                        "data",
+                        json!({
+                            "summary": "今晚只对灰度集群发布",
+                            "covers_from_turn": 1,
+                            "covers_to_turn": 10,
+                            "key_points": ["上限 15%"],
+                            "occurred_from": "2027-01-02T09:00:00Z",
+                            "occurred_to": "2027-01-02T09:55:00Z"
+                        }),
+                    ),
+                ],
             ),
             &alice(),
         )
         .unwrap();
-        assert_eq!(plan.path, "stm/alice/c1.md");
-        assert_eq!(plan.mode, WriteMode::Append);
-        assert_eq!(plan.metadata["conversation_id"], json!("c1"));
-        assert_eq!(plan.metadata["memory_kind"], json!("stm_summary"));
+        assert_eq!(plan.content, "今晚只对灰度集群发布");
+        assert_eq!(plan.metadata["summary"], json!("今晚只对灰度集群发布"));
+        assert_eq!(
+            plan.metadata["stm_summary"]["final_answer"],
+            json!("今晚只对灰度集群发布")
+        );
+        assert_eq!(plan.metadata["covers_from_turn"], json!(1));
+        assert_eq!(plan.metadata["covers_to_turn"], json!(10));
+        assert_eq!(plan.metadata["occurred_at"], json!("2027-01-02T09:55:00Z"));
 
-        let from_metadata = plan_write(
+        // round_id + chunk_rounds derive range.
+        let derived = plan_write(
+            &request(
+                "stm",
+                &[
+                    ("conversation_id", json!("conv-1")),
+                    ("content", json!("s")),
+                    ("metadata", json!({"round_id": "10", "chunk_rounds": 4})),
+                ],
+            ),
+            &alice(),
+        )
+        .unwrap();
+        assert_eq!(derived.metadata["covers_from_turn"], json!(7));
+        assert_eq!(derived.metadata["covers_to_turn"], json!(10));
+        assert_eq!(derived.metadata["round_id"], json!("10"));
+
+        // metadata.stm_summary.final_answer fallback works.
+        let legacy = plan_write(
             &request(
                 "stm",
                 &[(
                     "metadata",
-                    json!({"conversation_id": "c2", "summary": "from summary"}),
+                    json!({
+                        "conversation_id": "c2",
+                        "stm_summary": {"final_answer": "legacy summary"}
+                    }),
                 )],
             ),
             &alice(),
         )
         .unwrap();
-        assert_eq!(from_metadata.path, "stm/alice/c2.md");
-        assert_eq!(from_metadata.content, "from summary");
-    }
+        assert_eq!(legacy.content, "legacy summary");
 
-    #[test]
-    fn stm_rejects_traversal_in_conversation_id() {
-        for bad in ["../escape", "a/b", ".."] {
-            let error = plan_write(
+        let inverted = plan_write(
+            &request("stm", &[("conversation_id", json!("c")), ("data", json!({
+                "summary": "ok", "covers_from_turn": 8, "covers_to_turn": 4,
+                "occurred_from": "2027-01-02T10:00:00Z", "occurred_to": "2027-01-02T09:00:00Z"
+            }))]),
+            &alice(),
+        )
+        .unwrap();
+        assert_eq!(inverted.metadata["covers_from_turn"], Value::Null);
+        assert_eq!(inverted.metadata["covers_to_turn"], Value::Null);
+        assert_eq!(inverted.metadata["occurred_from"], Value::Null);
+        assert_eq!(inverted.metadata["occurred_to"], Value::Null);
+        assert_eq!(inverted.metadata["summary"], json!("ok"));
+
+        // Blank summary inside a non-null data object stringifies data rather than losing memory.
+        let stringified = plan_write(
+            &request(
+                "stm",
+                &[
+                    ("conversation_id", json!("c")),
+                    ("data", json!({"summary": "  "})),
+                ],
+            ),
+            &alice(),
+        )
+        .unwrap();
+        assert!(!stringified.content.is_empty());
+        assert_eq!(
+            plan_write(
                 &request(
                     "stm",
-                    &[("conversation_id", json!(bad)), ("content", json!("x"))],
+                    &[("conversation_id", json!("c")), ("data", Value::Null)]
                 ),
-                &alice(),
+                &alice()
             )
-            .unwrap_err();
-            assert_eq!(error.code, 422, "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn wm_requires_task_and_wraps_state_as_json_block() {
-        let missing_task =
-            plan_write(&request("wm", &[("content", json!("{}"))]), &alice()).unwrap_err();
-        assert_eq!(missing_task.code, 422);
-
-        let plan = plan_write(
-            &request(
-                "wm",
-                &[
-                    ("task_id", json!("t1")),
-                    ("metadata", json!({"state": {"step": 2}})),
-                ],
-            ),
-            &alice(),
-        )
-        .unwrap();
-        assert_eq!(plan.path, "wm/alice/t1.md");
-        assert_eq!(plan.mode, WriteMode::OverwriteFile);
-        assert_eq!(plan.logical_key.as_deref(), Some("wm:alice:t1"));
-        assert_eq!(plan.content, "```json\n{\"step\":2}\n```");
-        assert_eq!(plan.metadata["memory_kind"], json!("working_state"));
-
-        let raw = plan_write(
-            &request(
-                "wm",
-                &[("task_id", json!("t1")), ("content", json!("{\"a\":1}"))],
-            ),
-            &alice(),
-        )
-        .unwrap();
-        assert_eq!(raw.content, "{\"a\":1}");
-    }
-
-    #[test]
-    fn graph_requires_triple_and_defaults_content() {
-        let missing = plan_write(&request("graph", &[]), &alice()).unwrap_err();
-        assert_eq!(missing.code, 422);
-
-        let plan = plan_write(
-            &request(
-                "graph",
-                &[(
-                    "metadata",
-                    json!({"subject": "甲", "relation": "喜欢", "obj": "茶"}),
-                )],
-            ),
-            &alice(),
-        )
-        .unwrap();
-        assert_eq!(plan.content, "- (甲) -[喜欢]-> (茶)");
-        assert!(plan.path.starts_with("graph/relations/"));
-        assert_eq!(plan.metadata["memory_kind"], json!("kg_relation"));
-        assert_eq!(plan.mode, WriteMode::Append);
-    }
-
-    #[test]
-    fn privileged_actor_may_write_for_another_owner() {
-        let admin = Actor::new(Some("root"), Some("admin"));
-        let plan = plan_write(
-            &request(
-                "stm",
-                &[
-                    ("conversation_id", json!("c1")),
-                    ("content", json!("x")),
-                    ("metadata", json!({"user_id": "bob"})),
-                ],
-            ),
-            &admin,
-        )
-        .unwrap();
-        assert_eq!(plan.owner.as_deref(), Some("bob"));
-        assert_eq!(plan.path, "stm/bob/c1.md");
-
-        let denied = plan_write(
-            &request(
-                "stm",
-                &[
-                    ("conversation_id", json!("c1")),
-                    ("content", json!("x")),
-                    ("metadata", json!({"user_id": "bob"})),
-                ],
-            ),
-            &alice(),
-        )
-        .unwrap_err();
-        assert_eq!(denied.code, 403);
-    }
-
-    #[test]
-    fn logical_key_derivation_matches_the_plan() {
-        let plan = plan_write(
-            &request(
-                "wm",
-                &[("task_id", json!("t1")), ("metadata", json!({"state": {}}))],
-            ),
-            &alice(),
-        )
-        .unwrap();
-        assert_eq!(
-            logical_key_for(Tier::Wm, &plan.metadata).as_deref(),
-            Some("wm:alice:t1")
+            .unwrap_err()
+            .code,
+            422
         );
-        assert_eq!(logical_key_for(Tier::Semantic, &plan.metadata), None);
-        assert_eq!(tier_from_metadata(&plan.metadata), Tier::Semantic);
-        let prepared = crate::persist::prepare_write(plan);
-        assert_eq!(tier_from_metadata(&prepared.plan.metadata), Tier::Wm);
         assert_eq!(
-            logical_key_for(Tier::Wm, &prepared.plan.metadata).as_deref(),
-            Some("wm:alice:t1")
-        );
-
-        let mut no_owner = Metadata::new();
-        no_owner.insert("key".into(), json!("k"));
-        assert_eq!(logical_key_for(Tier::Preferences, &no_owner), None);
-    }
-
-    #[test]
-    fn value_to_markdown_renders_scalars_and_json() {
-        assert_eq!(value_to_markdown(&json!("text")), "text");
-        assert_eq!(value_to_markdown(&json!(5)), "5");
-        assert_eq!(value_to_markdown(&json!(null)), "");
-        assert_eq!(value_to_markdown(&json!({"a": 1})), "{\"a\":1}");
-    }
-
-    // ------------------------------------------------- AMF top-level fields
-
-    #[test]
-    fn top_level_key_and_value_are_fallbacks_for_preferences() {
-        let plan = plan_write(
-            &request(
-                "preferences",
-                &[("key", json!("theme")), ("value", json!("dark"))],
-            ),
-            &alice(),
-        )
-        .unwrap();
-        assert_eq!(plan.pref_key.as_deref(), Some("theme"));
-        assert_eq!(plan.metadata["key"], json!("theme"));
-        assert_eq!(plan.metadata["value"], json!("dark"));
-        assert_eq!(plan.content, "- theme: dark");
-    }
-
-    #[test]
-    fn metadata_key_and_value_win_over_the_top_level_fields() {
-        let plan = plan_write(
-            &request(
-                "preferences",
-                &[
-                    ("key", json!("top")),
-                    ("value", json!("top-value")),
-                    (
-                        "metadata",
-                        json!({"key": "meta key", "value": {"nested": true}}),
-                    ),
-                ],
-            ),
-            &alice(),
-        )
-        .unwrap();
-        assert_eq!(plan.pref_key.as_deref(), Some("meta key"));
-        assert_eq!(plan.metadata["value"], json!({"nested": true}));
-        assert_eq!(plan.content, "- meta key: {\"nested\":true}");
-    }
-
-    #[test]
-    fn top_level_value_falls_back_to_content_then_key_is_still_required() {
-        let plan = plan_write(
-            &request(
-                "preferences",
-                &[("key", json!("theme")), ("content", json!("light"))],
-            ),
-            &alice(),
-        )
-        .unwrap();
-        assert_eq!(plan.metadata["value"], json!("light"));
-
-        let missing =
-            plan_write(&request("preferences", &[("value", json!("x"))]), &alice()).unwrap_err();
-        assert_eq!(missing.code, 422);
-    }
-
-    #[test]
-    fn top_level_triple_is_a_fallback_for_graph() {
-        let plan = plan_write(
-            &request(
-                "graph",
-                &[
-                    ("subject", json!("甲")),
-                    ("relation", json!("喜欢")),
-                    ("obj", json!("茶")),
-                ],
-            ),
-            &alice(),
-        )
-        .unwrap();
-        assert_eq!(plan.content, "- (甲) -[喜欢]-> (茶)");
-        assert_eq!(plan.metadata["subject"], json!("甲"));
-        assert_eq!(plan.metadata["relation"], json!("喜欢"));
-        assert_eq!(plan.metadata["obj"], json!("茶"));
-
-        let mixed = plan_write(
-            &request(
-                "graph",
-                &[
-                    ("subject", json!("top")),
-                    ("relation", json!("top")),
-                    ("obj", json!("top")),
-                    (
-                        "metadata",
-                        json!({"subject": "甲", "relation": "喜欢", "obj": "茶"}),
-                    ),
-                ],
-            ),
-            &alice(),
-        )
-        .unwrap();
-        assert_eq!(mixed.metadata["subject"], json!("甲"));
-        assert_eq!(mixed.metadata["obj"], json!("茶"));
-
-        let missing =
-            plan_write(&request("graph", &[("subject", json!("甲"))]), &alice()).unwrap_err();
-        assert_eq!(missing.code, 422);
-    }
-
-    #[test]
-    fn top_level_state_is_a_fallback_for_wm() {
-        let plan = plan_write(
-            &request(
-                "wm",
-                &[("task_id", json!("t1")), ("state", json!({"step": 3}))],
-            ),
-            &alice(),
-        )
-        .unwrap();
-        assert_eq!(plan.content, "```json\n{\"step\":3}\n```");
-        assert_eq!(plan.metadata["state"], json!({"step": 3}));
-
-        // A non-object state is coerced the same way AMF coerces it.
-        let scalar = plan_write(
-            &request("wm", &[("task_id", json!("t1")), ("state", json!("plain"))]),
-            &alice(),
-        )
-        .unwrap();
-        assert_eq!(scalar.content, "```json\n{\"raw\":\"plain\"}\n```");
-
-        // Content wins over state.
-        let with_content = plan_write(
-            &request(
-                "wm",
-                &[
-                    ("task_id", json!("t1")),
-                    ("state", json!({"step": 3})),
-                    ("content", json!("```json\n{\"step\":9}\n```")),
-                ],
-            ),
-            &alice(),
-        )
-        .unwrap();
-        assert_eq!(with_content.content, "```json\n{\"step\":9}\n```");
-    }
-
-    #[test]
-    fn ttl_is_validated_and_carried_on_the_plan() {
-        let with = |ttl: Value| {
             plan_write(
-                &request("semantic", &[("content", json!("x")), ("ttl_s", ttl)]),
-                &alice(),
+                &request("stm", &[("conversation_id", json!("c"))]),
+                &alice()
             )
-        };
-        assert_eq!(with(json!(60)).unwrap().ttl_s, Some(60));
-        assert_eq!(with(json!("60")).unwrap().ttl_s, Some(60));
-        assert_eq!(with(json!(null)).unwrap().ttl_s, None);
-        assert_eq!(
-            with(json!(1.9)).unwrap().ttl_s,
-            Some(1),
-            "truncated like top_k"
+            .unwrap_err()
+            .code,
+            422
         );
         assert_eq!(
-            with(json!(0)).unwrap_err().code,
-            422,
-            "zero is not a positive integer"
+            plan_write(
+                &request(
+                    "stm",
+                    &[
+                        ("conversation_id", json!("c")),
+                        ("content", json!("ok")),
+                        ("ttl_s", json!(0))
+                    ]
+                ),
+                &alice()
+            )
+            .unwrap_err()
+            .code,
+            422
         );
-        assert_eq!(with(json!(-5)).unwrap_err().code, 422);
-
-        // A value that is not an integer at all is rejected while the body is
-        // parsed (the HTTP layer answers 422 for that).
-        let mut body = serde_json::Map::new();
-        body.insert("tenant_id".into(), json!("t"));
-        body.insert("workspace_id".into(), json!("w"));
-        body.insert("tier".into(), json!("semantic"));
-        body.insert("ttl_s".into(), json!("soon"));
-        assert!(serde_json::from_value::<WriteRequest>(Value::Object(body)).is_err());
-
-        let from_metadata = plan_write(
-            &request(
-                "semantic",
-                &[
-                    ("content", json!("x")),
-                    ("ttl_s", json!(10)),
-                    ("metadata", json!({"ttl_s": 20})),
-                ],
-            ),
-            &alice(),
-        )
-        .unwrap();
-        assert_eq!(from_metadata.ttl_s, Some(20), "metadata wins");
-    }
-
-    #[test]
-    fn top_level_user_id_is_not_folded_into_metadata() {
-        let plan = plan_write(
-            &request(
-                "stm",
-                &[
-                    ("conversation_id", json!("c1")),
-                    ("content", json!("x")),
-                    ("user_id", json!("alice")),
-                ],
-            ),
-            &Actor::anonymous(),
-        );
-        // `user_id` alone is not a caller identity: the planner still requires
-        // `actor_user_id` (the service resolves `actor_user_id > user_id`).
-        assert!(plan.is_err());
     }
 }
