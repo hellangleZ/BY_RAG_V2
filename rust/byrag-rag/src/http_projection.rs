@@ -31,6 +31,50 @@ pub const HEADER_ACTOR_USER_ID: &str = "X-Actor-User-Id";
 
 const INVALID_CREDENTIALS: &str = "Could not validate credentials";
 
+/// Request-extension marker recording that the caller authenticated through
+/// external tenant projection (a service key or an external OIDC JWT) rather
+/// than a native BY_RAG session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProjectionAuth {
+    /// Credential kind: `"service_key"` or `"oidc"`.
+    pub source: &'static str,
+}
+
+impl ProjectionAuth {
+    /// Source label for `X-Byrag-Tenant-Key` service-key authentication.
+    pub const SERVICE_KEY: &'static str = "service_key";
+    /// Source label for external OIDC JWT authentication.
+    pub const OIDC: &'static str = "oidc";
+}
+
+/// Principal resolved by `resolve_projection_principal`, tagged with its auth
+/// source when the credential came from external tenant projection (`None` for
+/// native BY_RAG HS256 JWTs).
+#[derive(Debug)]
+pub struct ResolvedPrincipal {
+    /// Authenticated caller principal.
+    pub principal: Principal,
+    /// `Some(ProjectionAuth)` for service-key or external OIDC credentials,
+    /// `None` for native BY_RAG JWTs.
+    pub projection_auth: Option<ProjectionAuth>,
+}
+
+impl ResolvedPrincipal {
+    fn projected(principal: Principal, source: &'static str) -> Self {
+        Self {
+            principal,
+            projection_auth: Some(ProjectionAuth { source }),
+        }
+    }
+
+    fn native(principal: Principal) -> Self {
+        Self {
+            principal,
+            projection_auth: None,
+        }
+    }
+}
+
 /// Routes protected by `require_auth` that carry enterprise projection endpoints.
 pub fn protected_sync_routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -80,7 +124,7 @@ pub fn is_sync_route(path: &str) -> bool {
     path == "/api/tenant/sync" || path.starts_with("/api/tenant/sync/")
 }
 
-/// Entry point called by `require_auth` to resolve a [`Principal`].
+/// Entry point called by `require_auth` to resolve a [`ResolvedPrincipal`].
 ///
 /// Returns `None` only when no credential or tenant-claim header was presented,
 /// allowing `BYRAG_ALLOW_ANON=1` anonymous fallback to run for ordinary routes.
@@ -90,7 +134,7 @@ pub async fn resolve_projection_principal(
     state: &AppState,
     path: &str,
     headers: &HeaderMap,
-) -> Option<ApiResult<Principal>> {
+) -> Option<ApiResult<ResolvedPrincipal>> {
     let sync_route = is_sync_route(path);
     if headers.contains_key(header::AUTHORIZATION) {
         let header_value = match header_raw(headers, header::AUTHORIZATION.as_str()) {
@@ -102,9 +146,21 @@ pub async fn resolve_projection_principal(
 
     if headers.contains_key(HEADER_TENANT_KEY) {
         if sync_route {
-            return Some(resolve_sync_route_service_key(state, headers).await);
+            return Some(
+                resolve_sync_route_service_key(state, headers)
+                    .await
+                    .map(|principal| {
+                        ResolvedPrincipal::projected(principal, ProjectionAuth::SERVICE_KEY)
+                    }),
+            );
         }
-        return Some(resolve_service_key_headers(state, headers).await);
+        return Some(
+            resolve_service_key_headers(state, headers)
+                .await
+                .map(|principal| {
+                    ResolvedPrincipal::projected(principal, ProjectionAuth::SERVICE_KEY)
+                }),
+        );
     }
 
     if headers.contains_key(HEADER_TENANT_ID) {
@@ -147,13 +203,13 @@ fn sha256_short(value: &str) -> String {
     crate::tenant_projection::sha256_hex(value)[..16].to_string()
 }
 
-async fn resolve_bearer(state: &AppState, header_value: &str) -> ApiResult<Principal> {
+async fn resolve_bearer(state: &AppState, header_value: &str) -> ApiResult<ResolvedPrincipal> {
     let token =
         parse_bearer(header_value).ok_or_else(|| ApiError::unauthorized(INVALID_CREDENTIALS))?;
 
     // 1. Native BY_RAG HS256 JWT (preserves every existing user session).
     match state.auth.authenticate(token) {
-        Ok(principal) => return Ok(principal),
+        Ok(principal) => return Ok(ResolvedPrincipal::native(principal)),
         Err(ApiError::Forbidden(message)) => return Err(ApiError::forbidden(message)),
         Err(_) => {}
     }
@@ -163,14 +219,18 @@ async fn resolve_bearer(state: &AppState, header_value: &str) -> ApiResult<Princ
         match state.tenant_oidc.verify_token(token).await {
             Ok(identity) => {
                 let store = state.tenant_projection.clone();
-                return blocking(move || {
+                let principal = blocking(move || {
                     let projection = store.resolve_tenant(
                         &identity.external_tenant_id,
                         identity.workspace_id.as_deref(),
                     )?;
                     store.principal_for_external_user(&projection, Some(&identity.external_user_id))
                 })
-                .await;
+                .await?;
+                return Ok(ResolvedPrincipal::projected(
+                    principal,
+                    ProjectionAuth::OIDC,
+                ));
             }
             Err(error) => return Err(error),
         }

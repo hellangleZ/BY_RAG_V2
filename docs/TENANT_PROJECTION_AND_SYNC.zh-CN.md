@@ -421,4 +421,4 @@ curl -sS "$BYRAG_URL/api/me" \
 5. **对现有数据库只做增量扩展。** `tenant_projections` 和 `external_user_mappings` 建在现有的 `AUTH_DB_PATH` SQLite 库内（WAL 模式、设置 `busy_timeout`），建表使用 `CREATE TABLE IF NOT EXISTS`，列检查使用幂等的 `PRAGMA table_info`，不影响任何已有租户和用户数据。
 6. **BY_RAG 原生注册与登录完全不受影响。** `POST /api/auth/register` 与 `/api/auth/token` 保持原有行为不变；原生租户（32 位 UUID hex）绝不会被自动投影逻辑抢占。
 7. **密钥绝不泄露。** 所有密钥使用 `Secret` 脱敏包装（`Debug` 输出 `<redacted>`），不进入 `/api/health` 与日志；任何响应都不包含密码哈希。
-8. **既有接口边界说明（本次刻意保持契约不变）：** `http_compat.rs` 中的 `POST /api/tenant/users` 会把原生密码用户添加到调用方的 `principal.tenant_id` 下，且本身不做管理员角色校验。在租户投影下，`principal.tenant_id` 是投影后的内部租户，因此它仍然只作用于该投影租户内部；但持有某个租户专属服务密钥的调用方可以通过这个旧接口在该租户内创建本地密码账号。如果不希望租户密钥具备此能力，可在反向代理层屏蔽 `POST /api/tenant/users`，或仅向可信后端下发服务密钥。
+8. **投影身份只能通过 `/api/tenant/sync/users` 管理用户。** 对于投影凭证（包括 `X-Byrag-Tenant-Key` 服务密钥与外部 OIDC JWT），`POST /api/tenant/users` 一律返回 **403**，防止通过创建独立的本地密码账号绕过用户或租户级停用；原生 BY_RAG JWT 调用方仍保持原有 201 行为不变。

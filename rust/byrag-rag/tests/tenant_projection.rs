@@ -1424,3 +1424,307 @@ fn projection_config_debug_never_leaks_secret_values() {
     assert!(!rendered.contains(TENANT_B_KEY));
     assert!(rendered.contains("<redacted>"));
 }
+
+// ---------------------------------------------------------------------------
+// 7. Projected credentials cannot create standalone local password users
+//    (`POST /api/tenant/users` -> 403 for ProjectionAuth; native JWT keeps 201)
+// ---------------------------------------------------------------------------
+
+fn users_table_rows(app: &TestApp, username: &str) -> Vec<(String, i64)> {
+    let conn = rusqlite::Connection::open(&app.state.config.auth.db_path).expect("open auth.db");
+    let mut stmt = conn
+        .prepare("SELECT tenant_id, is_active FROM users WHERE username = ?1")
+        .expect("prepare users query");
+    stmt.query_map([username], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("query users")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect users")
+}
+
+fn mapping_count_for_username(app: &TestApp, username: &str) -> i64 {
+    let conn = rusqlite::Connection::open(&app.state.config.auth.db_path).expect("open auth.db");
+    conn.query_row(
+        "SELECT COUNT(*) FROM external_user_mappings WHERE local_username = ?1",
+        [username],
+        |row| row.get(0),
+    )
+    .expect("query external_user_mappings")
+}
+
+async fn assert_login_fails(app: &TestApp, username: &str, password: &str) {
+    let (status, body) = app
+        .post(
+            "/api/auth/token",
+            None,
+            json!({ "username": username, "password": password }),
+        )
+        .await;
+    assert_eq!(
+        status, 401,
+        "standalone password login must fail for {username}: {body}"
+    );
+}
+
+async fn assert_projected_create_forbidden(
+    app: &TestApp,
+    headers: &[(&str, &str)],
+    attempted_username: &str,
+    attempted_password: &str,
+) {
+    // Plain JSON body with an unused username is rejected before touching `users`.
+    let (status, body) = app
+        .send_headers(
+            "POST",
+            "/api/tenant/users",
+            headers,
+            Some(json!({ "username": attempted_username, "password": attempted_password })),
+        )
+        .await;
+    assert_eq!(
+        status, 403,
+        "projected POST /api/tenant/users must be 403: {body}"
+    );
+    assert_eq!(
+        body["detail"], "Projected identities must manage users via POST /api/tenant/sync/users",
+        "unexpected error detail: {body}"
+    );
+    assert!(
+        users_table_rows(app, attempted_username).is_empty(),
+        "no native users row may be created for {attempted_username}"
+    );
+    assert_login_fails(app, attempted_username, attempted_password).await;
+
+    // Even malformed/non-JSON bodies are rejected with 403 for projected credentials
+    // (the ProjectionAuth check runs before body media-type / JSON validation).
+    let mut request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/tenant/users")
+        .header("Content-Type", "text/plain");
+    for (key, value) in headers {
+        request = request.header(*key, *value);
+    }
+    let response = tower::ServiceExt::oneshot(
+        app.router.clone(),
+        request.body(axum::body::Body::from("not-json")).unwrap(),
+    )
+    .await
+    .expect("response");
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::FORBIDDEN,
+        "ProjectionAuth check must run before body media-type validation"
+    );
+}
+
+#[tokio::test]
+async fn native_jwt_can_still_create_local_password_users_201() {
+    let app = start_projection_app(Options::default(), &[]).await;
+    let (owner, native_token) = app.register("nativeowner7").await;
+    let native_tenant = owner["tenant_id"].as_str().unwrap().to_string();
+
+    let auth = format!("Bearer {native_token}");
+    let (status, created) = app
+        .send_headers(
+            "POST",
+            "/api/tenant/users",
+            &[("Authorization", auth.as_str())],
+            Some(json!({ "username": "nativeteam7", "password": "TeamPassw0rd" })),
+        )
+        .await;
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["tenant_id"], native_tenant);
+    assert_eq!(created["username"], "nativeteam7");
+
+    // Login with the newly created native password works and yields a native JWT,
+    // which itself can still add users to that native tenant.
+    let (login_status, login) = app
+        .post(
+            "/api/auth/token",
+            None,
+            json!({ "username": "nativeteam7", "password": "TeamPassw0rd" }),
+        )
+        .await;
+    assert_eq!(login_status, 200, "{login}");
+    let member_token = login["access_token"].as_str().unwrap().to_string();
+    assert_eq!(
+        app.post(
+            "/api/tenant/users",
+            Some(&member_token),
+            json!({ "username": "nativemember7", "password": "TeamPassw0rd" }),
+        )
+        .await
+        .0,
+        201
+    );
+
+    // Public `/api/auth/register` remains unchanged for native users (and for
+    // projected callers it only ever creates a brand-new random UUID tenant).
+    let (reg_status, reg_user) = app
+        .post(
+            "/api/auth/register",
+            None,
+            json!({ "username": "reguser7", "password": "RegPassw0rd" }),
+        )
+        .await;
+    assert_eq!(reg_status, 201, "{reg_user}");
+    assert_ne!(reg_user["tenant_id"], native_tenant);
+}
+
+#[tokio::test]
+async fn master_and_per_tenant_service_keys_get_403_on_add_tenant_user() {
+    let app = start_projection_app(
+        Options {
+            allow_anonymous: true,
+            ..Options::default()
+        },
+        &[],
+    )
+    .await;
+
+    let master_headers = projection_headers(
+        MASTER_KEY,
+        "corp-master-bk",
+        None,
+        Some("svc.actor@corp.com"),
+    );
+    assert_projected_create_forbidden(&app, &master_headers, "masterbackdoor1", "BackdoorPassw0rd")
+        .await;
+
+    // Service-key principal without X-Actor-User-Id (`svc_...` service account).
+    let master_no_actor = projection_headers(MASTER_KEY, "corp-master-bk", None, None);
+    assert_projected_create_forbidden(
+        &app,
+        &master_no_actor,
+        "mastersvcbackdoor",
+        "BackdoorPassw0rd",
+    )
+    .await;
+
+    let tenant_key_headers = projection_headers(
+        TENANT_A_KEY,
+        "tenant-a",
+        None,
+        Some("jit.actor@tenant-a.com"),
+    );
+    assert_projected_create_forbidden(
+        &app,
+        &tenant_key_headers,
+        "tenantkeybackdoor",
+        "BackdoorPassw0rd",
+    )
+    .await;
+
+    // Per-tenant key without X-Tenant-Id on non-sync route fails closed (401, never 201).
+    let (status, _) = app
+        .send_headers(
+            "POST",
+            "/api/tenant/users",
+            &[("X-Byrag-Tenant-Key", TENANT_A_KEY)],
+            Some(json!({ "username": "noheaderbackdoor", "password": "BackdoorPassw0rd" })),
+        )
+        .await;
+    assert_eq!(status, 401);
+    assert!(users_table_rows(&app, "noheaderbackdoor").is_empty());
+
+    // GET /api/tenant/users remains available to projected identities (200).
+    let (status, listed) = app
+        .send_headers("GET", "/api/tenant/users", &master_headers, None)
+        .await;
+    assert_eq!(status, 200, "{listed}");
+}
+
+#[tokio::test]
+async fn external_oidc_member_gets_403_and_backdoor_never_survives_deactivation() {
+    let jwks = JwksServer::start().await;
+    let app = start_oidc_app(&jwks, &[]).await;
+
+    // Ordinary external member (`role: "member"`) — JIT-provisioned on first request.
+    let token = sign_rs256(
+        RSA1_PRIVATE_PKCS8,
+        "test-key-1",
+        json!({
+            "iss": jwks.issuer, "aud": "byrag-api", "exp": future_exp(),
+            "sub": "member.mallory@corp-oidc-bk.com", "tenant_id": "corp-oidc-bk",
+            "role": "member"
+        }),
+    );
+    let auth = bearer(&token);
+    let auth_header = [(auth.0.as_str(), auth.1.as_str())];
+
+    let (status, me) = app.send_headers("GET", "/api/me", &auth_header, None).await;
+    assert_eq!(status, 200, "{me}");
+    assert!(me["username"].as_str().unwrap().starts_with("ext_"));
+    let internal_tenant = me["tenant_id"].as_str().unwrap().to_string();
+
+    assert_projected_create_forbidden(&app, &auth_header, "oidcmemberbackdoor", "BackdoorPassw0rd")
+        .await;
+
+    // End-to-end backdoor regression scenario:
+    // 1. Attacker attempts `POST /api/tenant/users` (blocked 403 above).
+    // 2. Enterprise admin deactivates the external user (`is_active: false`).
+    let master_headers = [("X-Byrag-Tenant-Key", MASTER_KEY)];
+    let (deact_user_status, deact_user) = app
+        .send_headers(
+            "POST",
+            "/api/tenant/sync/users",
+            &master_headers,
+            Some(json!({
+                "external_tenant_id": "corp-oidc-bk",
+                "users": [{ "external_user_id": "member.mallory@corp-oidc-bk.com", "is_active": false }]
+            })),
+        )
+        .await;
+    assert_eq!(deact_user_status, 200, "{deact_user}");
+    assert_eq!(deact_user["deactivated"], 1);
+
+    // 3. Deactivated external user can no longer use the original OIDC token...
+    let (status, _) = app.send_headers("GET", "/api/me", &auth_header, None).await;
+    assert_eq!(status, 403);
+
+    // ...nor `POST /api/tenant/users`, and no standalone password login works.
+    let (status, _) = app
+        .send_headers(
+            "POST",
+            "/api/tenant/users",
+            &auth_header,
+            Some(json!({ "username": "postdeactbackdoor", "password": "BackdoorPassw0rd" })),
+        )
+        .await;
+    assert_eq!(status, 403);
+    assert_login_fails(&app, "postdeactbackdoor", "BackdoorPassw0rd").await;
+    assert_login_fails(&app, "oidcmemberbackdoor", "BackdoorPassw0rd").await;
+    assert_eq!(mapping_count_for_username(&app, "oidcmemberbackdoor"), 0);
+
+    // 4. Tenant-level deactivation (`tenant_projections.is_active = 0`) also
+    //    leaves zero surviving standalone accounts in the internal tenant.
+    let (tenant_deact_status, _) = app
+        .send_headers(
+            "POST",
+            "/api/tenant/sync/tenants",
+            &master_headers,
+            Some(json!({ "external_tenant_id": "corp-oidc-bk", "is_active": false })),
+        )
+        .await;
+    assert_eq!(tenant_deact_status, 200);
+
+    let rows = users_table_rows(&app, "oidcmemberbackdoor");
+    assert!(rows.iter().all(|(tid, _)| tid != &internal_tenant));
+    for candidate in ["oidcmemberbackdoor", "postdeactbackdoor", "masterbackdoor1"] {
+        assert_login_fails(&app, candidate, "BackdoorPassw0rd").await;
+    }
+
+    // A native user in an entirely separate native tenant cannot write into the
+    // projected internal tenant either (unchanged isolation).
+    let (_, native_tok) = app.register("nativeisolated7").await;
+    let (status, _) = app
+        .post(
+            "/api/tenant/users",
+            Some(&native_tok),
+            json!({ "username": "nativepeercheck7", "password": "TeamPassw0rd" }),
+        )
+        .await;
+    assert_eq!(status, 201);
+    let peer_rows = users_table_rows(&app, "nativepeercheck7");
+    assert_eq!(peer_rows.len(), 1);
+    assert_ne!(&peer_rows[0].0, &internal_tenant);
+}
