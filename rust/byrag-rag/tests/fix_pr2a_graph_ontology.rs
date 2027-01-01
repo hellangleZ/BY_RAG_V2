@@ -599,3 +599,28 @@ async fn graph_build_file_is_rate_limited_per_tenant() {
         StatusCode::OK
     );
 }
+
+#[tokio::test]
+async fn jobs_graph_build_rate_limited_per_tenant_10_per_min_like_pr2() {
+    let app = TestApp::start(Options {
+        neo4j: true,
+        ..Options::default()
+    })
+    .await;
+    let (_, tok_a) = app.register("rate_a").await;
+    let (_, tok_b) = app.register("rate_b").await;
+    let body = json!({"text": "简短的实体抽取测试文本。", "source": "s", "chunk_size": 4000});
+
+    // First 10 requests pass rate limit (202; LLM failure inside background job does not change submit status).
+    for i in 0..10 {
+        let (st, resp) = app.post("/api/jobs/graph-build", Some(&tok_a), body.clone()).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "request {i} expected 202: {resp}");
+    }
+    for i in 10..12 {
+        let (st, resp) = app.post("/api/jobs/graph-build", Some(&tok_a), body.clone()).await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "request {i} expected 429: {resp}");
+    }
+    // Different tenant is not affected.
+    let (st_b, resp_b) = app.post("/api/jobs/graph-build", Some(&tok_b), body).await;
+    assert_eq!(st_b, StatusCode::ACCEPTED, "different tenant must not be throttled: {resp_b}");
+}
