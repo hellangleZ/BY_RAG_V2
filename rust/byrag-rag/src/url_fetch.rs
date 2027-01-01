@@ -319,8 +319,10 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
     }
 }
 
-fn fetch_client_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(u64, u64, bool), reqwest::Client>> {
-    static CLIENTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(u64, u64, bool), reqwest::Client>>> =
+type FetchClientMap = std::collections::HashMap<(u64, u64, bool), reqwest::Client>;
+
+fn fetch_client_cache() -> &'static std::sync::Mutex<FetchClientMap> {
+    static CLIENTS: std::sync::OnceLock<std::sync::Mutex<FetchClientMap>> =
         std::sync::OnceLock::new();
     CLIENTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }

@@ -197,7 +197,7 @@ async fn embed_query(state: &AppState, question: &str, query_prefix: Option<&str
     );
     if state.cache.is_enabled() {
         if let Some(cached) = state.cache.get_embedding(&cache_key).await {
-            if cached.len() == state.config.qdrant.vector_size as usize || cached.len() > 0 {
+            if !cached.is_empty() {
                 return Ok(Some(cached));
             }
         }
