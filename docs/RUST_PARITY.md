@@ -17,6 +17,18 @@ and `byrag-worker`).
 
 ---
 
+---
+
+## Latest feature alignment (2027-01)
+
+The default interface on `main` has been aligned with the newer `feat/fastapi-interface` branch (60fps Canvas Graph Studio in `static/graph_canvas.js`, reversible/reviewed entity deduplication `preview`/`apply`/`undo`/`dismiss`, `POST /api/retrieve` evidence-only retrieval, claim-level `groundedness` verification, `timings_ms` stage timings, contextual chunking, multi-provider LLM protocols, and Redis job crash recovery), **while preserving PR #2 security rules and PR #7/#8 concurrency/timeout defaults**:
+
+- `POST /api/retrieve` (no LLM call) is available alongside `/api/query` and `/api/query/stream`.
+- `QueryRequest` supports optional `reasoning_effort` (`minimal|low|medium|high`, or `off`); unknown fields and `vectorizer_params` are still rejected with HTTP `422` (`extra="forbid"`).
+- Default `LLM_TIMEOUT` is `1200s` (20 minutes); non-LLM network/retrieval timeouts are 3x the original values.
+- Built-in offline API docs are served at `/docs` (`/openapi.json`).
+
+
 ## 1. Binaries and Deployment Modes
 
 | Python original | Rust binary | Default mode | Override / notes |

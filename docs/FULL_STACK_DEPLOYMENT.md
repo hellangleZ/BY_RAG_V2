@@ -1,5 +1,7 @@
 # BY_RAG + AMF 全栈部署指南（Rust 版）
 
+[English](FULL_STACK_DEPLOYMENT.en.md) | **简体中文**
+
 本文档对应 `docker-compose.full-stack.yml`，把 **BY_RAG（文档/图谱 RAG + 后台 worker + `byrag-mem` 记忆服务）+ AMF（统一网关 + 异步蒸馏 worker）+ Redis + Qdrant + Neo4j** 用一套编排管起来。
 
 ## 客户要准备什么（只有 3 步）
