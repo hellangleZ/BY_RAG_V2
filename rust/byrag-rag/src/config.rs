@@ -489,7 +489,7 @@ impl Config {
                 max_chars: env.number("GRAPH_CONTEXT_MAX_CHARS", 4000.0).clamp(200.0, 20000.0) as usize,
                 max_seeds: env.number("GRAPH_CONTEXT_MAX_SEEDS", 4.0).clamp(1.0, 20.0) as usize,
                 build_chunk_size: env.number("GRAPH_BUILD_CHUNK_SIZE", 4000.0).clamp(200.0, 50000.0) as usize,
-                build_max_chunks: env.number("GRAPH_BUILD_MAX_CHUNKS", 32.0).clamp(1.0, 500.0) as usize,
+                build_max_chunks: env.number("GRAPH_BUILD_MAX_CHUNKS", 500.0).clamp(1.0, 500.0) as usize,
                 build_concurrency: env.number("GRAPH_BUILD_CONCURRENCY", 4.0).clamp(1.0, 16.0) as usize,
             },
             tenant_data_root: PathBuf::from(
