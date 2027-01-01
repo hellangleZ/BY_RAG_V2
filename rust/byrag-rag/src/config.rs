@@ -48,13 +48,16 @@ pub enum LlmProvider {
     OpenAiResponses,
     /// OpenAI-compatible Chat Completions (`POST /v1/chat/completions`).
     OpenAiCompatible,
+    /// Azure OpenAI Chat Completions (`POST <endpoint>/openai/deployments/<model>/chat/completions?api-version=...`, `api-key` header).
+    AzureOpenAi,
 }
 
 impl LlmProvider {
     /// Parse `LLM_PROVIDER`; unknown values fall back to the Responses API.
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "openai_compatible" | "chat" | "chat_completions" => Self::OpenAiCompatible,
+            "openai_compatible" | "openai" | "chat" | "chat_completions" => Self::OpenAiCompatible,
+            "azure_openai" | "azure" => Self::AzureOpenAi,
             _ => Self::OpenAiResponses,
         }
     }
@@ -64,6 +67,7 @@ impl LlmProvider {
         match self {
             Self::OpenAiResponses => "openai_responses",
             Self::OpenAiCompatible => "openai_compatible",
+            Self::AzureOpenAi => "azure_openai",
         }
     }
 }
@@ -109,6 +113,8 @@ pub struct LlmConfig {
     pub reasoning_effort: Option<String>,
     /// `LLM_MAX_RETRIES` (additional attempts after the first).
     pub max_retries: u32,
+    /// `AZURE_OPENAI_API_VERSION` (default `2024-10-21`, used by `azure_openai`).
+    pub azure_api_version: String,
     /// `ANSWER_MAX_TOKENS`.
     pub answer_max_tokens: u32,
 }
@@ -116,7 +122,11 @@ pub struct LlmConfig {
 impl LlmConfig {
     /// The LLM can be called when a base URL and a model are known.
     pub fn is_configured(&self) -> bool {
-        self.base_url.is_some() && self.model.is_some()
+        if self.provider == LlmProvider::AzureOpenAi {
+            self.base_url.is_some() && self.model.is_some() && !self.api_key.is_empty()
+        } else {
+            self.base_url.is_some() && self.model.is_some()
+        }
     }
 }
 
@@ -385,17 +395,47 @@ impl Config {
                 ),
                 bcrypt_cost: env.number("BYRAG_BCRYPT_COST", 12.0).clamp(4.0, 15.0) as u32,
             },
-            llm: LlmConfig {
-                provider: LlmProvider::parse(
-                    env.text("LLM_PROVIDER").as_deref().unwrap_or("openai_responses"),
-                ),
-                base_url: env.text("LLM_BASE_URL"),
-                api_key: secret("LLM_API_KEY"),
-                model: env.text("LLM_MODEL"),
+            llm: {
+                // Python `azure_client._resolve_provider`:
+                // explicit LLM_PROVIDER wins; else LLM_BASE_URL selects openai_responses (or openai_compatible
+                // when LLM_USE_RESPONSES_API != "1"); else azure_openai when AZURE_OPENAI_ENDPOINT is set;
+                // else openai_responses (default unchanged from prior Rust default).
+                let explicit = env.text("LLM_PROVIDER");
+                let provider = if let Some(raw) = explicit {
+                    LlmProvider::parse(&raw)
+                } else if env.text("LLM_BASE_URL").is_some() {
+                    if env.text("LLM_USE_RESPONSES_API").as_deref() == Some("0") {
+                        LlmProvider::OpenAiCompatible
+                    } else {
+                        LlmProvider::OpenAiResponses
+                    }
+                } else if env.text("AZURE_OPENAI_ENDPOINT").is_some() {
+                    LlmProvider::AzureOpenAi
+                } else {
+                    LlmProvider::OpenAiResponses
+                };
+                let azure = provider == LlmProvider::AzureOpenAi;
+                let api_key = if azure {
+                    let k = env.text("AZURE_OPENAI_API_KEY").unwrap_or_default();
+                    Secret::new(k)
+                } else {
+                    secret("LLM_API_KEY")
+                };
+                LlmConfig {
+                provider,
+                base_url: if azure {
+                    env.text("AZURE_OPENAI_ENDPOINT").or_else(|| env.text("LLM_BASE_URL"))
+                } else {
+                    env.text("LLM_BASE_URL")
+                },
+                api_key,
+                model: env.text("LLM_MODEL").or_else(|| env.text("DEPLOYMENT_NAME")),
+                    azure_api_version: env.text("AZURE_OPENAI_API_VERSION").unwrap_or_else(|| "2024-10-21".to_string()),
                 timeout: env.seconds("LLM_TIMEOUT", 120.0),
                 reasoning_effort: env.text("LLM_REASONING_EFFORT").or(Some("low".to_string())),
                 max_retries: env.number("LLM_MAX_RETRIES", 2.0).clamp(0.0, 5.0) as u32,
                 answer_max_tokens: env.number("ANSWER_MAX_TOKENS", 1024.0).clamp(64.0, 32768.0) as u32,
+            }
             },
             embedding: EmbeddingConfig {
                 base_url: env.text("EMBEDDING_BASE_URL"),
@@ -460,11 +500,11 @@ impl Config {
                 question_concurrency: env.number("QUESTION_GEN_CONCURRENCY", 4.0).clamp(1.0, 16.0) as usize,
                 max_chunks: env.number("MAX_CHUNKS_PER_BUILD", 5000.0).clamp(1.0, 100000.0) as usize,
                 max_document_chars: env.number("MAX_DOCUMENT_CHARS", 2_000_000.0).clamp(1.0, 50_000_000.0) as usize,
-                max_upload_bytes: env.number("MAX_UPLOAD_BYTES", 20.0 * 1024.0 * 1024.0).clamp(1.0, 1e9) as usize,
+                max_upload_bytes: env.number("MAX_UPLOAD_BYTES", env.number("MAX_FILE_SIZE_MB", 30.0) * 1024.0 * 1024.0).clamp(1.0, 1e9) as usize,
             },
             cache: CacheConfig {
                 ttl: Duration::from_secs(if bool_flag("DISABLE_QUERY_CACHE") { 0 } else { env.number("QUERY_CACHE_TTL_SECS", env.number("QUERY_CACHE_TTL_SECONDS", 300.0)).max(0.0) as u64 }),
-                capacity: env.number("QUERY_CACHE_CAPACITY", 2000.0).clamp(1.0, 1e6) as usize,
+                capacity: env.number("QUERY_CACHE_CAPACITY", env.number("QUERY_CACHE_SIZE", 512.0)).clamp(1.0, 1e6) as usize,
             },
             compat: CompatConfig {
                 auth_secret_key_set: env.text("AUTH_SECRET_KEY").is_some(),
@@ -626,5 +666,27 @@ mod tests {
         assert_eq!(LlmProvider::parse(" OpenAI_Compatible "), LlmProvider::OpenAiCompatible);
         assert_eq!(LlmProvider::parse("responses"), LlmProvider::OpenAiResponses);
         assert_eq!(LlmProvider::parse("something-else"), LlmProvider::OpenAiResponses);
+    }
+
+    #[test]
+    fn azure_and_model_env_aliases_resolve() {
+        let cfg = config(&[
+            ("LLM_PROVIDER", "azure_openai"),
+            ("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com"),
+            ("AZURE_OPENAI_API_KEY", "az-key"),
+            ("DEPLOYMENT_NAME", "gpt-4o"),
+            ("AZURE_OPENAI_API_VERSION", "2024-10-21"),
+        ]);
+        assert_eq!(cfg.llm.provider, LlmProvider::AzureOpenAi);
+        assert_eq!(cfg.llm.model.as_deref(), Some("gpt-4o"));
+        assert!(cfg.llm.is_configured());
+
+        // LLM_USE_RESPONSES_API=0 selects chat completions like Python.
+        let cfg2 = config(&[("LLM_BASE_URL", "http://127.0.0.1:1/v1"), ("LLM_USE_RESPONSES_API", "0")]);
+        assert_eq!(cfg2.llm.provider, LlmProvider::OpenAiCompatible);
+        let cfg3 = config(&[("LLM_BASE_URL", "http://127.0.0.1:1/v1"), ("LLM_USE_RESPONSES_API", "1")]);
+        assert_eq!(cfg3.llm.provider, LlmProvider::OpenAiResponses);
+        assert_eq!(LlmProvider::parse("azure"), LlmProvider::AzureOpenAi);
+        assert_eq!(LlmProvider::parse("openai"), LlmProvider::OpenAiCompatible);
     }
 }

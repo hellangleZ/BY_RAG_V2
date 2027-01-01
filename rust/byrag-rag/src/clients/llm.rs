@@ -443,9 +443,26 @@ impl LlmClient {
             .model
             .clone()
             .ok_or_else(|| ApiError::unavailable("LLM is not configured (set LLM_MODEL)"))?;
+        if self.config.provider == LlmProvider::AzureOpenAi {
+            let clean = base.trim_end_matches('/');
+            // Support either an already-deployment-scoped base URL or a bare Azure endpoint.
+            let url = if clean.contains("/openai/deployments/") {
+                if clean.ends_with("/chat/completions") {
+                    format!("{clean}?api-version={}", self.config.azure_api_version)
+                } else {
+                    format!("{clean}/chat/completions?api-version={}", self.config.azure_api_version)
+                }
+            } else {
+                format!(
+                    "{clean}/openai/deployments/{model}/chat/completions?api-version={}",
+                    self.config.azure_api_version
+                )
+            };
+            return Ok((url, model));
+        }
         let path = match self.config.provider {
             LlmProvider::OpenAiResponses => "responses",
-            LlmProvider::OpenAiCompatible => "chat/completions",
+            LlmProvider::OpenAiCompatible | LlmProvider::AzureOpenAi => "chat/completions",
         };
         Ok((join_url(base, path), model))
     }
@@ -459,20 +476,37 @@ impl LlmClient {
                 self.config.reasoning_effort.as_deref(),
                 stream,
             ),
-            LlmProvider::OpenAiCompatible => chat_payload(model, messages, options, stream),
+            LlmProvider::OpenAiCompatible | LlmProvider::AzureOpenAi => chat_payload(model, messages, options, stream),
         }
+    }
+
+    fn auth_headers(&self) -> ApiResult<reqwest::header::HeaderMap> {
+        if self.config.provider == LlmProvider::AzureOpenAi {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(
+                reqwest::header::CONTENT_TYPE,
+                reqwest::header::HeaderValue::from_static("application/json"),
+            );
+            if !self.config.api_key.is_empty() {
+                let value = reqwest::header::HeaderValue::from_str(self.config.api_key.expose())
+                    .map_err(|_| ApiError::internal("api-key header", "invalid characters"))?;
+                headers.insert("api-key", value);
+            }
+            return Ok(headers);
+        }
+        json_headers(&self.config.api_key)
     }
 
     /// One completion, retried on 429 / 5xx / transport errors.
     pub async fn complete(&self, messages: &[Message], options: &CompletionOptions) -> ApiResult<Completion> {
         let (url, model) = self.endpoint()?;
         let payload = self.payload(&model, messages, options, false);
-        let headers = json_headers(&self.config.api_key)?;
+        let headers = self.auth_headers()?;
         self.metrics.llm_calls_total.inc();
         let body = self.send(&url, &headers, &payload).await?;
         let text = match self.config.provider {
             LlmProvider::OpenAiResponses => extract_responses_text(&body)?,
-            LlmProvider::OpenAiCompatible => extract_chat_text(&body)?,
+            LlmProvider::OpenAiCompatible | LlmProvider::AzureOpenAi => extract_chat_text(&body)?,
         };
         let tokens = total_tokens(&body);
         self.metrics.llm_tokens_total.add(tokens);
@@ -531,7 +565,7 @@ impl LlmClient {
     ) -> ApiResult<DeltaStream> {
         let (url, model) = self.endpoint()?;
         let payload = self.payload(&model, messages, options, true);
-        let headers = json_headers(&self.config.api_key)?;
+        let headers = self.auth_headers()?;
         self.metrics.llm_calls_total.inc();
 
         let mut last_error: Option<ApiError> = None;
@@ -541,7 +575,7 @@ impl LlmClient {
                 Ok(response) if response.status().is_success() => {
                     let wire = match self.config.provider {
                         LlmProvider::OpenAiResponses => Wire::Responses,
-                        LlmProvider::OpenAiCompatible => Wire::Chat,
+                        LlmProvider::OpenAiCompatible | LlmProvider::AzureOpenAi => Wire::Chat,
                     };
                     return Ok(Box::pin(sse_deltas(response.bytes_stream(), wire)));
                 }
@@ -782,3 +816,36 @@ mod tests {
         assert!(items[0].as_ref().unwrap_err().to_string().contains("boom"));
     }
 }
+
+#[cfg(test)]
+mod azure_tests {
+    use super::*;
+    use crate::config::Secret;
+    use std::time::Duration;
+
+    #[test]
+    fn azure_endpoint_and_api_key_header_are_used() {
+        let cfg = LlmConfig {
+            provider: LlmProvider::AzureOpenAi,
+            base_url: Some("https://example.openai.azure.com".to_string()),
+            api_key: Secret::new("az-secret"),
+            model: Some("gpt-4o".to_string()),
+            timeout: Duration::from_secs(5),
+            reasoning_effort: None,
+            max_retries: 0,
+            answer_max_tokens: 256,
+            azure_api_version: "2024-10-21".to_string(),
+        };
+        let client = LlmClient::new(cfg, crate::metrics::Metrics::shared()).unwrap();
+        let (url, model) = client.endpoint().unwrap();
+        assert_eq!(url, "https://example.openai.azure.com/openai/deployments/gpt-4o/chat/completions?api-version=2024-10-21");
+        assert_eq!(model, "gpt-4o");
+        let headers = client.auth_headers().unwrap();
+        assert_eq!(headers.get("api-key").unwrap(), "az-secret");
+        assert!(headers.get("authorization").is_none());
+        let payload = client.payload(&model, &[Message::user("hi")], &CompletionOptions { max_tokens: 64, temperature: 0.2, json_object: true }, false);
+        assert_eq!(payload["max_tokens"], 64);
+        assert_eq!(payload["response_format"]["type"], "json_object");
+    }
+}
+
