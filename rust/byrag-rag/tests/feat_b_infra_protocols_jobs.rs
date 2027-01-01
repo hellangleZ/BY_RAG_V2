@@ -163,6 +163,7 @@ fn messages() -> Vec<Message> {
 
 fn options(max_tokens: u32, json_object: bool) -> CompletionOptions {
     CompletionOptions {
+            reasoning_effort: None,
         max_tokens,
         temperature: 0.7,
         json_object,

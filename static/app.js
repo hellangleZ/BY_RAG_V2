@@ -514,12 +514,12 @@
       $("#opt-topk").value = "5";
       summaryEl.textContent = "按问题选择图谱、BM25 和精排，每次重新判断";
     } else if (mode === "fast") {
-      $("#opt-bm25").checked = false;
+      $("#opt-bm25").checked = true;
       $("#opt-graph").checked = false;
       $("#opt-rerank").checked = false;
       $("#opt-autoroute").checked = false;
       $("#opt-grounded").checked = false;
-      $("#opt-stream").checked = false;
+      $("#opt-stream").checked = true;
       $("#opt-topk").value = "3";
       summaryEl.textContent = "跳过精排与图谱，优先延迟与缓存命中";
     } else if (mode === "deep") {
@@ -552,6 +552,8 @@
       auto_route: $("#opt-autoroute").checked,
       check_groundedness: $("#opt-grounded").checked,
       top_k: parseInt($("#opt-topk").value, 10) || 5,
+      // Keep reasoning thinking concise on thinking models: fast=minimal, auto=low, deep=medium.
+      reasoning_effort: state.queryMode === "deep" ? "medium" : (state.queryMode === "fast" ? "minimal" : "low"),
     };
     const useStream = $("#opt-stream").checked;
 

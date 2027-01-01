@@ -436,6 +436,7 @@ pub async fn build_ontology_graph_with_progress(
     }
 
     let options = CompletionOptions {
+            reasoning_effort: None,
         // No application output token cap for graph extraction (reasoning models need full budget);
         // the overall timeout (LLM_TIMEOUT, default 1200s) still bounds wall-clock time.
         max_tokens: 0,

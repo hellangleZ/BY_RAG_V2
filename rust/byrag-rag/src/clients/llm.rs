@@ -117,6 +117,8 @@ impl Message {
 /// Generation knobs (`max_tokens = 0` means no application output budget, like Python `None`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompletionOptions {
+    /// Optional per-request reasoning effort override (`minimal`/`low`/`medium`/`high`).
+    pub reasoning_effort: Option<String>,
     /// Output token budget (`0` = omit budget on Responses/Chat/Azure).
     pub max_tokens: u32,
     /// Sampling temperature.
@@ -128,6 +130,7 @@ pub struct CompletionOptions {
 impl Default for CompletionOptions {
     fn default() -> Self {
         Self {
+            reasoning_effort: None,
             max_tokens: 1024,
             temperature: 0.3,
             json_object: false,
@@ -167,6 +170,30 @@ fn budget(max_tokens: u32, min_tokens: Option<u32>, default_min: u32) -> u32 {
     max_tokens.max(min_tokens.unwrap_or(default_min))
 }
 
+/// Like [`operation_payload`], applying a per-request reasoning effort override on Responses payloads.
+pub(crate) fn operation_payload_with_effort(
+    cfg: &LlmConfig,
+    messages: &[Message],
+    max_tokens: Option<u32>,
+    temperature: f64,
+    json_object: bool,
+    stream: bool,
+    reasoning_effort: Option<&str>,
+) -> ApiResult<(String, Value)> {
+    let (path, mut payload) = operation_payload(cfg, messages, max_tokens, temperature, json_object, stream)?;
+    if cfg.provider == LlmProvider::OpenAiResponses {
+        if let Some(eff) = reasoning_effort.filter(|e| !e.trim().is_empty()) {
+            if matches!(eff, "off" | "disabled") {
+                payload.as_object_mut().map(|m| m.remove("reasoning"));
+            } else {
+                payload["reasoning"] = json!({ "effort": eff });
+            }
+        }
+    }
+    Ok((path, payload))
+}
+
+/// Build the exact `_operation` payload + path suffix for `cfg` (`azure_client._operation`).
 /// Build the exact `_operation` payload + path suffix for `cfg` (`azure_client._operation`).
 pub fn operation_payload(
     cfg: &LlmConfig,
@@ -842,6 +869,12 @@ impl LlmClient {
         self.config.model.as_deref()
     }
 
+    /// Model identifier configured for this client.
+    pub fn model_name(&self) -> Option<&str> { self.config.model.as_deref() }
+
+    /// Server-configured reasoning effort (`LLM_REASONING_EFFORT`), if any.
+    pub fn server_reasoning_effort(&self) -> Option<&str> { self.config.reasoning_effort.as_deref() }
+
     /// The configured provider.
     pub fn provider(&self) -> LlmProvider {
         self.config.provider
@@ -942,7 +975,7 @@ impl LlmClient {
         }
         let max_tokens = (options.max_tokens > 0).then_some(options.max_tokens);
         let (suffix, payload) =
-            operation_payload(&self.config, messages, max_tokens, options.temperature, options.json_object, false)?;
+            operation_payload_with_effort(&self.config, messages, max_tokens, options.temperature, options.json_object, false, options.reasoning_effort.as_deref())?;
         let url = self.endpoint(&suffix)?;
         let headers = self.auth_headers()?;
         let max_output_tokens = payload.get("max_output_tokens").and_then(Value::as_u64);
@@ -1023,7 +1056,7 @@ impl LlmClient {
         self.operation_check()?;
         let max_tokens = (options.max_tokens > 0).then_some(options.max_tokens);
         let (suffix, payload) =
-            operation_payload(&self.config, messages, max_tokens, options.temperature, false, true)?;
+            operation_payload_with_effort(&self.config, messages, max_tokens, options.temperature, false, true, options.reasoning_effort.as_deref())?;
         let url = self.endpoint(&suffix)?;
         let headers = self.auth_headers()?;
         let max_output_tokens = payload.get("max_output_tokens").and_then(Value::as_u64);
@@ -1079,6 +1112,7 @@ mod tests {
 
     fn options() -> CompletionOptions {
         CompletionOptions {
+            reasoning_effort: None,
             max_tokens: 512,
             temperature: 0.3,
             json_object: false,
@@ -1110,7 +1144,8 @@ mod tests {
     #[test]
     fn json_rule_and_chat_fields_match_python() {
         let payload = responses_payload("gpt-4o", &[Message::system("be brief"), Message::user("hi")],
-            &CompletionOptions { json_object: true, ..options() }, None, false);
+            &CompletionOptions {
+            reasoning_effort: None, json_object: true, ..options() }, None, false);
         assert_eq!(
             payload["instructions"].as_str().unwrap(),
             format!("be brief\n\n{JSON_RULE}")

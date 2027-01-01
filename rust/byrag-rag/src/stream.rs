@@ -154,7 +154,9 @@ async fn produce(
     }
 
     let context = answer_context(&prepared);
+    let reasoning_effort = request.effective_reasoning_effort_for(state.llm.provider() == crate::config::LlmProvider::OpenAiResponses, state.llm.model_name(), state.llm.server_reasoning_effort());
     let options = CompletionOptions {
+            reasoning_effort: reasoning_effort.clone(),
         max_tokens: state.config.llm.answer_max_tokens,
         temperature: 0.3,
         json_object: false,

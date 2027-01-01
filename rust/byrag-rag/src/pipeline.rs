@@ -308,11 +308,21 @@ pub fn answer_context(prepared: &Prepared) -> String {
 
 /// Generate a complete answer for a prepared retrieval (calls the LLM unless there is no evidence).
 pub async fn generate_answer(state: &AppState, question: &str, prepared: &Prepared) -> ApiResult<String> {
+    generate_answer_with_effort(state, question, prepared, None).await
+}
+
+pub(crate) async fn generate_answer_with_effort(
+    state: &AppState,
+    question: &str,
+    prepared: &Prepared,
+    reasoning_effort: Option<String>,
+) -> ApiResult<String> {
     if prepared.has_no_evidence() {
         return Ok(NO_RESULTS_ANSWER.to_string());
     }
     let context = answer_context(prepared);
     let options = CompletionOptions {
+        reasoning_effort,
         max_tokens: state.config.llm.answer_max_tokens,
         temperature: 0.3,
         json_object: false,
@@ -538,7 +548,8 @@ pub async fn run_query_inner(
     }
 
     let generation_start = Instant::now();
-    let answer = generate_answer(state, question, &prepared).await?;
+    let effort = request.effective_reasoning_effort_for(state.llm.provider() == crate::config::LlmProvider::OpenAiResponses, state.llm.model_name(), state.llm.server_reasoning_effort());
+    let answer = generate_answer_with_effort(state, question, &prepared, effort).await?;
     prepared.timings_ms.insert("generation".to_string(), elapsed_ms(generation_start));
 
     let groundedness = if check_ground {
@@ -665,6 +676,7 @@ mod tests {
             auto_route: None,
             check_groundedness: None,
             top_k: None,
+            reasoning_effort: None,
         }
     }
 
