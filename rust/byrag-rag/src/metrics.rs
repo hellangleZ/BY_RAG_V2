@@ -71,6 +71,7 @@ pub struct Metrics {
     pub rate_limited_total: AtomicU64,
     /// Completed HTTP requests observed for duration histogram (microseconds sum).
     pub request_duration_count: AtomicU64,
+    /// Sum of completed HTTP request durations in microseconds.
     pub request_duration_sum_us: AtomicU64,
 }
 
