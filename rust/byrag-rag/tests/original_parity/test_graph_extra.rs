@@ -527,7 +527,7 @@ async fn test_jina_reranker_and_nemotron_decision() {
     assert_eq!(arb["routing_decision"]["use_graph"], json!(true));
     // Explicit use_rerank=false wins over router (Python `core_logic.py` line 547: `if use_rerank is None else bool(use_rerank)`).
     if let Some(doc) = arb["source_documents"].as_array().and_then(|a| a.first()) {
-        assert!(doc.get("rerank_score").is_none(), "explicit use_rerank=false must override auto-route's need_rerank=yes (Python core_logic.py L547): {doc}");
+        assert!(doc["rerank_score"].is_null(), "explicit use_rerank=false must override auto-route's need_rerank=yes (Python core_logic.py L547): {doc}");
     }
 }
 

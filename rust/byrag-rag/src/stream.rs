@@ -1,14 +1,14 @@
-//! SSE streaming Q&A (`POST /api/query/stream`).
+//! SSE streaming Q&A (`POST /api/query/stream`, port of feat `stream_query_documents` + `api.py`).
 //!
-//! Emits `meta` (sources, routing, graph context), then one `delta` per text
-//! chunk from the LLM, then `done` (full answer, optional groundedness,
-//! latency). Validation and rate-limit failures are ordinary JSON errors, sent
-//! before the stream starts. Once the stream has started the status is fixed at
-//! 200 and later failures arrive as an `error` event.
+//! Event sequence (matches `core_logic.py:571-643` and Portal `app.js:440-479`):
+//! - `meta` — `{source_documents, related_questions, graph_context, graph_enhanced, routing_decision, timings_ms}`
+//! - `delta` — `{content: "..."}` for each LLM token chunk
+//! - `verifying` — `{timings_ms: {...}}` before grounding when `check_groundedness` is true
+//! - `done` — `{answer, timings_ms, latency_ms, groundedness?}`
+//! - `error` — `{detail, code?}` on failure (terminal; no `done` after an error).
 //!
-//! The frames are produced by a spawned task and handed to the response through
-//! a bounded channel, so a slow client throttles generation instead of
-//! buffering the whole answer in memory.
+//! Validation (422), auth (401) and missing-corpus (400) errors are ordinary JSON
+//! `{detail}` responses returned before the SSE stream starts.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -22,19 +22,18 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::clients::llm::CompletionOptions;
-use crate::error::ApiResult;
+use crate::error::{ApiError, ApiResult};
 use crate::metrics::Counter;
 use crate::pipeline::{
-    answer_messages, build_context, check_groundedness, prepare, QueryRequest, NO_RESULTS_ANSWER,
+    answer_messages, answer_context, check_groundedness, check_query_rate_limit, ensure_retrieval_requirements,
+    prepare, QueryRequest, NO_RESULTS_ANSWER,
 };
-use crate::rate_limit::LimitClass;
-use crate::retrieval;
 use crate::state::AppState;
 
 /// Frames buffered between the producer task and the client.
 const CHANNEL_CAPACITY: usize = 16;
 
-/// Headers that keep proxies from buffering an SSE response.
+/// Headers that keep proxies from buffering an SSE response (matches Python `StreamingResponse`).
 fn sse_headers() -> [(header::HeaderName, &'static str); 3] {
     [
         (header::CONTENT_TYPE, "text/event-stream"),
@@ -43,7 +42,7 @@ fn sse_headers() -> [(header::HeaderName, &'static str); 3] {
     ]
 }
 
-/// Render one SSE frame: `event: <name>\ndata: <json>\n\n`.
+/// Render one SSE frame: `event: <name>\ndata: <json>\n\n` (single-line JSON).
 pub fn sse_frame(event: &str, data: &Value) -> String {
     format!("event: {event}\ndata: {data}\n\n")
 }
@@ -70,13 +69,36 @@ pub fn parse_sse(body: &str) -> Vec<(String, Value)> {
     events
 }
 
-/// An `error` frame that names the stage and a reference, never the cause.
-fn error_frame(stage: &str) -> String {
+fn error_frame_with_reference(stage: &str) -> String {
     let reference = uuid::Uuid::new_v4().simple().to_string();
     sse_frame(
         "error",
         &json!({ "detail": format!("{stage} failed (Reference: {reference})") }),
     )
+}
+
+fn stream_generation_error_frame(error: &ApiError) -> String {
+    let limited = is_output_limit_error(error);
+    sse_frame(
+        "error",
+        &json!({
+            "code": if limited { "output_limit" } else { "interrupted" },
+            "detail": if limited {
+                "达到模型输出上限，请缩小问题范围或调高服务端输出上限。"
+            } else {
+                "回答生成中断，请重新提问。"
+            },
+        }),
+    )
+}
+
+fn is_output_limit_error(error: &ApiError) -> bool {
+    let text = error.to_string().to_ascii_lowercase();
+    text.contains("output limit")
+        || text.contains("max_output_tokens")
+        || text.contains("max_tokens")
+        || text.contains("incomplete_details")
+        || text.contains("length")
 }
 
 fn elapsed_ms(started: Instant) -> f64 {
@@ -88,116 +110,121 @@ async fn send(tx: &mpsc::Sender<Vec<u8>>, frame: String) -> bool {
     tx.send(frame.into_bytes()).await.is_ok()
 }
 
-/// Produce the SSE frames for one query. Returns when the answer is complete or
-/// the client has disconnected.
+/// Produce the SSE frames for one query.
 async fn produce(
     state: Arc<AppState>,
     tenant_id: String,
     question: String,
     request: QueryRequest,
-    top_k: u32,
+    _top_k: u32,
     started: Instant,
     tx: mpsc::Sender<Vec<u8>>,
 ) {
-    let prepared = match prepare(&state, &tenant_id, &question, &request, top_k).await {
+    let retrieve_request = request.to_retrieve_request();
+    let prepared = match prepare(&state, &tenant_id, &question, &retrieve_request).await {
         Ok(prepared) => prepared,
         Err(error) => {
             tracing::error!(error = %error, "streaming retrieval failed");
-            send(&tx, error_frame("Retrieval")).await;
+            state.metrics.request_errors_total.inc();
+            send(&tx, error_frame_with_reference("Retrieval")).await;
             return;
         }
     };
     state
         .metrics
         .retrieval_results_total
-        .add(prepared.retrieval.documents.len() as u64);
+        .add(prepared.documents.len() as u64);
 
-    let use_graph = prepared.route.use_graph;
-    let meta = json!({
-        "source_documents": prepared.retrieval.documents,
-        "related_questions": retrieval::related_questions_value(&prepared.retrieval.related_questions),
-        "graph_context": if use_graph { prepared.graph_context.as_ref() } else { None },
-        "graph_enhanced": if use_graph { Some(prepared.graph_enhanced) } else { None },
-        "routing_decision": prepared.routing_decision,
-        "channels_used": prepared.retrieval.channels_used,
-        "channel_errors": prepared.retrieval.channel_errors,
-    });
-    if !send(&tx, sse_frame("meta", &meta)).await {
+    let mut timings = prepared.timings_ms.clone();
+    if !send(&tx, sse_frame("meta", &prepared.retrieval_metadata())).await {
         return;
     }
 
-    if prepared.retrieval.is_empty() && !prepared.graph_enhanced {
+    if prepared.has_no_evidence() {
         state.metrics.queries_total.add(1);
         if !send(&tx, sse_frame("delta", &json!({ "content": NO_RESULTS_ANSWER }))).await {
             return;
         }
-        let done = json!({ "answer": NO_RESULTS_ANSWER, "latency_ms": elapsed_ms(started) });
+        let done = json!({
+            "answer": NO_RESULTS_ANSWER,
+            "latency_ms": elapsed_ms(started),
+        });
         send(&tx, sse_frame("done", &done)).await;
         return;
     }
 
-    let context = build_context(&prepared.retrieval.documents);
-    let summary = prepared
-        .graph_context
-        .as_ref()
-        .and_then(|graph| graph.summary.as_deref());
+    let context = answer_context(&prepared);
     let options = CompletionOptions {
         max_tokens: state.config.llm.answer_max_tokens,
         temperature: 0.3,
         json_object: false,
     };
-    let messages = answer_messages(&question, &context, summary);
+    let messages = answer_messages(&question, &context, prepared.graph_summary.as_deref());
+    let generation_start = Instant::now();
     let mut deltas = match state.llm.stream(&messages, &options).await {
         Ok(deltas) => deltas,
         Err(error) => {
-            tracing::error!(error = %error, "streaming answer generation failed");
-            send(&tx, error_frame("Answer generation")).await;
+            tracing::warn!(error = %error, "streaming answer generation failed to start");
+            state.metrics.request_errors_total.inc();
+            send(&tx, stream_generation_error_frame(&error)).await;
             return;
         }
     };
 
-    let mut answer = String::new();
+    let mut full_answer = String::new();
     while let Some(item) = deltas.next().await {
         match item {
             Ok(delta) => {
-                answer.push_str(&delta);
+                if full_answer.is_empty() {
+                    timings.insert("first_text".to_string(), elapsed_ms(started));
+                }
+                full_answer.push_str(&delta);
                 if !send(&tx, sse_frame("delta", &json!({ "content": delta }))).await {
                     return;
                 }
             }
             Err(error) => {
-                tracing::error!(error = %error, "streaming answer generation failed");
-                send(&tx, error_frame("Answer generation")).await;
+                tracing::warn!(error = %error, received_text = !full_answer.is_empty(), "streaming answer generation interrupted");
+                state.metrics.request_errors_total.inc();
+                send(&tx, stream_generation_error_frame(&error)).await;
                 return;
             }
         }
     }
 
-    state.metrics.queries_total.add(1);
-    let groundedness = if request.check_groundedness {
-        check_groundedness(&state, &question, &prepared, &answer).await
-    } else {
-        None
-    };
+    timings.insert("generation".to_string(), elapsed_ms(generation_start));
     let mut done = json!({
-        "answer": answer,
+        "answer": full_answer,
+        "timings_ms": timings,
         "latency_ms": elapsed_ms(started),
     });
-    if let Some(groundedness) = groundedness {
-        done["groundedness"] = serde_json::to_value(&groundedness).unwrap_or(Value::Null);
+
+    if request.check_groundedness_flag() {
+        if !send(&tx, sse_frame("verifying", &json!({ "timings_ms": timings }))).await {
+            return;
+        }
+        let verify_start = Instant::now();
+        let groundedness = check_groundedness(&state, &question, &prepared, &full_answer).await;
+        timings.insert("verify".to_string(), elapsed_ms(verify_start));
+        done["timings_ms"] = json!(timings);
+        done["latency_ms"] = json!(elapsed_ms(started));
+        done["groundedness"] = match groundedness {
+            Some(report) => serde_json::to_value(report).unwrap_or(Value::Null),
+            None => Value::Null,
+        };
     }
+
+    state.metrics.queries_total.add(1);
+    done["latency_ms"] = json!(elapsed_ms(started));
     send(&tx, sse_frame("done", &done)).await;
 }
 
-/// `POST /api/query/stream`.
-///
-/// The shared state is an `Arc` owned by the caller; this function takes it by
-/// value so the producer task can outlive the request handler.
+/// `POST /api/query/stream` — validates and checks corpus/rate limit BEFORE starting SSE.
 pub fn stream_query(state: Arc<AppState>, tenant_id: String, request: QueryRequest) -> ApiResult<Response> {
     let started = Instant::now();
     let (question, top_k) = request.validate()?;
-    state.rate_limiter.check(LimitClass::Query, tenant_id.as_str())?;
-    crate::pipeline::ensure_corpus_ready(&state, &tenant_id)?;
+    check_query_rate_limit(&state, &tenant_id)?;
+    ensure_retrieval_requirements(&state, &tenant_id, request.use_bm25.unwrap_or(false))?;
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>(CHANNEL_CAPACITY);
     tokio::spawn(async move {
@@ -242,11 +269,20 @@ mod tests {
 
     #[test]
     fn error_frames_carry_a_reference_not_a_cause() {
-        let frame = error_frame("Retrieval");
+        let frame = error_frame_with_reference("Retrieval");
         let events = parse_sse(&frame);
         assert_eq!(events[0].0, "error");
         let detail = events[0].1["detail"].as_str().unwrap();
         assert!(detail.starts_with("Retrieval failed (Reference: "));
+    }
+
+    #[test]
+    fn interrupted_error_frame_has_python_code_and_detail() {
+        let err = ApiError::upstream("llm", "connection reset by peer http://secret-host");
+        let frame = stream_generation_error_frame(&err);
+        assert!(!frame.contains("secret-host"));
+        let events = parse_sse(&frame);
+        assert_eq!(events[0].1["code"], "interrupted");
     }
 
     #[tokio::test]

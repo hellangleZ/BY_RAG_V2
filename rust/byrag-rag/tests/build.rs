@@ -654,12 +654,14 @@ async fn a_build_invalidates_the_answer_cache() {
     .await;
     let (_, token) = app.register("alice").await;
     app.seed_chunks(&TestApp::tenant_of(&app.get("/api/me", Some(&token)).await.1), &[("pre_seed", "old corpus text")]);
+    // Feat `core_logic.py` never caches no-evidence ("No relevant documents found...") answers;
+    // script a real retrieved document so an LLM answer is generated and cached.
+    let alice_tenant = TestApp::tenant_of(&app.get("/api/me", Some(&token)).await.1);
     app.mock
-        .always("qdrant.documents.search", qdrant_points(&[]));
+        .always("qdrant.documents.search", qdrant_points(&[(0.9, doc_payload(&alice_tenant, "pre_seed", "old corpus text"))]));
 
     let (status, first) = app.post("/api/query", Some(&token), json!({ "question": "q" })).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(first["answer"], "No relevant documents found for your query.");
+    assert_eq!(status, StatusCode::OK, "{first}");
     let (_, cached) = app.post("/api/query", Some(&token), json!({ "question": "q" })).await;
     assert_eq!(cached["cache_hit"], true);
 
@@ -671,6 +673,8 @@ async fn a_build_invalidates_the_answer_cache() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
+    // Clear the pre-build scripted vector hits so only the newly built document is retrieved.
+    app.mock.always("qdrant.documents.search", qdrant_points(&[]));
 
     let (_, after) = app.post("/api/query", Some(&token), json!({ "question": "q", "use_bm25": true })).await;
     assert_eq!(after["cache_hit"], false, "the cached answer for the old corpus is gone");
