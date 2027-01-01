@@ -37,7 +37,6 @@ COPY Cargo.toml Cargo.lock ./
 COPY .cargo/config.toml ./.cargo/config.toml
 COPY rust/byrag-types/Cargo.toml ./rust/byrag-types/Cargo.toml
 COPY rust/byrag-memory/Cargo.toml ./rust/byrag-memory/Cargo.toml
-COPY rust/byrag-models/Cargo.toml ./rust/byrag-models/Cargo.toml
 COPY rust/byrag-vector/Cargo.toml ./rust/byrag-vector/Cargo.toml
 COPY rust/byrag-vector-adapter/Cargo.toml ./rust/byrag-vector-adapter/Cargo.toml
 COPY rust/byrag-bench/Cargo.toml ./rust/byrag-bench/Cargo.toml
@@ -48,13 +47,12 @@ COPY rust/byrag-mcp/Cargo.toml ./rust/byrag-mcp/Cargo.toml
 RUN mkdir -p \
         rust/byrag-types/src \
         rust/byrag-memory/src \
-        rust/byrag-models/src \
         rust/byrag-vector/src \
         rust/byrag-vector-adapter/src \
         rust/byrag-bench/src \
         rust/byrag-rag/src/bin \
         rust/byrag-mcp/src/bin \
-    && for d in byrag-types byrag-memory byrag-models byrag-vector byrag-vector-adapter byrag-rag byrag-mcp; do \
+    && for d in byrag-types byrag-memory byrag-vector byrag-vector-adapter byrag-rag byrag-mcp; do \
         printf '' > "rust/$d/src/lib.rs"; \
     done \
     && for f in \
