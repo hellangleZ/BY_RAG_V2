@@ -596,7 +596,29 @@ impl StreamMachine {
             || kind == "response.failed"
             || kind == "response.cancelled";
         if has_error {
-            return self.fail("Generation failed during streaming.");
+            // Classify truncation locally WITHOUT forwarding any upstream text to the client:
+            // inspect only structured `code` or generic reason keywords to distinguish
+            // max-output-token cutoff (Python `output_limit`) from a generic interruption.
+            let err_val = evt.get("error").or_else(|| evt.get("response").and_then(|r| r.get("error")));
+            let code_str = err_val
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let msg_hint = err_val
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let truncated = matches!(code_str.as_str(), "max_tokens" | "max_output_tokens" | "length" | "max_completion_tokens")
+                || msg_hint.contains("max_tokens")
+                || msg_hint.contains("max_output_tokens")
+                || msg_hint.contains("token limit");
+            return self.fail(if truncated {
+                "LLM output limit reached"
+            } else {
+                "Generation failed during streaming."
+            });
         }
 
         match self.wire {
