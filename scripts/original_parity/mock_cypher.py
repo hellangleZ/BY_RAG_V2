@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections import Counter, deque
 from typing import Any, Dict, List, Optional, Tuple
+import json
 
 
 def _neo_resp(cols: List[str], rows: List[List[Any]]) -> Dict[str, Any]:
