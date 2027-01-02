@@ -1,6 +1,8 @@
 # 企业账户对接与租户集成指南（Enterprise Account Integration）
 
-English | [简体中文](ENTERPRISE_ACCOUNT_INTEGRATION.zh-CN.md)
+[English](ENTERPRISE_ACCOUNT_INTEGRATION.md) | 简体中文
+
+> 本文说明登录、投影、绑定和选库。库内文件的源系统读权限不会随上传自动同步。接入前先读[企业导入和权限边界](ENTERPRISE_INGESTION.zh-CN.md)。
 
 **适用对象：** 希望把 **BY_RAG**（文档库、混合检索、知识图谱与记忆系统）接入企业已有账户 / 租户 / 身份体系的平台工程师、IAM 架构师与企业应用开发者 —— 外部身份体系可以是 **Agent-MemoryForge (AMF)**、Microsoft Entra ID（Azure AD）、Okta、Keycloak、Auth0、其他 OIDC 身份提供方，或自研 ERP / 多租户 SaaS 控制面。
 

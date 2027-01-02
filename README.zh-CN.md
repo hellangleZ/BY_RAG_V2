@@ -2,29 +2,31 @@
 
 [English](README.md) | **简体中文**
 
-**BY_RAG 在授权语料中寻找可核对的原文，并通过租户本体约束知识图谱。**
+**BY_RAG 让企业 Agent 找到适用的规则，并把结论追溯到原文。核心能力是 Ontology、Q2Q 和 Decision 路由加速。**
 
-向量检索和重排可以服务多种任务。与 AMF 联用时，Agent 由 AMF 管理记忆的归属、版本和共享授权，图谱负责辅助寻找文档。已确认的项目事实可按租户本体严格校验后发布。参见[如何定义本体、发布事实并找回原文](docs/FACT_SCHEMA.zh-CN.md)。
+问“OrcaPay 周五能上线吗？”手册可能只写了“EastCluster 周五冻结发布”。直接搜产品名很容易错过这条规定。
 
-| 用户要做什么 | 建议入口 | 验证重点 |
+| 能力 | 如何解决这个问题 | 如何验证 |
 |---|---|---|
-| 换会话后沿用偏好和决定 | AMF `simple` 或 `byrag` | 身份、范围、有效版本和选入条目 |
-| 核对规则原文 | BY_RAG `/api/retrieve` | 原文片段、版本、适用范围和检索通道状态 |
-| 对照历史决定与现行规则 | AMF `/v1/memory/context`，开启文档查询 | 两类依据各有来源，冲突明确说明 |
+| **Ontology 本体约束** | 定义服务、集群与部署方向。沿部署关系找到 EastCluster，再回到手册 | 核对租户 Schema 版本、允许的端点和原文 |
+| **Q2Q 问题匹配** | 入库时生成“哪天禁止发布”等问题。用问题找问题，再取回关联段落 | 查看问题向量通道和实际引用，生成问题只负责导航 |
+| **Decision 路由加速** | 选路与查询向量化并行，按问题决定是否启用关键词、图谱、重排 | 查看路由来源、各阶段耗时和回退。远程路由等待上限 1 秒，整次请求另计 |
 
-已有 BY_RAG MCP 客户端可以使用 `context_pack`。每轮选择一个上下文入口，避免重复取回同一批内容。
+[产品原理与控制台实操](docs/PRODUCT_GUIDE.zh-CN.md) · [企业导入、版本与权限](docs/ENTERPRISE_INGESTION.zh-CN.md) · [本体与事实契约](docs/FACT_SCHEMA.zh-CN.md) · [Agent-MemoryForge](https://github.com/hellangleZ/Agent-MemoryForge)
 
-BY_RAG_V2 将 **混合检索（Q2Q 问题匹配 + 向量检索 + 双语 BM25 + RRF 融合）**、**Ontology 驱动的知识图谱引擎（Neo4j）**、**逐条主张忠实度核验（groundedness）** 与 **60fps Canvas 知识图谱画布**融为一体，既可作为**独立的 RAG API 与 Web 控制台**运行，也可作为 **[Agent-MemoryForge (AMF)](https://github.com/hellangleZ/Agent-MemoryForge)** 的文档检索与记忆后端。
+BY_RAG 可独立提供文档检索与问答。需要跨会话保留决定与偏好时接入 AMF。Agent 应分别展示“团队计划周五上线”和“手册要求冻结”，拿到例外审批再行动。
 
 ---
 
 > **企业 IAM / 多租户系统对接？** 请阅读 [**企业账户对接与租户集成指南**](docs/ENTERPRISE_ACCOUNT_INTEGRATION.zh-CN.md)（[English](docs/ENTERPRISE_ACCOUNT_INTEGRATION.md)）—— 涵盖原生账号、外部租户投影、把外部租户绑定到已有 BY_RAG 语料库（主密钥绑定或一次性邀请码自助绑定）三种模式对比、账号生命周期与停用 SOP、AMF 文档扇出与 `context_pack`。
 
+**受控文档与企业连接器**见 [PR #21](https://github.com/hellangleZ/BY_RAG_V2/pull/21) 的[分范围发布与回滚](https://github.com/hellangleZ/BY_RAG_V2/blob/48773255a40281712d2a1daea885cc9dd99b9440/docs/DOCUMENT_VERSIONS.md)和 [Python SDK](https://github.com/hellangleZ/BY_RAG_V2/blob/48773255a40281712d2a1daea885cc9dd99b9440/connectors/python/README.md)。首批为委托 Microsoft Graph 和挂载文件共享的试点适配器。旧共享入口不会继承文件权限。
+
 ## 核心亮点
 
 - **纯 Rust 生产级实现**：`byrag-rag-server`（Axum HTTP API + Web 控制台）、`byrag-worker`（Redis 队列分布式 Worker）、`byrag-mem`（Agent 记忆服务）、`byrag-mcp`（14 个工具的 MCP 适配器）。全量测试 1,250+ 项全部通过，`clippy -D warnings` 零警告。
 - **用不用我们的 LLM 都可以，三种清晰的接入模式**：
-  1. **客户自带 LLM（最常见）** → 调 `POST /api/retrieve` 毫秒级拿到混合检索证据、Q2Q 相关问题与图谱上下文。**此接口绝不调用任何 LLM**。
+  1. **客户自带 LLM（最常见）** → 调 `POST /api/retrieve` 拿到混合检索证据、Q2Q 相关问题与图谱上下文。该接口不生成答案。设置 `auto_route: false` 可关闭 Decision 路由。
   2. **用我们内置的 LLM 直接拿答案** → 调 `POST /api/query`（JSON）或 `POST /api/query/stream`（SSE 流式），返回引用证据、路由决策元信息、分阶段耗时（`timings_ms`）和逐条忠实度核验 `groundedness`；支持用 `reasoning_effort` 控制思考模型的思考长度。
   3. **Agent 长期记忆** → 部署 `byrag-mem`（`/v1/memory/*`）或通过 MCP `memory_*` 工具接入。**记忆路径绝不调用 LLM 或 Decision**。
 - **60fps Canvas 图谱画布 + 可审核、可撤销的实体去重**：

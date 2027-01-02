@@ -2,29 +2,27 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-**BY_RAG retrieves verifiable passages from a tenant’s corpus and manages the ontology that governs its knowledge graph.**
+**BY_RAG helps agents find the rule that applies and show the passage behind it.** Three capabilities work together.
 
-Agents can use the same search and reranking capabilities for different tasks. AMF owns memory scope, revision history and consent. Graph expansion is available for document discovery. Reviewed project facts can be published through a strict, versioned ontology contract. See the [schema and evidence guide in Chinese](docs/FACT_SCHEMA.zh-CN.md).
+- **Ontology** defines which entities and directed relationships a tenant accepts. A service can lead to a cluster, then to the maintenance rule in a source document. Strict fact publication requires a saved schema.
+- **Q2Q** indexes questions a passage could answer. “Can I ship on Friday?” can match “When do releases freeze?” even when the policy uses different words. The passage remains the evidence.
+- **Decision** accelerates routing by running channel selection alongside query embedding. It can skip unnecessary graph or reranking work. A one-second remote routing deadline bounds that step. Inspect timings and fallback status for your workload.
 
-| Goal | Start with | What to verify |
-|---|---|---|
-| Carry preferences and decisions into a new conversation | AMF `simple` or `byrag` | Identity, effective version, scope and selected entries |
-| Check a rule in the original text | BY_RAG `/api/retrieve` | Passage, revision, applicable source and channel status |
-| Compare a prior decision with a current rule | AMF `/v1/memory/context` with document lookup enabled | Separate sources and a clear explanation of any conflict |
+[Product walkthrough and screenshots](docs/PRODUCT_GUIDE.zh-CN.md) · [Enterprise ingestion and permissions](docs/ENTERPRISE_INGESTION.zh-CN.md) · [Ontology contract](docs/FACT_SCHEMA.zh-CN.md) · [Agent-MemoryForge](https://github.com/hellangleZ/Agent-MemoryForge)
 
-For an existing BY_RAG MCP client, `context_pack` remains available. Choose one context entry point per turn to avoid duplicate retrieval.
-
-BY_RAG_V2 combines **Hybrid Retrieval (Q2Q question matching + Vector search + Bilingual BM25 + RRF fusion)** with an **Ontology-driven Knowledge Graph engine (Neo4j)**, **claim-level groundedness verification**, and an interactive **60fps Canvas Knowledge Graph Studio**. It is designed to serve both as a **standalone RAG API & Web console** and as the **retrieval & memory backend for [Agent-MemoryForge (AMF)](https://github.com/hellangleZ/Agent-MemoryForge)**.
+Run BY_RAG independently for document evidence. Pair it with AMF to remember decisions and preferences. A remembered rollout plan and a published freeze policy serve different purposes. Preserve both sources when they disagree.
 
 ---
 
 > **Enterprise IAM / Tenant Integration?** See the [**Enterprise Account Integration Guide**](docs/ENTERPRISE_ACCOUNT_INTEGRATION.md) ([中文](docs/ENTERPRISE_ACCOUNT_INTEGRATION.zh-CN.md)) — native accounts vs external tenant projection vs binding external tenants to an existing BY_RAG corpus (master-key or one-time invite code), lifecycle SOPs, AMF fanout, and `context_pack`.
 
+**Controlled documents and connectors.** See [the versioned guide](https://github.com/hellangleZ/BY_RAG_V2/blob/48773255a40281712d2a1daea885cc9dd99b9440/docs/DOCUMENT_VERSIONS.md) and [Python SDK](https://github.com/hellangleZ/BY_RAG_V2/blob/48773255a40281712d2a1daea885cc9dd99b9440/connectors/python/README.md) for the changes in [PR #21](https://github.com/hellangleZ/BY_RAG_V2/pull/21). The delegated Microsoft Graph and mounted file-share adapters are pilots. Existing shared ingestion does not inherit source permissions.
+
 ## Highlights
 
 - **Pure Rust, production-grade**: `byrag-rag-server` (Axum HTTP API + Web Console), `byrag-worker` (distributed Redis-queue worker), `byrag-mem` (agent memory service), and `byrag-mcp` (MCP adapter with 14 tools). Full test suite (1,250+ tests) and zero `clippy -D warnings` warnings.
 - **Works with or without our LLM — three clean integration modes**:
-  1. **Bring your own LLM** → call `POST /api/retrieve` to get hybrid evidence, Q2Q related questions, and graph context in milliseconds. **Never calls an LLM** on this route.
+  1. **Bring your own LLM** → call `POST /api/retrieve` to get hybrid evidence, Q2Q related questions, and graph context without generating an answer. Set `auto_route: false` to bypass Decision routing.
   2. **Use the built-in LLM for one-shot answers** → call `POST /api/query` (JSON) or `POST /api/query/stream` (SSE) with citations, routing metadata, stage timings (`timings_ms`), and claim-level `groundedness` verification. Tunable thinking-model latency via `reasoning_effort`.
   3. **Agent long-term memory** → run `byrag-mem` (`/v1/memory/*`) or connect via MCP `memory_*` tools. **Never invokes LLM or Decision** on memory paths.
 - **60fps Canvas Graph Studio & Reversible Entity Resolution**:
@@ -174,7 +172,7 @@ Job `progress` and `message` update live per completed chunk during Q2Q generati
 | Group | Endpoints | Notes |
 |---|---|---|
 | Auth & Tenant | `POST /api/auth/register`, `POST /api/auth/token`, `GET /api/me`, `GET`/`POST /api/tenant/users` | OAuth2 form & JSON login, JWT, bcrypt |
-| Retrieval & QA | `POST /api/retrieve`, `POST /api/query`, `POST /api/query/stream` | `/api/retrieve` never calls LLM; QA supports `reasoning_effort`, `groundedness`, SSE |
+| Retrieval & QA | `POST /api/retrieve`, `POST /api/query`, `POST /api/query/stream` | `/api/retrieve` skips answer generation and may use Decision routing. QA supports `reasoning_effort`, `groundedness`, SSE |
 | Ingestion | `POST /api/build`, `POST /api/build/upload`, `POST /api/build-url` | `.txt` `.md` `.pdf` `.docx` `.csv` (UTF-8/BOM/GBK/GB18030 fallback), URL SSRF protection, section-aware chunking, Q2Q |
 | Jobs & Cluster | `POST /api/jobs/build`, `POST /api/jobs/graph-build`, `GET /api/jobs`, `GET /api/jobs/{id}`, `GET /api/cluster/status` | Local + Redis backends, crash recovery, worker heartbeats, stale-job reclaim |
 | Corpus Governance | `GET /api/corpus/stats`, `GET /api/questions`, `GET /api/consistency`, `DELETE /api/corpus` | Clear preserves ontology & job staging |
