@@ -48,8 +48,13 @@ def mounted_files(root, account, reader):
                 with path.open("rb") as f:
                     data = read_limited(f)
                     after = os.fstat(f.fileno())
-                if not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns:
+                if (not os.path.samestat(before, after)
+                        or before.st_mtime_ns != after.st_mtime_ns
+                        or not (before.st_size == after.st_size == len(data))):
                     raise RuntimeError("File changed during read. Retry scan.")
+                # An SMB client can return cached bytes padded to a new file size.
+                if path.suffix.lower() in {".txt", ".md", ".csv"} and b"\x00" in data:
+                    raise ValueError("NUL in source text. Verify encoding and refresh the mount before retrying.")
                 yield Item(str(before.st_ino), name, data, (reader,))
             except PermissionError:
                 # A completed scan excludes files the configured identity can no longer open.
