@@ -120,8 +120,8 @@ async fn dotted_email_users_are_isolated_across_private_tiers_but_share_team_tie
         .await;
     let wm = h
         .write_ok(json!({
-            "tier": "wm", "actor_user_id": alice, "actor_role": "user",
-            "task_id": "task.1", "state": {"goal": "ALICE_WM_MARKER", "step": 3}
+            "tier": "stm", "actor_user_id": alice, "actor_role": "user",
+            "conversation_id": "conv2.1", "content": "ALICE_WM_MARKER private note"
         }))
         .await;
 
@@ -154,19 +154,22 @@ async fn dotted_email_users_are_isolated_across_private_tiers_but_share_team_tie
         .call(
             "/v1/memory/read",
             json!({
-                "tier": "wm", "task_id": "task.1",
+                "tier": "stm", "conversation_id": "conv2.1",
                 "actor_user_id": alice, "actor_role": "user"
             }),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(value["data"]["goal"], json!("ALICE_WM_MARKER"));
+    assert_eq!(
+        value["data"][0]["summary"],
+        json!("ALICE_WM_MARKER private note")
+    );
 
     // Bob in the SAME tenant and workspace cannot read any of them (same ids!).
     for body in [
         json!({"tier": "preferences", "actor_user_id": bob, "user_id": alice, "actor_role": "user"}),
         json!({"tier": "stm", "conversation_id": "conv.1", "actor_user_id": bob, "user_id": alice, "actor_role": "user"}),
-        json!({"tier": "wm", "task_id": "task.1", "actor_user_id": bob, "user_id": alice, "actor_role": "user"}),
+        json!({"tier": "stm", "conversation_id": "conv2.1", "actor_user_id": bob, "user_id": alice, "actor_role": "user"}),
     ] {
         let (status, value) = h.call("/v1/memory/read", body.clone()).await;
         assert!(
@@ -216,13 +219,13 @@ async fn dotted_email_users_are_isolated_across_private_tiers_but_share_team_tie
     // so Bob passing `user_id: alice` with `actor_user_id: bob` writes into BOB's own file.
     let bob_own_wm = h
         .write_ok(json!({
-            "tier": "wm", "task_id": "task.1", "actor_user_id": bob, "actor_role": "user",
-            "user_id": alice, "state": {"goal": "BOB_OWN_STATE"}
+            "tier": "stm", "conversation_id": "conv2.1", "actor_user_id": bob, "actor_role": "user",
+            "user_id": alice, "content": "BOB_OWN_STATE"
         }))
         .await;
-    assert_eq!(bob_own_wm["path"], "wm/li%2Esi@corp%2Ecom/task.1.md");
+    assert_eq!(bob_own_wm["path"], "stm/li%2Esi@corp%2Ecom/conv2.1.md");
 
-    // Bob cannot overwrite Alice's wm or preferences when targeting `metadata.user_id` = Alice.
+    // Bob cannot overwrite Alice's stm or preferences when targeting `metadata.user_id` = Alice.
     for body in [
         json!({
             "tier": "preferences", "actor_user_id": bob, "actor_role": "user",
@@ -249,10 +252,13 @@ async fn dotted_email_users_are_isolated_across_private_tiers_but_share_team_tie
     let (_, alice_wm_check) = h
         .call(
             "/v1/memory/read",
-            json!({"tier": "wm", "task_id": "task.1", "actor_user_id": alice, "actor_role": "user"}),
+            json!({"tier": "stm", "conversation_id": "conv2.1", "actor_user_id": alice, "actor_role": "user"}),
         )
         .await;
-    assert_eq!(alice_wm_check["data"]["goal"], json!("ALICE_WM_MARKER"));
+    assert_eq!(
+        alice_wm_check["data"][0]["summary"],
+        json!("ALICE_WM_MARKER private note")
+    );
 
     // Alice's data is still intact after Bob's attempts.
     let (_, alice_read) = h
@@ -262,7 +268,7 @@ async fn dotted_email_users_are_isolated_across_private_tiers_but_share_team_tie
                 "actor_user_id": alice, "actor_role": "user",
                 "queries": [
                     {"name": "prefs", "kind": "read", "tier": "preferences"},
-                    {"name": "wm_search", "kind": "search", "query": "ALICE_WM_MARKER", "tiers": ["wm"], "top_k": 5},
+                    {"name": "wm_search", "kind": "search", "query": "ALICE_WM_MARKER", "tiers": ["stm"], "top_k": 5},
                     {"name": "stm_search", "kind": "search", "query": "ALICE_STM_MARKER", "tiers": ["stm"], "top_k": 5}
                 ]
             }),
@@ -298,11 +304,11 @@ async fn dotted_email_users_are_isolated_across_private_tiers_but_share_team_tie
         "{bob_retrieve}"
     );
 
-    // Shared team tiers (`graph` and `semantic`) ARE visible to Bob in the same tenant+workspace,
+    // Shared team tier (`semantic`) IS visible to Bob in the same tenant+workspace,
     // and NEVER to another tenant.
     h.write_ok(json!({
-        "tier": "graph", "actor_user_id": alice, "actor_role": "user",
-        "subject": "AuthService", "relation": "depends_on", "obj": "BillingGateway"
+        "tier": "semantic", "actor_user_id": alice, "actor_role": "user",
+        "content": "AuthService depends_on BillingGateway"
     }))
     .await;
     h.write_ok(json!({
@@ -317,7 +323,7 @@ async fn dotted_email_users_are_isolated_across_private_tiers_but_share_team_tie
             json!({
                 "actor_user_id": bob, "actor_role": "user",
                 "queries": [
-                    {"name": "g", "kind": "search", "query": "AuthService", "tiers": ["graph"], "top_k": 5},
+                    {"name": "g", "kind": "search", "query": "AuthService", "tiers": ["semantic"], "top_k": 5},
                     {"name": "s", "kind": "search", "query": "TEAM_SHARED_RUNBOOK", "tiers": ["semantic"], "top_k": 5}
                 ]
             }),

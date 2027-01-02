@@ -120,18 +120,18 @@ pub struct IndexRow {
 
 impl IndexRow {
     /// Text handed to the tokenizer: body plus the fields that make an entry
-    /// findable by name (preference key, graph triple).
+    /// findable by name (preference key, semantic tags, STM summary).
     pub fn index_text(&self) -> String {
-        let mut text = String::with_capacity(self.content.len() + 64);
-        text.push_str(&self.content);
+        let mut text = byrag_types::enriched_text(&self.metadata, &self.content);
+        text.reserve(64);
         if let Some(key) = &self.pref_key {
             text.push(' ');
             text.push_str(key);
         }
-        for field in ["subject", "relation", "obj"] {
-            if let Some(value) = self.metadata.get(field).and_then(|value| value.as_str()) {
+        if let Some(tags) = self.metadata.get("tags").and_then(|v| v.as_array()) {
+            for tag in tags.iter().filter_map(|v| v.as_str()) {
                 text.push(' ');
-                text.push_str(value);
+                text.push_str(tag);
             }
         }
         text
@@ -365,7 +365,7 @@ impl WorkspaceIndex {
         })
     }
 
-    /// Every indexed entry of `path`, ordered by line.
+    /// Every indexed entry of `path`, ordered by line (line is append order).
     pub fn entries_for_path(&self, path: &str) -> Result<Vec<IndexRow>, IndexError> {
         self.with_reader(|connection| {
             let mut statement = connection.prepare(&format!(
@@ -538,7 +538,7 @@ impl WorkspaceIndex {
         }
         self.with_reader(|connection| {
             let mut statement = connection.prepare(&format!(
-                "SELECT {ENTRY_COLUMNS} FROM entries WHERE entry_id = ?1"
+                "SELECT {ENTRY_COLUMNS} FROM entries WHERE entry_id = ?1 AND tier IN ('preferences', 'semantic', 'stm')"
             ))?;
             let mut rows = Vec::new();
             for id in ids {
@@ -701,12 +701,17 @@ fn read_row(raw: &rusqlite::Row<'_>) -> rusqlite::Result<IndexRow> {
     })
 }
 
+/// Canonical allowlist applied to every SQL query so legacy `wm`/`graph` rows
+/// (and legacy `memory_kind` rows such as `kg_relation` / `working_state` that
+/// carry a non-allowlisted tier string) can never surface in recall.
+const SUPPORTED_TIERS_SQL: &str = "entries.tier IN ('preferences', 'semantic', 'stm')";
+
 /// Build the `AND …` filter clause and its parameters.
 ///
 /// `first_param` is the placeholder number of the first filter parameter; the
 /// caller must reserve the placeholders before it (`?1` is the MATCH expression).
 fn build_filter_sql(filters: &SearchFilters, first_param: usize) -> (String, Vec<SqlValue>) {
-    let mut clauses: Vec<String> = Vec::new();
+    let mut clauses: Vec<String> = vec![SUPPORTED_TIERS_SQL.to_string()];
     let mut params: Vec<SqlValue> = Vec::new();
     let next = |params: &Vec<SqlValue>| params.len() + first_param;
 
@@ -746,7 +751,7 @@ fn build_filter_sql(filters: &SearchFilters, first_param: usize) -> (String, Vec
         clauses.push(format!("({})", group.join(" OR ")));
     }
 
-    const PRIVATE_TIERS: &str = "entries.tier NOT IN ('stm', 'wm', 'preferences')";
+    const PRIVATE_TIERS: &str = "entries.tier NOT IN ('stm', 'preferences')";
     match &filters.viewer {
         None | Some(Viewer::Privileged) => {}
         Some(Viewer::User(Some(user))) if !user.is_empty() => {
@@ -761,11 +766,7 @@ fn build_filter_sql(filters: &SearchFilters, first_param: usize) -> (String, Vec
         }
     }
 
-    if clauses.is_empty() {
-        (String::new(), params)
-    } else {
-        (format!("AND {}", clauses.join(" AND ")), params)
-    }
+    (format!("AND {}", clauses.join(" AND ")), params)
 }
 
 fn non_empty<T>(values: &Option<Vec<T>>) -> Option<&Vec<T>> {

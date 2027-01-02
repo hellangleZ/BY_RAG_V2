@@ -49,7 +49,7 @@ pub enum RerankPolicy {
     /// A lane that can return semantic entries (no tier filter, or a filter
     /// containing `semantic`), or a lane asking for more than
     /// [`RERANK_LARGE_TOP_K`] hits; never a set of fewer than [`MIN_RERANK_HITS`]
-    /// hits. A `graph`-only lane with a small `top_k` is not reranked.
+    /// hits. An `stm`/`preferences`-only lane with a small `top_k` is not reranked.
     #[default]
     SemanticOrLarge,
     /// Never.
@@ -456,7 +456,7 @@ mod tests {
             query: "中文回答".into(),
             top_k: 12,
             filters: byrag_types::RecallFilters {
-                tiers: Some(vec![Tier::Semantic, Tier::Graph]),
+                tiers: Some(vec![Tier::Semantic, Tier::Stm]),
                 scopes: Some(vec![Scope::Project]),
                 memory_kinds: Some(vec![MemoryKind::SemanticFact]),
                 path_prefixes: Some(vec!["memory/".into()]),
@@ -471,7 +471,7 @@ mod tests {
         assert_eq!(mapped.top_k, 12);
         assert_eq!(
             mapped.tiers.as_deref(),
-            Some(["semantic".to_string(), "graph".to_string()].as_slice())
+            Some(["semantic".to_string(), "stm".to_string()].as_slice())
         );
         assert_eq!(
             mapped.scopes.as_deref(),
@@ -572,14 +572,22 @@ mod tests {
         ));
         assert!(should_rerank(
             policy,
-            &lane(Some(vec![Tier::Graph, Tier::Semantic]), 5),
+            &lane(Some(vec![Tier::Stm, Tier::Semantic]), 5),
             5
         ));
         // A graph-only lane with a small top_k is not worth a cross-encoder.
-        assert!(!should_rerank(policy, &lane(Some(vec![Tier::Graph]), 5), 5));
+        assert!(!should_rerank(
+            policy,
+            &lane(Some(vec![Tier::Preferences]), 5),
+            5
+        ));
         assert!(!should_rerank(policy, &lane(Some(vec![Tier::Stm]), 5), 5));
         // A large request is reranked whatever the tier.
-        assert!(should_rerank(policy, &lane(Some(vec![Tier::Graph]), 6), 5));
+        assert!(should_rerank(
+            policy,
+            &lane(Some(vec![Tier::Preferences]), 6),
+            5
+        ));
         assert!(should_rerank(policy, &lane(Some(vec![Tier::Stm]), 100), 5));
         // Tiny result sets never are.
         for hits in 0..MIN_RERANK_HITS {
@@ -593,7 +601,7 @@ mod tests {
             for tiers in [
                 None,
                 Some(vec![Tier::Semantic]),
-                Some(vec![Tier::Graph]),
+                Some(vec![Tier::Preferences]),
                 Some(vec![Tier::Stm]),
             ] {
                 for top_k in [1, 5, 50] {

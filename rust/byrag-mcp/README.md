@@ -82,19 +82,28 @@ Configuration comes from the environment only. Secrets (memory service key, RAG 
 
 The adapter exposes **14** tools. Unknown arguments are rejected (`-32602`); `null` on an optional argument
 counts as "not given". The eight `memory_*` schemas match the strict union with
-AMF's `amf mcp` memory tools: the same `required` lists (`memory_context`:
-`["query"]`, `memory_write`: `["tier", "content"]`, `memory_search`:
-`["query"]`, `memory_read`: `["tier"]`, `memory_get`: `["path"]`,
-`memory_delete` / `memory_stats` / `memory_status`: `[]`), `required` is always
-an array in `inputSchema`, and every `memory_*` tool takes optional
-`tenant_id`, `workspace_id`, `actor_user_id`, `actor_role`.
+All 14 tools use a single `TOOLS` table for both `tools/list` schemas and
+argument validation (`required` is always an array in `inputSchema`, and every
+`memory_*` tool takes optional `tenant_id`, `workspace_id`, `actor_user_id`,
+`actor_role`).
+
+**Memory tiers are exactly three**: `preferences` (owner-private, upsert by
+key), `semantic` (workspace-shared facts, append), `stm` (owner-private
+conversation rolling summaries, append). The legacy `wm` and `graph` **memory**
+tiers are removed: `byrag-mem` returns HTTP `422` for `tier`/`target`/`tiers`
+containing `wm` or `graph`, and `context_pack` rejects `tiers` containing
+`wm`/`graph` with a validation error before any upstream call. This is separate
+from the Neo4j document graph (`graph_search` / `graph_neighbors` /
+`graph_path`), which is **unchanged**. Full canonical schemas and rules:
+[`../../docs/MEMORY_TIERS_AND_SCHEMAS.md`](../../docs/MEMORY_TIERS_AND_SCHEMAS.md).
 
 | Tool | Required | Optional | Upstream |
 |---|---|---|---|
-| `context_pack` | `query` | `top_k` (int, clamped 1–50, default 8), `doc_top_k` (int, clamped 1–50, sent to `/api/retrieve` as 1–20, default 5), `tiers` (string[] subset of `preferences`, `stm`, `wm`, `semantic`, `graph`), `include_memory` (bool, default `true`), `include_documents` (bool, default `true`), `timeout_ms` (int, clamped 50–10000, default 2000), `workspace_id`, `conversation_id`, `max_chars` (int, default 12000), `use_bm25`, `use_graph`, `use_rerank`, `auto_route` (bool, default `false`) | `POST /v1/memory/retrieve` + `POST /api/retrieve` **concurrently** — **never calls `/api/query` or any LLM** || `memory_context` | `query` | `conversation_id`, `user_id`, `max_chars` (int ≥ 1, default 6000), `top_k` (int), `tiers`, `scopes`, `memory_kinds`, `path_prefixes` (string arrays), `tenant_id`, `workspace_id`, `actor_user_id`, `actor_role` | `POST /v1/memory/retrieve`, or `BYRAG_MCP_CONTEXT_URL` |
-| `memory_write` | `tier`, `content` | `key`, `value` (any), `subject`, `relation`, `obj`, `conversation_id`, `task_id`, `scope`, `metadata` (object), `tenant_id`, `workspace_id`, `user_id`, `actor_user_id`, `actor_role` | `POST /v1/memory/write` |
-| `memory_search` | `query` | `top_k` (int), `tiers`, `scopes`, `memory_kinds`, `path_prefixes` (string arrays), `conversation_id`, `task_id`, `tenant_id`, `workspace_id`, `user_id`, `actor_user_id`, `actor_role` | `POST /v1/memory/search` |
-| `memory_read` | `tier` | `key`, `conversation_id`, `task_id`, `user_id`, `query`, `limit` (int), `top_k` (int), `tenant_id`, `workspace_id`, `actor_user_id`, `actor_role` | `POST /v1/memory/read` |
+| `context_pack` | `query` | `top_k` (int, clamped 1–50, default 8), `doc_top_k` (int, clamped 1–50, sent to `/api/retrieve` as 1–20, default 5), `tiers` (string[] subset of `preferences`, `semantic`, `stm` — `wm`/`graph` rejected with `-32602`), `include_memory` (bool, default `true`), `include_documents` (bool, default `true`), `timeout_ms` (int, clamped 50–10000, default 2000), `workspace_id`, `conversation_id`, `exclude_recent_turns` (int ≥ 0, STM read lane), `as_of` (ISO 8601 string, placed inside each `queries[]` item), `entity`, `relation` (relationship filters on search lanes), `max_chars` (int, default 12000), `use_bm25`, `use_graph`, `use_rerank`, `auto_route` (bool, default `false`) | `POST /v1/memory/retrieve` + `POST /api/retrieve` **concurrently** — **never calls `/api/query` or any LLM** |
+| `memory_context` | `query` | `conversation_id`, `user_id`, `max_chars` (int ≥ 1, default 6000), `top_k` (int), `tiers` (`preferences`/`semantic`/`stm` — `wm`/`graph` rejected), `scopes`, `memory_kinds`, `path_prefixes` (string arrays), `tenant_id`, `workspace_id`, `actor_user_id`, `actor_role` | `POST /v1/memory/retrieve`, or `BYRAG_MCP_CONTEXT_URL` |
+| `memory_write` | `tier` (enum `preferences`\|`semantic`\|`stm`; `wm`/`graph` rejected with tool error) — plus cross-arg rule: `content` or `data` | `content` (string), `data` (canonical JSON object or string), `key`, `value` (native JSON), `conversation_id`, `scope`, `metadata` (object), `occurred_at`, `occurred_from`, `occurred_to`, `valid_from`, `valid_until`, `expires_at` (ISO 8601 strings), `ttl_s` (int > 0), `auto_supersede` (bool, default `false`), `supersedes` (string[] entry ids), `tenant_id`, `workspace_id`, `user_id`, `actor_user_id`, `actor_role` | `POST /v1/memory/write` |
+| `memory_search` | `query` (may be `""` when using `entity`/`relation`) | `top_k` (int), `tiers` (`preferences`/`semantic`/`stm`), `scopes`, `memory_kinds`, `path_prefixes` (string arrays), `entity` (matches `relationship.subject` or `relationship.object` case-insensitively), `relation` (canonical predicate filter), `as_of` (record-time filter `recorded_at <= as_of`), `valid_at` (event/valid-time filter), `include_superseded` (bool, default `false`), `tenant_id`, `workspace_id`, `user_id`, `actor_user_id`, `actor_role` | `POST /v1/memory/search` |
+| `memory_read` | `tier` (enum `preferences`\|`stm`; `semantic` uses `memory_search`) | `key`, `conversation_id`, `exclude_recent_turns` (int ≥ 0), `include_superseded` (bool), `as_of`, `valid_at`, `user_id`, `limit` (int), `top_k` (int), `tenant_id`, `workspace_id`, `actor_user_id`, `actor_role` | `POST /v1/memory/read` |
 | `memory_get` | `path` | `start_line` (int), `max_lines` (int), `tenant_id`, `workspace_id`, `user_id`, `actor_user_id`, `actor_role` | `POST /v1/memory/get` |
 | `memory_delete` | — (`[]`) | `path` (may be `""` or omitted when deleting by `entry_id`), `key`, `entry_id`, `tenant_id`, `workspace_id`, `user_id`, `actor_user_id`, `actor_role` | `POST /v1/memory/delete` |
 | `memory_stats` | — (`[]`) | `tenant_id`, `workspace_id`, `actor_user_id`, `actor_role` | `POST /v1/memory/stats` |
@@ -107,9 +116,9 @@ an array in `inputSchema`, and every `memory_*` tool takes optional
 
 ### `context_pack` details
 
-`context_pack` fuses long-term/working agent memory and document corpus evidence without running an LLM on the server:
+`context_pack` fuses long-term agent memory (`preferences`, `semantic`, `stm`) and document corpus evidence without running an LLM on the server:
 
-* **Memory side** (`include_memory=true`): posts one batch `RetrieveRequest` to `{BYRAG_MCP_MEMORY_URL}/v1/memory/retrieve` with header `x-agent-memory-service-key: $BYRAG_MCP_MEMORY_KEY`, envelope `{tenant_id, workspace_id, actor_user_id, actor_role, timeout_ms, queries: [...]}` (`queries` are `preferences` read + `stm` read/search + `wm` search + `semantic` search + `graph` search filtered by `tiers`, capped at 16 lanes). `byrag-mem` executes each lane via `/read` or `/search` (SQLite FTS5 + optional Qdrant vector recall and reranker) — **zero LLM or Decision calls**.
+* **Memory side** (`include_memory=true`): posts one batch `RetrieveRequest` to `{BYRAG_MCP_MEMORY_URL}/v1/memory/retrieve` with header `x-agent-memory-service-key: $BYRAG_MCP_MEMORY_KEY`, envelope `{tenant_id, workspace_id, actor_user_id, actor_role, timeout_ms, queries: [...]}` (`queries` are `preferences` read + `stm` read/search + `semantic` search filtered by `tiers` — at most 3 lanes; `as_of` is placed inside each query item, `exclude_recent_turns` inside the `stm` read item, and `entity`/`relation` inside search items). `byrag-mem` executes each lane via `/read` or `/search` (SQLite FTS5 + optional Qdrant vector recall and reranker) — **zero LLM or Decision calls**.
 * **Document side** (`include_documents=true`): posts `RetrieveRequest` to `{BYRAG_MCP_RAG_URL}/api/retrieve` — exact fields `{"question": <query>, "top_k": min(doc_top_k, 20), "auto_route": <auto_route>}` plus `use_bm25` / `use_graph` / `use_rerank` only when explicitly provided (`/api/retrieve` uses `#[serde(deny_unknown_fields)]`, so `tenant_id` / `query` / `mode` are never sent). Authenticated per the resolved `RagAuth` (config JWT, per-caller Bearer JWT, or `X-Byrag-Tenant-Key` projection headers).
 * **Concurrency**: both futures run inside `tokio::join!`, each wrapped in `tokio::time::timeout` with `timeout_ms`. Two 200ms upstream calls complete in ~200ms, not 400ms.
 * **Non-LLM guarantee**: neither `/api/query` nor `/api/query/stream` is ever requested, and `byrag-mem` retrieval performs no LLM generation. By default `auto_route=false` so even BY_RAG's remote Decision channel router is not invoked.
@@ -118,7 +127,7 @@ an array in `inputSchema`, and every `memory_*` tool takes optional
   * With `BYRAG_MCP_RAG_PROJECTION_KEY` set (config-default mode) or a verified per-request caller (tenant key or Bearer JWT), memory and documents use the **same** tenant/workspace by construction.
 * **Output**:
   * Text block: `<memory_context>` (grouped by tier with `[M#]` citations, score, path) and `<document_context>` (`[D#]` citations with `source`, chunk `id`, score, text), preceded by `DEGRADED` / `Warnings` notes when partial.
-  * `structuredContent`: `{memories: [{lane, tier, score?, text, source?, entry_id?}], documents: [{id?, source, text, score?}], timings_ms: {memory_ms, documents_ms, total_ms}, degraded: bool, warnings: [string], tenant_id, workspace_id}`.
+  * `structuredContent`: `{memories: [{lane, tier, text, score?, summary?, relationship?, source?, entry_id?, occurred_at?, recorded_at?}], documents: [{id?, source, text, score?}], timings_ms: {memory_ms, documents_ms, total_ms}, degraded: bool, warnings: [string], tenant_id, workspace_id}` (`text` uses canonical summary / text / `{key}: {value}`, never raw metadata dumps).
 * **Degradation rules (non-auth outages only) vs. fail-closed auth**:
   * **Fail closed on `401`/`403`**: if either enabled backend (`byrag-mem` `/v1/memory/retrieve` or `byrag-rag` `/api/retrieve`) returns HTTP `401` or `403`, `context_pack` immediately returns `isError: true` with empty `memories: []` and `documents: []` in `structuredContent` and **no** memory/document items in the text block (`degraded: false`, `error_code` = the HTTP status). `401`/`403` indicates a rejected identity/authorization (deactivated user or tenant, invalid key), never a transient backend outage.
   * **`include_documents: false` authorization probe**: when `include_documents=false` under `RagAuth::Projection` (verified `X-Byrag-Tenant-Key` callers, or `BYRAG_MCP_RAG_PROJECTION_KEY` config mode), `context_pack` runs `GET {BYRAG_MCP_RAG_URL}/api/me` concurrently with memory retrieval using the same projection headers. `401`/`403` fails closed with zero memories; `200` returns memories without calling `/api/retrieve`. Non-auth `/api/me` errors/timeouts degrade gracefully (`degraded: true`, warning recorded, memory results still returned). Bearer JWT callers are already verified via `/api/me` on MCP HTTP entry, and `include_documents=true` needs no extra probe because `/api/retrieve` enforces `is_active` itself.
@@ -127,30 +136,29 @@ an array in `inputSchema`, and every `memory_*` tool takes optional
   * Memory `/v1/memory/retrieve` returns per-lane `ok: false` results (e.g. a timed-out lane) → items from successful lanes are still returned, `degraded: true`, lane failures recorded in `warnings`.
   * **Both** requested backends fail with non-auth errors → `isError: true` with an explicit `context_pack failed` message and `structuredContent.warnings`.
 
-### Graph: two different things
+### Agent memory relationships vs. the document knowledge graph
 
-* **Memory `graph` tier = relation triple text memory.** `/v1/memory/*`
-  `graph` entries are relation triples (`subject -[relation]-> obj`) stored
-  under `graph/relations/` and retrieved by the same lexical + vector search as
-  every other memory tier. There is no traversal and no graph database behind
-  the memory path. The wire names `tier=graph`, `memory_kind=kg_relation`, the
-  `graph/relations/` path prefix and the AMF stats key `knowledge_graph` are
-  frozen for compatibility.
 * **Document knowledge graph = Neo4j, in `byrag-rag-server` only.** The
   `graph_search` / `graph_neighbors` / `graph_path` tools (via
   `BYRAG_MCP_RAG_URL`) and `rag_query`'s `use_graph` hit the BY_RAG document
   knowledge graph (`byrag-rag-server` `/graph/*`). That graph is scoped by
   tenant only (derived from the Bearer JWT), has no workspace or user fields,
-  and is not mapped to or merged with memory entries (memory is
-  tenant + workspace + owner).
+  and is **not** touched by the 3-tier memory simplification.
+* **Entity relationships in memory live in a field, not a memory tier.** The old
+  text-triple `graph` memory tier is removed (`422`). To attach an entity
+  relationship to a memory, pass `relationship: {"subject": "...", "relation":
+  "...", "object": "..."}` (or `null`) inside `semantic`/`stm` `data`. `byrag-mem`
+  canonicalizes the `relation` predicate (`"depends on"` → `"depends_on"`,
+  `"托管于"` → `"hosted_in"`) and lets you query via `entity` and `relation` on
+  `memory_search` and `context_pack`.
 * The memory path may call the embedding service and the reranker when
   `byrag-mem` runs with a vector backend (`RERANK_BASE_URL`,
   `VECTOR_RERANK_POLICY`); it never calls an LLM.
 
 `memory_context` in the default (non-`CONTEXT_URL`) mode posts the standard
 lanes to `/v1/memory/retrieve`: `preferences` (read, limit 50, `user_id` from the
-argument or actor), `stm` (read, limit 2 — only when `conversation_id` is given),
-`semantic` (search, top_k 5) and `graph` (search, top_k 5 — relation triples).
+argument or actor), `stm` (read, limit 2 — only when `conversation_id` is given)
+and `semantic` (search, top_k 5).
 The envelope's `actor_role` is always `BYRAG_MCP_ACTOR_ROLE` for env-configured calls (`"user"` for verified HTTP callers) — **never** the `actor_role` tool argument; `actor_user_id` is the tool argument only when `BYRAG_MCP_ALLOW_ACTOR_OVERRIDE` allows it, otherwise `BYRAG_MCP_ACTOR_USER_ID`; the filter arguments (`top_k`, `tiers`, `scopes`,
 `memory_kinds`, `path_prefixes`) are ignored in this mode. It renders the
 per-lane results as one text block of at most `max_chars` characters.
@@ -166,12 +174,15 @@ whole `data` as pretty JSON. The result is truncated to `max_chars` characters
 (characters, not bytes) with a `\n…[truncated]` marker.
 
 `memory_write` passes `metadata` through unchanged and sends `key` / `value` /
-`subject` / `relation` / `obj` / `conversation_id` / `task_id` both at the top
-level and inside `metadata` (explicit `metadata` keys win), plus `user_id`, the
-resolved `actor_user_id` and `actor_role`.
-
-`memory_search` also forwards optional `conversation_id` / `task_id` for AMF
-compatibility (servers that do not use them ignore unknown fields).
+`conversation_id` both at the top level and inside `metadata` (explicit
+`metadata` keys win), plus `data`, canonical bitemporal fields, `supersedes`,
+`auto_supersede`, `user_id`, the resolved `actor_user_id` and `actor_role`.
+`memory_write`, `memory_search` and `memory_read` reject `wm`/`graph` tiers with
+an `isError: true` tool result (`Unsupported memory tier ...`); `byrag-mem` also
+enforces HTTP `422` for direct calls. Read/search parameter docs (including
+canonical JSON `data` shapes on `/search` hits and `stm` `/read` items, and
+`exclude_recent_turns` zero-overlap semantics) are in
+[`../../docs/MEMORY_TIERS_AND_SCHEMAS.md`](../../docs/MEMORY_TIERS_AND_SCHEMAS.md).
 
 `memory_delete` always includes `"path"` in the body: a passed `path` (even
 `""`) is sent as is, and an omitted `path` is sent as `""` so `entry_id` or

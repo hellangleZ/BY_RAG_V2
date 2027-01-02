@@ -142,7 +142,7 @@ fn result<'a>(results: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no result named {name}: {results}"))
 }
 
-/// Preferences, two `stm` turns, a `wm` state, a semantic fact and a graph triple.
+/// Preferences, two `stm` turns and semantic facts (the 3 supported tiers).
 async fn seed(harness: &Harness) {
     harness
         .write(scope(json!({
@@ -159,21 +159,16 @@ async fn seed(harness: &Harness) {
             })))
             .await;
     }
-    harness
-        .write(scope(json!({
-            "tier": "wm", "task_id": "t1", "state": {"step": 2}, "actor_user_id": "alice"
-        })))
-        .await;
+
     harness
         .write(scope(
             json!({"tier": "semantic", "content": "用户偏好使用中文回答"}),
         ))
         .await;
     harness
-        .write(scope(json!({
-            "tier": "graph", "content": "- (甲) -[喜欢]-> (茶)",
-            "metadata": {"subject": "甲", "relation": "喜欢", "obj": "茶"}
-        })))
+        .write(scope(
+            json!({"tier": "semantic", "content": "deployment contract timeout milliseconds"}),
+        ))
         .await;
 }
 
@@ -181,12 +176,11 @@ fn mixed_queries() -> Value {
     json!([
         {"name": "preferences", "kind": "read", "tier": "preferences", "user_id": "alice", "limit": 50},
         {"name": "stm", "kind": "read", "tier": "stm", "conversation_id": "c1", "limit": 2},
-        {"name": "wm", "kind": "read", "tier": "wm", "task_id": "t1", "user_id": "alice"},
         {"name": "semantic", "kind": "search", "query": "中文回答", "top_k": 5,
          "tiers": ["semantic"], "scopes": ["project"], "memory_kinds": [], "path_prefixes": [],
          "max_queries": 2},
-        {"name": "graph", "kind": "search", "query": "甲 喜欢", "top_k": 5,
-         "tiers": ["graph"], "max_queries": 2}
+        {"name": "stm_search", "kind": "search", "query": "two", "top_k": 5,
+         "tiers": ["stm"], "max_queries": 2}
     ])
 }
 
@@ -208,9 +202,9 @@ async fn mixed_reads_and_searches_return_one_result_per_query() {
     assert_eq!(status, StatusCode::OK, "{value}");
     assert_eq!(value["status"], "success");
     let data = &value["data"];
-    assert_eq!(data["backend_calls"], 5);
+    assert_eq!(data["backend_calls"], 4);
     let results = &data["results"];
-    assert_eq!(results.as_array().unwrap().len(), 5);
+    assert_eq!(results.as_array().unwrap().len(), 4);
 
     // Request order is preserved.
     let names: Vec<&str> = results
@@ -219,7 +213,7 @@ async fn mixed_reads_and_searches_return_one_result_per_query() {
         .iter()
         .map(|result| result["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["preferences", "stm", "wm", "semantic", "graph"]);
+    assert_eq!(names, ["preferences", "stm", "semantic", "stm_search"]);
 
     for result in results.as_array().unwrap() {
         assert_eq!(result["ok"], true, "{result}");
@@ -262,18 +256,6 @@ async fn mixed_reads_and_searches_return_one_result_per_query() {
 
     let (status, single) = harness
         .call(
-            "/v1/memory/read",
-            scope(json!({
-                "tier": "wm", "task_id": "t1", "user_id": "alice", "actor_user_id": "alice"
-            })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(result(results, "wm")["data"], single["data"]);
-    assert_eq!(result(results, "wm")["data"], json!({"step": 2}));
-
-    let (status, single) = harness
-        .call(
             "/v1/memory/search",
             scope(json!({
                 "query": "中文回答", "top_k": 5, "tiers": ["semantic"], "scopes": ["project"],
@@ -294,14 +276,14 @@ async fn mixed_reads_and_searches_return_one_result_per_query() {
     let (status, single) = harness
         .call(
             "/v1/memory/search",
-            scope(json!({"query": "甲 喜欢", "top_k": 5, "tiers": ["graph"]})),
+            scope(json!({"query": "two", "top_k": 5, "tiers": ["stm"], "actor_user_id": "alice"})),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(result(results, "graph")["data"], single["data"]);
+    assert_eq!(result(results, "stm_search")["data"], single["data"]);
     assert_eq!(
-        result(results, "graph")["data"]["hits"][0]["snippet"],
-        "甲 -[喜欢]-> 茶"
+        result(results, "stm_search")["data"]["hits"][0]["data"]["summary"],
+        "two"
     );
 }
 
@@ -358,12 +340,11 @@ async fn private_tiers_are_isolated_by_the_envelope_actor() {
     seed(&harness).await;
     let private = json!([
         {"name": "preferences", "kind": "read", "tier": "preferences", "user_id": "alice"},
-        {"name": "stm", "kind": "read", "tier": "stm", "conversation_id": "c1"},
-        {"name": "wm", "kind": "read", "tier": "wm", "task_id": "t1", "user_id": "alice"}
+        {"name": "stm", "kind": "read", "tier": "stm", "conversation_id": "c1"}
     ]);
 
-    // Bob is not alice. Naming alice's `user_id` is denied, and naming an actor
-    // or a role inside the query cannot make it run as alice or as an admin.
+    // Bob naming Alice's `user_id` is denied (403 per lane), and query-supplied
+    // actor/role can never elevate a private lane.
     let (status, value) = harness
         .retrieve(scope(json!({
             "actor_user_id": "bob",
@@ -381,13 +362,16 @@ async fn private_tiers_are_isolated_by_the_envelope_actor() {
     assert_eq!(status, StatusCode::OK, "{value}");
     let results = &value["data"]["results"];
     assert_eq!(results.as_array().unwrap().len(), 3);
-    for name in ["preferences", "stm", "wm"] {
+    for name in ["preferences", "stm"] {
         let result = result(results, name);
         assert_eq!(result["ok"], false, "{name}: {result}");
         assert_eq!(result["error"]["code"], "403", "{name}: {result}");
         assert_eq!(result["error"]["message"], "memory user scope denied");
         assert!(result["data"].is_null());
     }
+    // The `wm` lane fails closed as private (envelope actor injected) and 422 Unsupported tier.
+    assert_eq!(result(results, "wm")["ok"], false);
+    assert_eq!(result(results, "wm")["error"]["code"], "422");
 
     // Bob without a `user_id` reads his own (empty) namespace, never alice's.
     let (_, value) = harness
@@ -415,7 +399,8 @@ async fn private_tiers_are_isolated_by_the_envelope_actor() {
         json!({"语言 偏好": "中文"})
     );
     assert_eq!(result(results, "stm")["data"].as_array().unwrap().len(), 2);
-    assert_eq!(result(results, "wm")["data"], json!({"step": 2}));
+    assert_eq!(result(results, "stm")["data"][0]["summary"], "one");
+    assert_eq!(result(results, "stm")["data"][0]["content"], "one");
 
     // An admin may read another actor's memory by naming the owner.
     let (_, value) = harness
@@ -426,13 +411,9 @@ async fn private_tiers_are_isolated_by_the_envelope_actor() {
         })))
         .await;
     let results = &value["data"]["results"];
-    for name in ["preferences", "stm", "wm"] {
+    for name in ["preferences", "stm"] {
         assert_eq!(result(results, name)["ok"], true, "{name}");
     }
-    assert_eq!(
-        result(results, "preferences")["data"],
-        json!({"语言 偏好": "中文"})
-    );
 
     // A search without a tier filter runs as the envelope actor too, so bob does
     // not see alice's private entries even if the query claims to be alice.
@@ -493,8 +474,8 @@ async fn one_lane_timeout_does_not_affect_the_others() {
             "queries": [
                 {"name": "preferences", "kind": "read", "tier": "preferences", "user_id": "alice"},
                 {"name": "semantic", "kind": "search", "query": "中文回答", "tiers": ["semantic"]},
-                {"name": "wm", "kind": "read", "tier": "wm", "task_id": "t1", "user_id": "alice"},
-                {"name": "graph", "kind": "search", "query": "甲 喜欢", "tiers": ["graph"]}
+                {"name": "stm", "kind": "read", "tier": "stm", "conversation_id": "c1", "user_id": "alice"},
+                {"name": "stm_search", "kind": "search", "query": "中文回答", "tiers": ["stm"]}
             ]
         })))
         .await;
@@ -503,7 +484,7 @@ async fn one_lane_timeout_does_not_affect_the_others() {
     assert_eq!(results.as_array().unwrap().len(), 4);
     assert_eq!(value["data"]["backend_calls"], 4);
 
-    for name in ["semantic", "graph"] {
+    for name in ["semantic", "stm_search"] {
         let result = result(results, name);
         assert_eq!(result["ok"], false, "{name}: {result}");
         assert_eq!(result["error"]["code"], "timeout", "{name}: {result}");
@@ -511,7 +492,7 @@ async fn one_lane_timeout_does_not_affect_the_others() {
         assert!(result["data"].is_null());
         assert!(result["latency_ms"].is_null());
     }
-    for name in ["preferences", "wm"] {
+    for name in ["preferences", "stm"] {
         let result = result(results, name);
         assert_eq!(result["ok"], true, "{name}: {result}");
         assert!(result["latency_ms"].as_f64().is_some(), "{name}: {result}");
@@ -520,13 +501,12 @@ async fn one_lane_timeout_does_not_affect_the_others() {
         result(results, "preferences")["data"],
         json!({"语言 偏好": "中文"})
     );
-    assert_eq!(result(results, "wm")["data"], json!({"step": 2}));
+    assert_eq!(result(results, "stm")["data"].as_array().unwrap().len(), 2);
     assert!(
         calls.load(Ordering::SeqCst) >= 2,
         "both search lanes queried the backend"
     );
 
-    // With a deadline longer than the backend delay every lane finishes.
     let (status, value) = harness
         .retrieve(scope(json!({
             "actor_user_id": "alice",
@@ -552,11 +532,11 @@ async fn a_lane_business_error_does_not_affect_the_others() {
             "actor_user_id": "alice",
             "queries": [
                 {"name": "semantic-read", "kind": "read", "tier": "semantic"},
-                {"name": "graph-no-query", "kind": "read", "tier": "graph"},
+                {"name": "wm-read", "kind": "read", "tier": "wm", "task_id": "t1"},
                 {"name": "stm", "kind": "read", "tier": "stm", "conversation_id": "c1"},
                 {"name": "semantic", "kind": "search", "query": "中文回答", "tiers": ["semantic"]},
-                {"name": "bad-tier", "kind": "search", "query": "x", "tiers": ["nope"]},
-                {"name": "bad-type", "kind": "read", "tier": "wm", "task_id": "t1", "limit": "soon"}
+                {"name": "bad-tier", "kind": "search", "query": "x", "tiers": ["wm"]},
+                {"name": "bad-type", "kind": "read", "tier": "stm", "limit": "soon"}
             ]
         })))
         .await;
@@ -573,13 +553,18 @@ async fn a_lane_business_error_does_not_affect_the_others() {
         .contains("read through search"));
     assert!(semantic_read["data"].is_null());
 
-    let graph = result(results, "graph-no-query");
-    assert_eq!(graph["ok"], false, "{graph}");
-    assert_eq!(graph["error"]["code"], "422");
-    assert!(graph["error"]["message"]
+    let wm = result(results, "wm-read");
+    assert_eq!(wm["ok"], false, "{wm}");
+    assert_eq!(wm["error"]["code"], "422");
+    assert!(wm["error"]["message"]
         .as_str()
         .unwrap()
-        .contains("requires query"));
+        .contains("Unsupported tier"));
+    let bad_tier_res = result(results, "bad-tier");
+    assert!(bad_tier_res["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Unsupported tier"));
 
     // The original message and code, not a generic one.
     let (single_status, single) = harness

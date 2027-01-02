@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 
 use crate::error::VectorError;
-use crate::types::{VectorHit, VectorQuery, PRIVATE_TIERS, SHARED_TIERS};
+use crate::types::{VectorHit, VectorQuery, ALLOWED_RECALL_TIERS, PRIVATE_TIERS, SHARED_TIERS};
 
 /// `{"key": <key>, "match": {"value": <value>}}`
 pub(crate) fn match_value(key: &str, value: &str) -> Value {
@@ -117,12 +117,20 @@ pub(crate) fn search_filter(query: &VectorQuery) -> Value {
     ];
     if let Some(clause) = visibility_clause(query) {
         must.push(clause);
+    } else {
+        // Privileged callers skip the visibility clause; still pin `tier` to the
+        // supported allowlist so legacy `wm`/`graph` Qdrant points never recall.
+        must.push(match_any("tier", &tier_allowlist(query)));
     }
     for (key, values) in [
         ("tier", &query.tiers),
         ("scope", &query.scopes),
         ("memory_kind", &query.memory_kinds),
     ] {
+        if key == "tier" && query.actor_is_privileged() {
+            // Already constrained by `tier_allowlist` above; avoid duplicate key.
+            continue;
+        }
         let values = cleaned(values);
         if !values.is_empty() {
             must.push(match_any(key, &values));
@@ -131,11 +139,32 @@ pub(crate) fn search_filter(query: &VectorQuery) -> Value {
     json!({ "must": must })
 }
 
+/// The allowed Qdrant `tier` values for this query (intersection of caller's
+/// `tiers` filter and [`ALLOWED_RECALL_TIERS`]; falls back to allowlist when the
+/// intersection is empty so nothing matches).
+fn tier_allowlist(query: &VectorQuery) -> Vec<String> {
+    let caller = cleaned(&query.tiers);
+    if caller.is_empty() {
+        return ALLOWED_RECALL_TIERS.iter().map(|s| s.to_string()).collect();
+    }
+    let allowed: Vec<String> = caller
+        .into_iter()
+        .filter(|t| ALLOWED_RECALL_TIERS.contains(&t.as_str()))
+        .collect();
+    if allowed.is_empty() {
+        vec!["__no_matching_tier__".to_string()]
+    } else {
+        allowed
+    }
+}
+
 /// The actor-visibility clause, or `None` when the actor sees everything.
 fn visibility_clause(query: &VectorQuery) -> Option<Value> {
     if query.actor_is_privileged() {
         return None;
     }
+    // Non-privileged actors see ONLY `semantic` (shared) or their own
+    // `preferences`/`stm` entries; legacy `wm`/`graph` points can never match.
     let mut should = vec![match_any("tier", &shared_tiers())];
     if let Some(actor) = query
         .actor_user_id
@@ -215,6 +244,9 @@ pub(crate) fn is_visible(
         return false;
     }
     if payload_workspace_id.is_some_and(|workspace| workspace != query.workspace_id) {
+        return false;
+    }
+    if !ALLOWED_RECALL_TIERS.contains(&hit.tier.as_str()) {
         return false;
     }
     if query.actor_is_privileged() {
@@ -340,9 +372,9 @@ mod tests {
         assert_eq!(
             must[2],
             json!({"should": [
-                {"key": "tier", "match": {"any": ["semantic", "graph"]}},
+                {"key": "tier", "match": {"any": ["semantic"]}},
                 {"must": [
-                    {"key": "tier", "match": {"any": ["private", "stm", "wm", "preferences"]}},
+                    {"key": "tier", "match": {"any": ["private", "stm", "preferences"]}},
                     {"key": "owner_user_id", "match": {"value": "u1"}},
                 ]},
             ]})
@@ -354,7 +386,7 @@ mod tests {
         let filter = search_filter(&VectorQuery::new("q", "t1", "w1"));
         assert_eq!(
             must(&filter)[2],
-            json!({"should": [{"key": "tier", "match": {"any": ["semantic", "graph"]}}]})
+            json!({"should": [{"key": "tier", "match": {"any": ["semantic"]}}]})
         );
     }
 
@@ -363,7 +395,7 @@ mod tests {
         let query =
             VectorQuery::new("q", "t1", "w1").with_actor(Some("u1".into()), Some("admin".into()));
         let must = must(&search_filter(&query)).clone();
-        assert_eq!(must.len(), 2);
+        assert_eq!(must.len(), 3);
         assert!(must
             .iter()
             .all(|condition| condition.get("should").is_none()));
@@ -425,12 +457,21 @@ mod tests {
             Some("t1"),
             Some("w1")
         ));
-        assert!(is_visible(
-            &hit("graph", ""),
-            &member,
-            Some("t1"),
-            Some("w1")
-        ));
+        // Legacy `wm`/`graph` tiers are never visible, even to owners or admins.
+        for legacy in ["graph", "wm"] {
+            assert!(!is_visible(
+                &hit(legacy, "u1"),
+                &member,
+                Some("t1"),
+                Some("w1")
+            ));
+            assert!(!is_visible(
+                &hit(legacy, ""),
+                &member,
+                Some("t1"),
+                Some("w1")
+            ));
+        }
         assert!(is_visible(
             &hit("private", "u1"),
             &member,
@@ -495,7 +536,7 @@ mod tests {
             ..VectorHit::default()
         };
         let member = VectorQuery::new("q", "t1", "w1").with_actor(Some("u1".into()), None);
-        for tier in ["stm", "wm", "preferences"] {
+        for tier in ["stm", "preferences"] {
             assert!(
                 is_visible(&hit(tier, "u1"), &member, Some("t1"), Some("w1")),
                 "{tier}"
@@ -512,6 +553,23 @@ mod tests {
         let anonymous = VectorQuery::new("q", "t1", "w1");
         assert!(!is_visible(&hit("stm", "u1"), &anonymous, None, None));
         let admin = VectorQuery::new("q", "t1", "w1").with_actor(None, Some("admin".into()));
-        assert!(is_visible(&hit("wm", "u2"), &admin, Some("t1"), Some("w1")));
+        assert!(is_visible(
+            &hit("stm", "u2"),
+            &admin,
+            Some("t1"),
+            Some("w1")
+        ));
+        assert!(!is_visible(
+            &hit("wm", "u2"),
+            &admin,
+            Some("t1"),
+            Some("w1")
+        ));
+        assert!(!is_visible(
+            &hit("graph", "u2"),
+            &admin,
+            Some("t1"),
+            Some("w1")
+        ));
     }
 }

@@ -7,7 +7,6 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
-
 /// Metadata object (`{string: any}`).
 pub type Metadata = Map<String, Value>;
 
@@ -26,11 +25,30 @@ pub fn fold_write_metadata(request: &WriteRequest) -> Metadata {
     };
     insert("key", request.key.clone().map(Value::String));
     insert("value", request.value.clone());
-    insert("subject", request.subject.clone().map(Value::String));
-    insert("relation", request.relation.clone().map(Value::String));
-    insert("obj", request.obj.clone().map(Value::String));
-    insert("state", request.state.clone());
+    insert("task_id", request.task_id.clone().map(Value::String));
     insert("ttl_s", request.ttl_s.map(Value::from));
+    insert("supersedes", request.supersedes.clone());
+    if let Some(data) = &request.data {
+        if let Some(obj) = data.as_object() {
+            for (key, value) in obj {
+                metadata.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+    }
+    for (key, value) in [
+        ("occurred_at", &request.occurred_at),
+        ("occurred_from", &request.occurred_from),
+        ("occurred_to", &request.occurred_to),
+        ("valid_from", &request.valid_from),
+        ("valid_until", &request.valid_until),
+        ("expires_at", &request.expires_at),
+    ] {
+        if let Some(value) = value {
+            metadata
+                .entry(key.to_string())
+                .or_insert_with(|| value.clone());
+        }
+    }
     metadata
 }
 
@@ -56,7 +74,7 @@ pub struct WriteRequest {
     pub tenant_id: String,
     /// Workspace inside the tenant.
     pub workspace_id: String,
-    /// One of `preferences|stm|wm|semantic|graph`.
+    /// One of `preferences|semantic|stm` (`wm`/`graph` return 422).
     pub tier: String,
     /// `user|project|workspace`; defaults to `project`.
     #[serde(default)]
@@ -73,7 +91,8 @@ pub struct WriteRequest {
     /// Required for `stm` (body or `metadata.conversation_id`).
     #[serde(default)]
     pub conversation_id: Option<String>,
-    /// Required for `wm` (body or `metadata.task_id`).
+    /// Legacy `wm` task id, kept for deserialization compatibility only
+    /// (never routes to `wm`; folded into informational metadata).
     #[serde(default)]
     pub task_id: Option<String>,
     /// Caller identity; required for private tiers.
@@ -92,18 +111,34 @@ pub struct WriteRequest {
     /// Preference value fallback when `metadata.value` is absent (`preferences`).
     #[serde(default)]
     pub value: Option<Value>,
-    /// Graph triple fallback when `metadata.subject` is absent (`graph`).
+    /// Canonical structured payload for the tier (alias: `json`).
+    #[serde(default, alias = "json")]
+    pub data: Option<Value>,
+    /// Event time (semantic / stm), ISO 8601 or unix epoch seconds.
     #[serde(default)]
-    pub subject: Option<String>,
-    /// Graph triple fallback when `metadata.relation` is absent (`graph`).
+    pub occurred_at: Option<Value>,
+    /// Event span start (stm).
     #[serde(default)]
-    pub relation: Option<String>,
-    /// Graph triple fallback when `metadata.obj` is absent (`graph`).
+    pub occurred_from: Option<Value>,
+    /// Event span end (stm).
     #[serde(default)]
-    pub obj: Option<String>,
-    /// Working-state fallback when `metadata.state` and `content` are absent (`wm`).
+    pub occurred_to: Option<Value>,
+    /// Validity window start (preferences / semantic).
     #[serde(default)]
-    pub state: Option<Value>,
+    pub valid_from: Option<Value>,
+    /// Validity window end (preferences / semantic).
+    #[serde(default)]
+    pub valid_until: Option<Value>,
+    /// Explicit expiry timestamp; takes precedence over `ttl_s`.
+    #[serde(default)]
+    pub expires_at: Option<Value>,
+    /// Entry ids this memory explicitly supersedes (array of strings).
+    #[serde(default)]
+    pub supersedes: Option<Value>,
+    /// When true on `semantic` with a single-valued `relationship`, older active
+    /// facts with the same subject + relation and different object are superseded.
+    #[serde(default)]
+    pub auto_supersede: bool,
     /// Lifetime in seconds; stored as `metadata.expires_at_s = created_at + ttl_s`.
     #[serde(default, deserialize_with = "lenient_i64")]
     pub ttl_s: Option<i64>,
@@ -300,12 +335,13 @@ pub struct SearchRequest {
     pub tenant_id: String,
     /// Workspace inside the tenant.
     pub workspace_id: String,
-    /// Free-text query (Chinese and English supported).
+    /// Free-text query (Chinese and English supported). Required key; may be ""
+    /// when filtering purely by `entity` and/or `relation`.
     pub query: String,
     /// Maximum hits; defaults to 5 and is clamped to `1..=100`.
     #[serde(default, deserialize_with = "lenient_i64")]
     pub top_k: Option<i64>,
-    /// Restrict to these tiers.
+    /// Restrict to these tiers (`preferences`, `semantic`, `stm`).
     #[serde(default)]
     pub tiers: Option<Vec<String>>,
     /// Restrict to these scopes.
@@ -317,6 +353,24 @@ pub struct SearchRequest {
     /// Restrict to entries whose workspace-relative path starts with one of these prefixes.
     #[serde(default)]
     pub path_prefixes: Option<Vec<String>>,
+    /// Include superseded entries (default false).
+    #[serde(default)]
+    pub include_superseded: bool,
+    /// Optional routing hint (`wm`/`graph` targets are rejected with 422).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Filter hits whose `relationship.subject` or `relationship.object` matches (case-insensitive).
+    #[serde(default)]
+    pub entity: Option<String>,
+    /// Filter hits whose canonical `relationship.relation` matches.
+    #[serde(default)]
+    pub relation: Option<String>,
+    /// Record-time filter: keep entries with `recorded_at <= as_of` (ISO 8601 or epoch seconds).
+    #[serde(default)]
+    pub as_of: Option<Value>,
+    /// Event/valid-time filter: entries true/occurred at `valid_at`.
+    #[serde(default)]
+    pub valid_at: Option<Value>,
     /// Caller identity.
     #[serde(default)]
     pub actor_user_id: Option<String>,
@@ -332,12 +386,12 @@ pub struct ReadRequest {
     pub tenant_id: String,
     /// Workspace inside the tenant.
     pub workspace_id: String,
-    /// One of `preferences|stm|wm|semantic|graph`.
+    /// One of `preferences|stm` (`semantic` is read via search; `wm`/`graph` return 422).
     pub tier: String,
     /// Conversation id (`stm`).
     #[serde(default)]
     pub conversation_id: Option<String>,
-    /// Task id (`wm`).
+    /// Legacy `wm` task id, accepted for deserialization compatibility only.
     #[serde(default)]
     pub task_id: Option<String>,
     /// Owner to read on behalf of; defaults to the actor for non-privileged callers.
@@ -346,18 +400,33 @@ pub struct ReadRequest {
     /// Preference key (`preferences`).
     #[serde(default)]
     pub key: Option<String>,
-    /// Query text (`graph`).
+    /// Legacy read query (ignored by remaining tiers).
     #[serde(default)]
     pub query: Option<String>,
+    /// Optional routing hint (`wm`/`graph` targets are rejected with 422).
+    #[serde(default)]
+    pub target: Option<String>,
     /// Item cap (`stm`: default 15; `preferences`: default 50).
     #[serde(default, deserialize_with = "lenient_i64")]
     pub limit: Option<i64>,
-    /// Alternative cap for `stm` / `graph`.
+    /// Alternative cap for `stm`.
     #[serde(default, deserialize_with = "lenient_i64")]
     pub top_k: Option<i64>,
-    /// Scope filter forwarded by the `graph` branch.
+    /// Scope filter.
     #[serde(default)]
     pub scopes: Option<Vec<String>>,
+    /// Skip items overlapping the last N turns (`stm`; alias `skip_recent`).
+    #[serde(default, alias = "skip_recent", deserialize_with = "lenient_i64")]
+    pub exclude_recent_turns: Option<i64>,
+    /// Include superseded or expired entries (`stm`/`preferences` read).
+    #[serde(default)]
+    pub include_superseded: bool,
+    /// Record-time filter: keep entries with `recorded_at <= as_of` (ISO 8601 or epoch seconds).
+    #[serde(default)]
+    pub as_of: Option<Value>,
+    /// Event/valid-time filter: event start and valid window at or before `valid_at`.
+    #[serde(default)]
+    pub valid_at: Option<Value>,
     /// Caller identity.
     #[serde(default)]
     pub actor_user_id: Option<String>,
@@ -507,21 +576,26 @@ mod tests {
     #[test]
     fn write_request_accepts_the_amf_extension_fields() {
         let req: WriteRequest = serde_json::from_value(json!({
-            "tenant_id": "t", "workspace_id": "w", "tier": "wm",
+            "tenant_id": "t", "workspace_id": "w", "tier": "preferences",
             "user_id": "alice", "key": "k", "value": {"a": 1},
-            "subject": "s", "relation": "r", "obj": "o",
-            "state": {"step": 2}, "ttl_s": 60, "actor_role": "user"
+            "data": {"key": "k", "value": 2}, "occurred_at": "2027-01-01T00:00:00Z",
+            "ttl_s": 60, "actor_role": "user", "task_id": "legacy-task"
         }))
         .unwrap();
         assert_eq!(req.user_id.as_deref(), Some("alice"));
         assert_eq!(req.key.as_deref(), Some("k"));
         assert_eq!(req.value, Some(json!({"a": 1})));
-        assert_eq!(req.subject.as_deref(), Some("s"));
-        assert_eq!(req.relation.as_deref(), Some("r"));
-        assert_eq!(req.obj.as_deref(), Some("o"));
-        assert_eq!(req.state, Some(json!({"step": 2})));
+        assert_eq!(req.data, Some(json!({"key": "k", "value": 2})));
+        assert_eq!(req.occurred_at, Some(json!("2027-01-01T00:00:00Z")));
         assert_eq!(req.ttl_s, Some(60));
+        assert_eq!(req.task_id.as_deref(), Some("legacy-task"));
         assert_eq!(req.actor_user_id, None);
+        let via_alias: WriteRequest = serde_json::from_value(json!({
+            "tenant_id": "t", "workspace_id": "w", "tier": "semantic",
+            "json": {"text": "hi"}
+        }))
+        .unwrap();
+        assert_eq!(via_alias.data, Some(json!({"text": "hi"})));
     }
 
     #[test]
@@ -533,10 +607,14 @@ mod tests {
         assert_eq!(req.user_id, None);
         assert_eq!(req.key, None);
         assert_eq!(req.value, None);
-        assert_eq!(req.subject, None);
-        assert_eq!(req.relation, None);
-        assert_eq!(req.obj, None);
-        assert_eq!(req.state, None);
+        assert_eq!(req.data, None);
+        assert_eq!(req.occurred_at, None);
+        assert_eq!(req.occurred_from, None);
+        assert_eq!(req.occurred_to, None);
+        assert_eq!(req.valid_from, None);
+        assert_eq!(req.valid_until, None);
+        assert_eq!(req.expires_at, None);
+        assert_eq!(req.supersedes, None);
         assert_eq!(req.ttl_s, None);
     }
 
@@ -544,7 +622,7 @@ mod tests {
     fn write_ttl_accepts_number_string_and_null() {
         let with = |ttl: Value| {
             serde_json::from_value::<WriteRequest>(json!({
-                "tenant_id": "t", "workspace_id": "w", "tier": "wm", "ttl_s": ttl
+                "tenant_id": "t", "workspace_id": "w", "tier": "stm", "ttl_s": ttl
             }))
             .unwrap()
             .ttl_s
@@ -553,7 +631,7 @@ mod tests {
         assert_eq!(with(json!("30")), Some(30));
         assert_eq!(with(json!(null)), None);
         assert!(serde_json::from_value::<WriteRequest>(json!({
-            "tenant_id": "t", "workspace_id": "w", "tier": "wm", "ttl_s": [1]
+            "tenant_id": "t", "workspace_id": "w", "tier": "stm", "ttl_s": [1]
         }))
         .is_err());
     }

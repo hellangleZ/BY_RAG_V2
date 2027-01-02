@@ -384,6 +384,10 @@ async fn input_validation_rejects_bad_queries_unknown_fields_and_clamps_bounds()
         json!({"query": "q", "actor_user_id": "victim"}),
         json!({"query": "q", "top_k": "8"}),
         json!({"query": "q", "tiers": ["bogus"]}),
+        json!({"query": "q", "tiers": ["wm"]}),
+        json!({"query": "q", "tiers": ["graph"]}),
+        json!({"query": "q", "tiers": ["semantic", "wm"]}),
+        json!({"query": "q", "as_of": "not-an-iso-time"}),
         json!({"query": "x".repeat(4001)}),
     ] {
         let before = memory.count() + rag.count();
@@ -439,13 +443,13 @@ async fn input_validation_rejects_bad_queries_unknown_fields_and_clamps_bounds()
     let mem_low = memory.recorded().last().unwrap().clone();
     assert_eq!(mem_low.body["timeout_ms"], json!(50));
 
-    // Unsupported tiers are filtered when provided.
+    // Subset selection among supported 3 tiers works.
     stdio_request(
         &server,
         call(
             23,
             "context_pack",
-            json!({"query": "tiers", "tiers": ["semantic", "graph"]}),
+            json!({"query": "tiers", "tiers": ["semantic", "stm"]}),
         ),
     )
     .await;
@@ -456,7 +460,7 @@ async fn input_validation_rejects_bad_queries_unknown_fields_and_clamps_bounds()
         .iter()
         .map(|lane| lane["name"].as_str().unwrap())
         .collect();
-    assert_eq!(lane_names, vec!["semantic", "graph"]);
+    assert_eq!(lane_names, vec!["stm", "semantic"]);
 }
 
 #[tokio::test]
@@ -1237,4 +1241,112 @@ async fn header_free_http_requests_preserve_transport_parity() {
     );
     // Give reqwest test something non-flaky for timeout test.
     let _ = Duration::from_millis(1);
+}
+
+#[tokio::test]
+async fn context_pack_three_tiers_only_and_document_graph_tools_intact() {
+    let (memory, rag, server) = default_harness().await;
+    let _ = &server;
+
+    // tools/list: context_pack tiers enum is exactly the 3 memory tiers and
+    // document graph tools remain present and unchanged.
+    let listed = stdio_request(&server, rpc(1, "tools/list", json!({}))).await;
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let pack = tools.iter().find(|t| t["name"] == "context_pack").unwrap();
+    assert_eq!(
+        pack["inputSchema"]["properties"]["tiers"]["items"]["enum"],
+        json!(["preferences", "semantic", "stm"])
+    );
+    for name in ["graph_search", "graph_neighbors", "graph_path"] {
+        assert!(
+            tools.iter().any(|t| t["name"] == name),
+            "{name} must remain in tools/list"
+        );
+    }
+
+    // Default tiers: only preferences / stm / semantic lanes sent to retrieve;
+    // zero wm or graph memory lanes.
+    let response = stdio_request(
+        &server,
+        call(
+            2,
+            "context_pack",
+            json!({"query": "gRPC timeout", "as_of": "2027-01-02T10:00:00Z"}),
+        ),
+    )
+    .await;
+    assert!(!is_error(&response), "{}", text_of(&response));
+    let mem_req = memory.recorded().last().unwrap().clone();
+    let queries = mem_req.body["queries"].as_array().unwrap();
+    assert_eq!(queries.len(), 3);
+    for q in queries {
+        let name = q["name"].as_str().unwrap();
+        assert!(
+            ["preferences", "stm", "semantic"].contains(&name),
+            "unexpected lane {name}"
+        );
+        assert_eq!(q["as_of"], json!("2027-01-02T10:00:00Z"));
+    }
+    // retrieve envelope never carries `as_of` (only inside queries[]).
+    assert!(mem_req.body.get("as_of").is_none());
+
+    // exclude_recent_turns reaches the STM read lane when conversation_id is set.
+    let _ = stdio_request(
+        &server,
+        call(3, "context_pack", json!({"query": "q", "conversation_id": "c1", "exclude_recent_turns": 4, "entity": "billing-service"})),
+    )
+    .await;
+    let mem_req2 = memory.recorded().last().unwrap().clone();
+    let qs = mem_req2.body["queries"].as_array().unwrap();
+    let stm_lane = qs.iter().find(|q| q["name"] == "stm").unwrap();
+    assert_eq!(stm_lane["exclude_recent_turns"], json!(4));
+    let sem_lane = qs.iter().find(|q| q["name"] == "semantic").unwrap();
+    assert_eq!(sem_lane["entity"], json!("billing-service"));
+
+    // context_pack with tiers: ["wm"] or ["graph"] over stdio is rejected (-32602)
+    // and makes ZERO upstream calls.
+    for bad_tier in ["wm", "graph"] {
+        let before = (memory.count(), rag.count());
+        let res = stdio_request(
+            &server,
+            call(
+                4,
+                "context_pack",
+                json!({"query": "q", "tiers": [bad_tier]}),
+            ),
+        )
+        .await;
+        assert_eq!(res["error"]["code"], json!(-32602), "{bad_tier}: {res}");
+        assert!(res["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Unsupported memory tier"));
+        assert_eq!(
+            (memory.count(), rag.count()),
+            before,
+            "zero upstream calls on wm/graph tiers"
+        );
+    }
+
+    // Document graph tools (Neo4j in byrag-rag) still work and are completely untouched.
+    // Start a mock with /graph/search registered.
+    let rag2 = Mock::start(&[(
+        "GET /graph/search",
+        Reply::ok(json!({"entities": [{"name": "AuthService"}], "relations": []})),
+    )])
+    .await;
+    let server2 = common::server(config(&memory, &rag2));
+    let graph_res = stdio_request(
+        &server2,
+        call(5, "graph_search", json!({"query": "AuthService"})),
+    )
+    .await;
+    assert!(!is_error(&graph_res), "graph_search must work: {graph_res}");
+    let doc_hits = rag2.recorded();
+    assert_eq!(doc_hits.len(), 1);
+    assert!(
+        doc_hits[0].path.starts_with("/graph/search"),
+        "calls byrag-rag /graph/search: {}",
+        doc_hits[0].path
+    );
 }

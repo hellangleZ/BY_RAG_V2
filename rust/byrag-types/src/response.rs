@@ -44,6 +44,10 @@ pub struct WriteResponse {
     /// first version of a key or file). Absent from the JSON when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub superseded_entry_ids: Vec<String>,
+    /// Entry ids explicitly or automatically superseded by this write (`metadata.superseded_by`).
+    /// Distinct from `superseded_entry_ids` (which tracks replaced upsert versions).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded: Vec<String>,
 }
 
 /// One search result.
@@ -69,6 +73,9 @@ pub struct SearchHit {
     pub created_at: Option<String>,
     /// Full entry metadata.
     pub metadata: Metadata,
+    /// Canonical tier JSON object (11 keys for `preferences`, 14 for `semantic`/`stm`).
+    #[serde(default)]
+    pub data: Value,
 }
 
 /// `data` of `POST /v1/memory/search`.
@@ -139,9 +146,8 @@ pub struct RebuildResponse {
 /// `data` of `POST /v1/memory/read`. The shape depends on the tier:
 ///
 /// * `preferences` — object `{key: value}`, or a single value when `key` is given
-/// * `stm` — array of items, latest last
-/// * `wm` — stored JSON object, or `null`
-/// * `graph` — [`SearchResponse`]
+/// * `stm` — array of 14-key canonical STM items, oldest last
+/// * `semantic` — `422` (read through search)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ReadData {
@@ -151,8 +157,6 @@ pub enum ReadData {
     Map(serde_json::Map<String, Value>),
     /// `stm` items, latest last.
     List(Vec<Value>),
-    /// `graph` hits.
-    Search(SearchResponse),
 }
 
 /// `data` of `POST /v1/memory/retrieve`.
@@ -275,6 +279,7 @@ mod tests {
             line_start: 3,
             created_at: "2026-01-01T00:00:00+00:00".into(),
             superseded_entry_ids: Vec::new(),
+            superseded: vec!["old-1".to_string()],
         }))
         .unwrap();
         assert_eq!(
@@ -285,7 +290,8 @@ mod tests {
                     "entry_id": "e",
                     "path": "memory/2026-01-01.md",
                     "line_start": 3,
-                    "created_at": "2026-01-01T00:00:00+00:00"
+                    "created_at": "2026-01-01T00:00:00+00:00",
+                    "superseded": ["old-1"]
                 }
             })
         );
@@ -306,6 +312,7 @@ mod tests {
             memory_kind: Some(MemoryKind::SemanticFact),
             created_at: Some("2026-01-01T00:00:00+00:00".into()),
             metadata,
+            data: serde_json::json!({"text": "s"}),
         };
         let value =
             serde_json::to_value(SuccessEnvelope::new(SearchResponse { hits: vec![hit] })).unwrap();
@@ -321,6 +328,7 @@ mod tests {
             "memory_kind",
             "created_at",
             "metadata",
+            "data",
         ] {
             assert!(hit_value.get(key).is_some(), "missing key {key}");
         }
@@ -451,12 +459,12 @@ mod tests {
         );
 
         let failed = RetrieveResult {
-            name: "graph".into(),
+            name: "bad".into(),
             kind: crate::contract::RetrieveKind::Search,
             ok: false,
             data: None,
             error: Some(RetrieveError {
-                message: "graph read requires query".into(),
+                message: "Unsupported tier: wm".into(),
                 code: "422".into(),
             }),
             latency_ms: None,
@@ -464,10 +472,10 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&failed).unwrap(),
             json!({
-                "name": "graph",
+                "name": "bad",
                 "kind": "search",
                 "ok": false,
-                "error": {"message": "graph read requires query", "code": "422"}
+                "error": {"message": "Unsupported tier: wm", "code": "422"}
             })
         );
 

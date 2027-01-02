@@ -5,10 +5,10 @@
 //! | tier          | default `memory_kind` | expected `target` |
 //! |---------------|-----------------------|-------------------|
 //! | `preferences` | `preference`          | `preferences`     |
-//! | `stm`         | `stm_summary`         | `stm`             |
-//! | `wm`          | `working_state`       | `wm`              |
 //! | `semantic`    | `semantic_fact`       | `daily`           |
-//! | `graph`       | `kg_relation`         | `graph`           |
+//! | `stm`         | `stm_summary`         | `stm`             |
+//!
+//! Legacy `wm` and `graph` memory tiers are removed and rejected with `422`.
 
 use std::fmt;
 use std::str::FromStr;
@@ -85,16 +85,10 @@ wire_enum! {
     Tier {
         /// Long-term user preferences (private, upsert by `(actor, key)`).
         Preferences => "preferences",
+        /// Semantic facts (shared workspace facts, append to the daily file).
+        Semantic => "semantic",
         /// Short-term conversation memory (private, append per conversation).
         Stm => "stm",
-        /// Working memory / task state (private, overwrite per task).
-        Wm => "wm",
-        /// Semantic facts (shared, append to the daily file).
-        Semantic => "semantic",
-        /// Relation triples — shared text memory appended to the daily relations
-        /// file (`subject -[relation]-> obj`); lexical/vector recall only, not a
-        /// graph database (no traversal).
-        Graph => "graph",
     }
 }
 
@@ -176,7 +170,8 @@ impl FromStr for Scope {
 
 impl From<&str> for Scope {
     fn from(value: &str) -> Self {
-        Self::parse_label(value).unwrap_or_else(|_| Self(std::borrow::Cow::Owned(value.trim().to_string())))
+        Self::parse_label(value)
+            .unwrap_or_else(|_| Self(std::borrow::Cow::Owned(value.trim().to_string())))
     }
 }
 
@@ -198,31 +193,25 @@ wire_enum! {
     MemoryKind {
         /// `stm` entries.
         StmSummary => "stm_summary",
-        /// `wm` entries.
-        WorkingState => "working_state",
         /// `preferences` entries.
         Preference => "preference",
         /// `semantic` entries.
         SemanticFact => "semantic_fact",
-        /// `graph` entries.
-        KgRelation => "kg_relation",
     }
 }
 
 impl Tier {
     /// `true` for tiers that are only visible to their owner (or an admin/owner actor).
     pub const fn is_private(self) -> bool {
-        matches!(self, Tier::Stm | Tier::Wm | Tier::Preferences)
+        matches!(self, Tier::Stm | Tier::Preferences)
     }
 
     /// The only `memory_kind` value this tier may carry.
     pub const fn memory_kind(self) -> MemoryKind {
         match self {
             Tier::Stm => MemoryKind::StmSummary,
-            Tier::Wm => MemoryKind::WorkingState,
             Tier::Preferences => MemoryKind::Preference,
             Tier::Semantic => MemoryKind::SemanticFact,
-            Tier::Graph => MemoryKind::KgRelation,
         }
     }
 
@@ -230,10 +219,8 @@ impl Tier {
     pub const fn target(self) -> &'static str {
         match self {
             Tier::Stm => "stm",
-            Tier::Wm => "wm",
             Tier::Preferences => "preferences",
             Tier::Semantic => "daily",
-            Tier::Graph => "graph",
         }
     }
 }
@@ -251,9 +238,12 @@ mod tests {
                 format!("\"{}\"", tier.as_str())
             );
         }
+        assert_eq!(Tier::ALL.len(), 3);
         assert_eq!(Tier::Stm.memory_kind(), MemoryKind::StmSummary);
-        assert_eq!(Tier::Graph.memory_kind().as_str(), "kg_relation");
-        assert!(Tier::Wm.is_private());
+        assert_eq!(Tier::Preferences.memory_kind(), MemoryKind::Preference);
+        assert_eq!(Tier::Semantic.memory_kind(), MemoryKind::SemanticFact);
+        assert!(Tier::Preferences.is_private());
+        assert!(Tier::Stm.is_private());
         assert!(!Tier::Semantic.is_private());
     }
 
@@ -262,6 +252,10 @@ mod tests {
         let err = "nope".parse::<Tier>().unwrap_err();
         assert_eq!(err.kind, "Tier");
         assert!(serde_json::from_str::<Tier>("\"nope\"").is_err());
+        assert!("wm".parse::<Tier>().is_err());
+        assert!("graph".parse::<Tier>().is_err());
+        assert!("working_state".parse::<MemoryKind>().is_err());
+        assert!("kg_relation".parse::<MemoryKind>().is_err());
     }
 
     #[test]
@@ -272,11 +266,25 @@ mod tests {
 
     #[test]
     fn scope_accepts_open_labels_like_python_and_normalizes_known_ones() {
-        assert_eq!("conversation".parse::<Scope>().unwrap().as_str(), "conversation");
-        assert_eq!("orchestration".parse::<Scope>().unwrap(), Scope::from("orchestration"));
+        assert_eq!(
+            "conversation".parse::<Scope>().unwrap().as_str(),
+            "conversation"
+        );
+        assert_eq!(
+            "orchestration".parse::<Scope>().unwrap(),
+            Scope::from("orchestration")
+        );
         assert_eq!("USER".parse::<Scope>().unwrap(), Scope::User);
-        assert_eq!(serde_json::to_string(&Scope::from("conversation")).unwrap(), "\"conversation\"");
-        assert_eq!(serde_json::from_str::<Scope>("\"conversation\"").unwrap().as_str(), "conversation");
+        assert_eq!(
+            serde_json::to_string(&Scope::from("conversation")).unwrap(),
+            "\"conversation\""
+        );
+        assert_eq!(
+            serde_json::from_str::<Scope>("\"conversation\"")
+                .unwrap()
+                .as_str(),
+            "conversation"
+        );
         assert!("".parse::<Scope>().is_err());
         assert!("   ".parse::<Scope>().is_err());
         assert!("bad\nlabel".parse::<Scope>().is_err());

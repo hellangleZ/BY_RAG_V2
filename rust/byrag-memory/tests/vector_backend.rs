@@ -543,15 +543,15 @@ fn preference(value: &str, key: &str) -> WriteRequest {
     .expect("preference write")
 }
 
-fn wm(state: Value, metadata_id: Option<&str>) -> WriteRequest {
+fn _stm(content: &str, metadata_id: Option<&str>) -> WriteRequest {
     let mut body = json!({
         "tenant_id": TENANT, "workspace_id": WORKSPACE,
-        "tier": "wm", "actor_user_id": "alice", "task_id": "task-1", "state": state
+        "tier": "stm", "conversation_id": "conv-1", "content": content, "actor_user_id": "alice"
     });
     if let Some(id) = metadata_id {
         body["metadata"] = json!({"id": id});
     }
-    serde_json::from_value(body).expect("wm write")
+    serde_json::from_value(body).expect("stm write")
 }
 
 fn delete_requests(server: &MockServer) -> Vec<Value> {
@@ -602,32 +602,74 @@ async fn preference_overwrite_deletes_the_superseded_vector_point() {
 }
 
 #[tokio::test]
-async fn wm_overwrite_deletes_the_superseded_vector_point() {
+async fn legacy_wm_graph_qdrant_points_never_surface_even_from_sloppy_backend() {
     let server = MockServer::start().await;
-    server.state.honour_deletes(true);
     let dir = tempfile::tempdir().unwrap();
     let service = service(dir.path(), Some(server.backend()));
 
-    let first = service.write(wm(json!({"step": 1}), None)).await.unwrap();
-    let second = service.write(wm(json!({"step": 2}), None)).await.unwrap();
-    assert_ne!(first.entry_id, second.entry_id);
-    assert!(first.superseded_entry_ids.is_empty());
-    assert_eq!(second.superseded_entry_ids, vec![first.entry_id.clone()]);
+    // Real semantic entry (its point gets replaced in Qdrant but mock query ignores filter).
+    let fact = service
+        .write(write("alpha real semantic fact"))
+        .await
+        .unwrap();
 
+    // Simulate legacy pre-existing Qdrant points in the same collection that are
+    // either absent from SQLite or have legacy wm/graph ids in Qdrant only.
+    server.state.points.lock().unwrap().extend([
+        json!({"id": "11111111-1111-5111-8111-111111111111", "payload": {
+            "entry_id": "legacy-wm-qdrant-only", "amf_tenant_id": TENANT, "amf_workspace_id": WORKSPACE,
+            "tier": "wm", "memory_kind": "working_state", "owner_user_id": "alice",
+            "path": "wm/alice/t1.md", "line": 1, "text": "alpha legacy wm secret state"
+        }}),
+        json!({"id": "22222222-2222-5222-8222-222222222222", "payload": {
+            "entry_id": "legacy-graph-qdrant-only", "amf_tenant_id": TENANT, "amf_workspace_id": WORKSPACE,
+            "tier": "graph", "memory_kind": "kg_relation", "owner_user_id": "",
+            "path": "graph/relations/x.md", "line": 1, "text": "alpha legacy graph triple"
+        }}),
+        // Malicious point pretending entry_id of a valid entry but payload tier wm:
+        // service resolves metadata from SQLite (tier=semantic), never trusts payload.
+        json!({"id": "33333333-3333-5333-8333-333333333333", "payload": {
+            "entry_id": fact.entry_id, "amf_tenant_id": TENANT, "amf_workspace_id": WORKSPACE,
+            "tier": "wm", "memory_kind": "working_state", "owner_user_id": "someone-else",
+            "path": "wm/other/t.md", "line": 1, "text": "alpha spoofed tier"
+        }}),
+    ]);
+
+    // Bob (unprivileged, non-owner): never sees legacy wm points; `is_visible` in byrag-vector
+    // also drops tier="wm" payload even for admin.
+    let bob_hits = service
+        .search(serde_json::from_value(json!({
+            "tenant_id": TENANT, "workspace_id": WORKSPACE, "query": "alpha", "actor_user_id": "bob", "top_k": 20
+        })).unwrap())
+        .await
+        .unwrap()
+        .hits;
+    assert!(bob_hits
+        .iter()
+        .all(|h| h.tier == Some(byrag_types::Tier::Semantic)));
+    assert_eq!(bob_hits.len(), 1);
+
+    let admin_hits = service
+        .search(
+            serde_json::from_value(json!({
+                "tenant_id": TENANT, "workspace_id": WORKSPACE, "query": "alpha",
+                "actor_user_id": "root", "actor_role": "admin", "top_k": 20
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap()
+        .hits;
     assert_eq!(
-        server.state.entry_ids(TENANT, WORKSPACE),
-        vec![second.entry_id.clone()]
-    );
-    let deletes = delete_requests(&server);
-    assert_eq!(deletes.len(), 1);
-    assert_eq!(
-        deletes[0]["filter"]["must"][2],
-        json!({"key": "entry_id", "match": {"any": [first.entry_id]}})
+        admin_hits.len(),
+        1,
+        "legacy wm/graph points dropped for admin too: {admin_hits:?}"
     );
     assert_eq!(
-        server.state.point_of(&second.entry_id).unwrap()["payload"]["text"],
-        json!("```json\n{\"step\":2}\n```")
+        admin_hits[0].entry_id.as_deref(),
+        Some(fact.entry_id.as_str())
     );
+    assert_eq!(admin_hits[0].tier, Some(byrag_types::Tier::Semantic));
 }
 
 #[tokio::test]
@@ -655,14 +697,16 @@ async fn overwrite_ignores_caller_metadata_id_and_keeps_only_the_new_point() {
     let dir = tempfile::tempdir().unwrap();
     let service = service(dir.path(), Some(server.backend()));
 
-    let first = service
-        .write(wm(json!({"step": 1}), Some("fixed-id")))
-        .await
-        .unwrap();
-    let second = service
-        .write(wm(json!({"step": 2}), Some("fixed-id")))
-        .await
-        .unwrap();
+    let pref_with_id = |val: &str| -> WriteRequest {
+        serde_json::from_value(json!({
+            "tenant_id": TENANT, "workspace_id": WORKSPACE,
+            "tier": "preferences", "actor_user_id": "alice",
+            "key": "fixed-id", "value": val, "metadata": {"id": "fixed-id"}
+        }))
+        .unwrap()
+    };
+    let first = service.write(pref_with_id("step-1")).await.unwrap();
+    let second = service.write(pref_with_id("step-2")).await.unwrap();
     assert_ne!(
         first.entry_id, "fixed-id",
         "caller metadata.id is not trusted"
@@ -678,8 +722,8 @@ async fn overwrite_ignores_caller_metadata_id_and_keeps_only_the_new_point() {
     );
     assert_eq!(
         server.state.point_of(&second.entry_id).unwrap()["payload"]["text"],
-        json!("```json\n{\"step\":2}\n```"),
-        "the new point carries the new state"
+        json!("fixed-id: step-2"),
+        "the new point carries the new value"
     );
 }
 
@@ -854,8 +898,8 @@ async fn a_retrieve_batch_embeds_a_shared_query_once() {
                 "tenant_id": TENANT, "workspace_id": WORKSPACE, "actor_user_id": "alice",
                 "queries": [
                     {"name": "semantic", "kind": "search", "query": "中文 回答", "tiers": ["semantic"]},
-                    {"name": "graph", "kind": "search", "query": " 中文  回答 ", "tiers": ["graph"]},
-                    {"name": "graph_read", "kind": "read", "tier": "graph", "query": "中文 回答"},
+                    {"name": "semantic2", "kind": "search", "query": " 中文  回答 ", "tiers": ["semantic"]},
+                    {"name": "stm_search", "kind": "search", "query": "中文 回答", "tiers": ["stm"]},
                     {"name": "other", "kind": "search", "query": "another question"},
                     {"name": "stm", "kind": "read", "tier": "stm", "conversation_id": "c1"}
                 ]
@@ -887,7 +931,7 @@ async fn a_retrieve_batch_embeds_a_shared_query_once() {
                 "tenant_id": TENANT, "workspace_id": WORKSPACE, "actor_user_id": "alice",
                 "queries": [
                     {"name": "semantic", "kind": "search", "query": "中文 回答", "tiers": ["semantic"]},
-                    {"name": "graph", "kind": "search", "query": "中文 回答", "tiers": ["graph"]}
+                    {"name": "stm_search", "kind": "search", "query": "中文 回答", "tiers": ["stm"]}
                 ]
             }))
             .unwrap(),

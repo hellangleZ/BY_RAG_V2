@@ -3,7 +3,7 @@
 //! * `actor_role` defaults to `user` (fail closed to least privilege).
 //! * `admin` / `owner` / `system` / `service` are privileged: they may read and
 //!   write other actors' private entries.
-//! * Private tiers (`stm`, `wm`, `preferences`) are visible only to their owner.
+//! * Private tiers (`stm`, `preferences`) are visible only to their owner.
 
 use byrag_types::{ApiError, ApiResult, Tier};
 

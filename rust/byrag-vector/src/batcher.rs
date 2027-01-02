@@ -31,8 +31,11 @@ use crate::error::VectorError;
 
 type Reply = oneshot::Sender<Result<Vec<f32>, VectorError>>;
 type Job = (String, Reply);
-pub(crate) type BatchFn =
-    Arc<dyn Fn(Vec<String>) -> Pin<Box<dyn Future<Output = Result<Vec<Vec<f32>>, VectorError>> + Send>> + Send + Sync>;
+pub(crate) type BatchFn = Arc<
+    dyn Fn(Vec<String>) -> Pin<Box<dyn Future<Output = Result<Vec<Vec<f32>>, VectorError>> + Send>>
+        + Send
+        + Sync,
+>;
 
 struct Params {
     window: Duration,
@@ -60,28 +63,42 @@ impl QueryBatcher {
         embed: BatchFn,
     ) -> Arc<Self> {
         Arc::new(Self {
-            params: Params { window, max_batch: max_batch.max(1), semaphore, embed },
+            params: Params {
+                window,
+                max_batch: max_batch.max(1),
+                semaphore,
+                embed,
+            },
             tx: tokio::sync::OnceCell::new(),
         })
     }
 
     pub(crate) async fn embed_one(&self, text: String) -> Result<Vec<f32>, VectorError> {
-        let tx = self.tx.get_or_init(|| {
-            let (tx, rx) = mpsc::unbounded_channel::<Job>();
-            let Params { window, max_batch, semaphore, embed } = self.params.clone_parts();
-            if window.is_zero() {
-                tokio::spawn(run_unbatched(rx, semaphore, embed));
-            } else {
-                tokio::spawn(run_batched(rx, window, max_batch, semaphore, embed));
-            }
-            async move { tx }
-        }).await;
+        let tx = self
+            .tx
+            .get_or_init(|| {
+                let (tx, rx) = mpsc::unbounded_channel::<Job>();
+                let Params {
+                    window,
+                    max_batch,
+                    semaphore,
+                    embed,
+                } = self.params.clone_parts();
+                if window.is_zero() {
+                    tokio::spawn(run_unbatched(rx, semaphore, embed));
+                } else {
+                    tokio::spawn(run_batched(rx, window, max_batch, semaphore, embed));
+                }
+                async move { tx }
+            })
+            .await;
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        tx.send((text, reply_tx)).map_err(|_| VectorError::Response {
-            service: "embedding",
-            reason: "query batcher worker is not running".into(),
-        })?;
+        tx.send((text, reply_tx))
+            .map_err(|_| VectorError::Response {
+                service: "embedding",
+                reason: "query batcher worker is not running".into(),
+            })?;
         reply_rx.await.unwrap_or_else(|_| {
             Err(VectorError::Response {
                 service: "embedding",
@@ -102,11 +119,19 @@ impl Params {
     }
 }
 
-async fn embed_single(embed: &BatchFn, sem: &Arc<Semaphore>, text: String) -> Result<Vec<f32>, VectorError> {
-    let _permit = sem.clone().acquire_owned().await.map_err(|_| VectorError::Response {
-        service: "embedding",
-        reason: "embedding concurrency semaphore closed".into(),
-    })?;
+async fn embed_single(
+    embed: &BatchFn,
+    sem: &Arc<Semaphore>,
+    text: String,
+) -> Result<Vec<f32>, VectorError> {
+    let _permit = sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| VectorError::Response {
+            service: "embedding",
+            reason: "embedding concurrency semaphore closed".into(),
+        })?;
     embed(vec![text]).await.and_then(|mut v| {
         v.pop().ok_or_else(|| VectorError::Response {
             service: "embedding",
@@ -122,7 +147,13 @@ async fn run_unbatched(mut rx: mpsc::UnboundedReceiver<Job>, sem: Arc<Semaphore>
     }
 }
 
-async fn run_batched(mut rx: mpsc::UnboundedReceiver<Job>, window: Duration, max_batch: usize, sem: Arc<Semaphore>, embed: BatchFn) {
+async fn run_batched(
+    mut rx: mpsc::UnboundedReceiver<Job>,
+    window: Duration,
+    max_batch: usize,
+    sem: Arc<Semaphore>,
+    embed: BatchFn,
+) {
     while let Some((first_text, first_reply)) = rx.recv().await {
         let mut texts = vec![first_text];
         let mut replies = vec![first_reply];
@@ -134,7 +165,10 @@ async fn run_batched(mut rx: mpsc::UnboundedReceiver<Job>, window: Duration, max
                 break;
             }
             match tokio::time::timeout(remaining, rx.recv()).await {
-                Ok(Some((t, r))) => { texts.push(t); replies.push(r); }
+                Ok(Some((t, r))) => {
+                    texts.push(t);
+                    replies.push(r);
+                }
                 Ok(None) | Err(_) => break,
             }
         }

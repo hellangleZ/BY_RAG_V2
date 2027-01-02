@@ -28,6 +28,9 @@ fn plan(tier: Tier, path: &str, mode: WriteMode, key: Option<&str>, content: &st
         pref_key: key.map(str::to_string),
         logical_key: key.map(|key| format!("preferences:alice:{key}")),
         ttl_s: None,
+        expires_at: None,
+        supersedes: Vec::new(),
+        auto_supersede: false,
     }
 }
 
@@ -188,53 +191,79 @@ fn adding_a_key_keeps_the_other_keys_indexed() {
     assert_eq!(iter_entries(&text).len(), 2);
 }
 
-#[test]
-fn overwrite_file_keeps_one_entry_and_line_one() {
+#[tokio::test]
+async fn explicit_supersedes_marks_old_semantic_entries_and_excludes_them_from_search() {
     let dir = tempfile::tempdir().unwrap();
-    let state = state(dir.path());
-    let path = "wm/alice/t1.md";
+    let service = crate::service::MemoryService::new(crate::config::MemoryConfig::new(
+        dir.path(),
+        Some("k".into()),
+        crate::config::TenantAllowList::parse("*"),
+    ));
+    let first = service
+        .write(
+            serde_json::from_value(serde_json::json!({
+                "tenant_id": "t1", "workspace_id": "w1", "tier": "semantic",
+                "actor_user_id": "alice", "content": "old rollback window is 30 minutes"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let second = service
+        .write(serde_json::from_value(serde_json::json!({
+            "tenant_id": "t1", "workspace_id": "w1", "tier": "semantic",
+            "actor_user_id": "alice", "content": "new rollback window is 15 minutes",
+            "data": {"text": "new rollback window is 15 minutes", "supersedes": [first.entry_id]}
+        })).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        second.superseded_entry_ids.is_empty(),
+        "append mode reports superseded via metadata"
+    );
 
-    let first = persist_entry(
-        &state,
-        &prepare_write(plan(
-            Tier::Wm,
-            path,
-            WriteMode::OverwriteFile,
-            None,
-            "{\"step\":1}",
-        )),
-        "t1",
-        "w1",
-    )
-    .unwrap();
-    let second = persist_entry(
-        &state,
-        &prepare_write(plan(
-            Tier::Wm,
-            path,
-            WriteMode::OverwriteFile,
-            None,
-            "{\"step\":2}",
-        )),
-        "t1",
-        "w1",
-    )
-    .unwrap();
-
-    assert_eq!(first.line_start, 1);
-    assert_eq!(second.line_start, 1);
-    assert!(first.superseded_entry_ids.is_empty(), "first version");
-    assert_eq!(second.superseded_entry_ids, vec![first.entry_id.clone()]);
-    assert_eq!(state.index.count_entries().unwrap(), 1);
-    assert!(state.index.entry_by_id(&first.entry_id).unwrap().is_none());
+    let search = |q: &str, include: bool| byrag_types::SearchRequest {
+        tenant_id: "t1".into(),
+        workspace_id: "w1".into(),
+        query: q.into(),
+        top_k: Some(10),
+        tiers: None,
+        scopes: None,
+        memory_kinds: None,
+        path_prefixes: None,
+        include_superseded: include,
+        target: None,
+        entity: None,
+        relation: None,
+        as_of: None,
+        valid_at: None,
+        actor_user_id: Some("alice".into()),
+        actor_role: None,
+    };
+    let default_hits = service
+        .search(search("rollback window", false))
+        .await
+        .unwrap()
+        .hits;
+    assert_eq!(default_hits.len(), 1);
     assert_eq!(
-        state
-            .index
-            .entry_by_id(&second.entry_id)
-            .unwrap()
-            .unwrap()
-            .content,
-        "{\"step\":2}"
+        default_hits[0].entry_id.as_deref(),
+        Some(second.entry_id.as_str())
+    );
+
+    let all_hits = service
+        .search(search("rollback window", true))
+        .await
+        .unwrap()
+        .hits;
+    assert_eq!(all_hits.len(), 2);
+    let old_hit = all_hits
+        .iter()
+        .find(|h| h.entry_id.as_deref() == Some(first.entry_id.as_str()))
+        .unwrap();
+    assert_eq!(
+        old_hit.metadata["superseded_by"],
+        serde_json::json!(second.entry_id)
     );
 }
 
@@ -307,11 +336,11 @@ fn rebuild_restores_index_from_markdown() {
     persist_entry(
         &state,
         &prepare_write(plan(
-            Tier::Graph,
-            "graph/relations/x.md",
+            Tier::Stm,
+            "stm/alice/c1.md",
             WriteMode::Append,
             None,
-            "- (a) -[r]-> (b)",
+            "conversation note",
         )),
         "t1",
         "w1",
@@ -342,9 +371,17 @@ fn rows_from_markdown_skips_entries_without_id_or_content() {
     meta.insert("tier".into(), Value::String("wm".into()));
     text.push_str(&format_entry(&meta, "state"));
     let rows = rows_from_markdown("wm/alice/t.md", &text);
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].tier, Tier::Wm);
-    assert_eq!(rows[0].logical_key.as_deref(), None);
+    assert_eq!(rows.len(), 0, "legacy wm entries are never indexed");
+
+    let mut ok_text = String::new();
+    let mut ok_meta = Metadata::new();
+    ok_meta.insert("id".into(), Value::String("b".into()));
+    ok_meta.insert("tier".into(), Value::String("stm".into()));
+    ok_text.push_str(&format_entry(&ok_meta, "summary text"));
+    let ok_rows = rows_from_markdown("stm/alice/t.md", &ok_text);
+    assert_eq!(ok_rows.len(), 1);
+    assert_eq!(ok_rows[0].tier, Tier::Stm);
+    assert_eq!(ok_rows[0].logical_key.as_deref(), None);
 }
 
 #[tokio::test]
@@ -603,6 +640,12 @@ async fn memory_service_search_reports_shifted_lines_after_replace_in_file() {
             scopes: None,
             memory_kinds: None,
             path_prefixes: None,
+            include_superseded: false,
+            target: None,
+            entity: None,
+            relation: None,
+            as_of: None,
+            valid_at: None,
             actor_user_id: Some("alice".into()),
             actor_role: None,
         })
@@ -640,6 +683,12 @@ async fn memory_service_search_reports_shifted_lines_after_replace_in_file() {
             scopes: None,
             memory_kinds: None,
             path_prefixes: None,
+            include_superseded: false,
+            target: None,
+            entity: None,
+            relation: None,
+            as_of: None,
+            valid_at: None,
             actor_user_id: Some("alice".into()),
             actor_role: None,
         })

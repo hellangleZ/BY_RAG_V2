@@ -256,8 +256,8 @@ pub async fn dedupe_latency(rounds: usize) -> Scenario {
         "actor_user_id": "bench-user",
         "queries": [
             {"name": "semantic", "kind": "search", "query": "共享 查询", "tiers": ["semantic"]},
-            {"name": "graph", "kind": "search", "query": "共享 查询", "tiers": ["graph"]},
-            {"name": "graph_read", "kind": "read", "tier": "graph", "query": " 共享  查询 "},
+            {"name": "semantic2", "kind": "search", "query": "共享 查询", "tiers": ["semantic"]},
+            {"name": "stm", "kind": "search", "query": " 共享  查询 ", "tiers": ["stm"]},
         ]
     });
 
@@ -338,7 +338,7 @@ mod tests {
             "workspace_id": workspace(),
             "queries": [
                 {"name": "semantic", "kind": "search", "query": "同一个问题", "tiers": ["semantic"]},
-                {"name": "graph", "kind": "search", "query": " 同一个问题 ", "tiers": ["graph"]},
+                {"name": "semantic_dup", "kind": "search", "query": " 同一个问题 ", "tiers": ["semantic"]},
             ]
         });
         let server = &server;
@@ -399,7 +399,7 @@ mod tests {
             "workspace_id": workspace(),
             "queries": [
                 {"name": "semantic", "kind": "search", "query": "同一个问题", "tiers": ["semantic"]},
-                {"name": "graph", "kind": "search", "query": "同一个问题", "tiers": ["graph"]},
+                {"name": "semantic_dup", "kind": "search", "query": "同一个问题", "tiers": ["semantic"]},
             ]
         });
         let before = server.embedded_texts();

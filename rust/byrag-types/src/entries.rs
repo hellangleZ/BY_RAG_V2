@@ -154,32 +154,6 @@ pub fn count_lines(text: &str) -> usize {
     }
 }
 
-/// Coerce an arbitrary JSON value into a JSON object, mirroring AMF's
-/// `_coerce_wm_state_to_json_object`.
-pub fn coerce_state_object(value: &Value) -> Map<String, Value> {
-    match value {
-        Value::Object(map) => map.clone(),
-        Value::String(text) => {
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                return Map::new();
-            }
-            match serde_json::from_str::<Value>(trimmed) {
-                Ok(Value::Object(map)) => map,
-                Ok(other) => single_field("value", other),
-                Err(_) => single_field("raw", Value::String(text.clone())),
-            }
-        }
-        other => single_field("value", other.clone()),
-    }
-}
-
-fn single_field(key: &str, value: Value) -> Map<String, Value> {
-    let mut map = Map::new();
-    map.insert(key.to_string(), value);
-    map
-}
-
 /// Render an ISO-8601 UTC timestamp from a Unix epoch second count (second precision).
 pub fn iso_from_epoch_seconds(seconds: i64) -> String {
     DateTime::from_timestamp(seconds, 0)
@@ -289,14 +263,6 @@ mod tests {
         assert_eq!(count_lines("a\n"), 1);
         assert_eq!(count_lines("a\nb"), 2);
         assert_eq!(count_lines("a\nb\n"), 2);
-    }
-
-    #[test]
-    fn coerce_state_object_wraps_non_objects() {
-        assert_eq!(coerce_state_object(&json!({"a": 1}))["a"], json!(1));
-        assert_eq!(coerce_state_object(&json!("{\"a\":2}"))["a"], json!(2));
-        assert_eq!(coerce_state_object(&json!(5))["value"], json!(5));
-        assert_eq!(coerce_state_object(&json!("plain"))["raw"], json!("plain"));
     }
 
     #[test]

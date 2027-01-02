@@ -345,9 +345,21 @@ async fn the_default_policy_skips_rerank_for_small_graph_and_tiny_lanes() {
         "POST",
         &query_path(),
         query_responder(vec![
-            scored("entry-1", 0.9, json!({"tier": "semantic"})),
-            scored("entry-2", 0.5, json!({"tier": "semantic"})),
-            scored("entry-3", 0.4, json!({"tier": "semantic"})),
+            scored(
+                "entry-1",
+                0.9,
+                json!({"tier": "preferences", "owner_user_id": OWNER}),
+            ),
+            scored(
+                "entry-2",
+                0.5,
+                json!({"tier": "preferences", "owner_user_id": OWNER}),
+            ),
+            scored(
+                "entry-3",
+                0.4,
+                json!({"tier": "preferences", "owner_user_id": OWNER}),
+            ),
         ]),
     );
     server.state.on("POST", RERANK_PATH, |_| {
@@ -361,24 +373,24 @@ async fn the_default_policy_skips_rerank_for_small_graph_and_tiny_lanes() {
     let ids = |hits: Vec<byrag_types::VectorHit>| -> Vec<String> {
         hits.into_iter().map(|hit| hit.entry_id).collect()
     };
-    let graph_lane = |top_k: usize| {
+    let non_semantic_lane = |top_k: usize| {
         let mut lane = query("q");
         lane.top_k = top_k;
         lane.filters = RecallFilters {
-            tiers: Some(vec![Tier::Graph]),
+            tiers: Some(vec![Tier::Preferences]),
             ..RecallFilters::default()
         };
         lane
     };
     let reranks = || server.state.requests_for("POST", RERANK_PATH).len();
 
-    // A graph-only lane asking for 5 hits: the cross-encoder is not called.
-    assert_eq!(ids(backend.search(&graph_lane(5)).await).len(), 3);
+    // A non-semantic-only lane asking for 5 hits: the cross-encoder is not called.
+    assert_eq!(ids(backend.search(&non_semantic_lane(5)).await).len(), 3);
     assert_eq!(reranks(), 0);
 
     // The same lane asking for more is reranked.
     assert_eq!(
-        ids(backend.search(&graph_lane(6)).await),
+        ids(backend.search(&non_semantic_lane(6)).await),
         ["entry-3", "entry-2", "entry-1"]
     );
     assert_eq!(reranks(), 1);
@@ -398,7 +410,7 @@ async fn the_default_policy_skips_rerank_for_small_graph_and_tiny_lanes() {
     // `all` restores reranking for every lane, `off` removes it.
     let all = backend.clone().with_rerank_policy(RerankPolicy::All);
     assert_eq!(
-        ids(all.search(&graph_lane(5)).await),
+        ids(all.search(&non_semantic_lane(5)).await),
         ["entry-3", "entry-2", "entry-1"]
     );
     assert_eq!(reranks(), 3);
@@ -457,7 +469,7 @@ async fn priming_embeds_each_distinct_query_once_and_lanes_share_it() {
     // Two lanes, one embedding: both lanes send the same vector to Qdrant.
     let mut lane = query("中文 回答");
     lane.filters = RecallFilters {
-        tiers: Some(vec![Tier::Graph]),
+        tiers: Some(vec![Tier::Semantic]),
         ..RecallFilters::default()
     };
     let hits = backend.search_primed(&lane, Some(&primed)).await;

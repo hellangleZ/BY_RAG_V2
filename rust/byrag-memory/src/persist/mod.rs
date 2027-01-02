@@ -11,17 +11,20 @@
 //!   append. For an existing key the file is compacted (removing the old entry)
 //!   and the new entry appended; because compaction shifts the line numbers of
 //!   every remaining entry, the path's index rows are rebuilt from disk.
-//! * `OverwriteFile` — the file is replaced atomically and its index rows replaced.
 //!
-//! Compaction (`delete_by_path`) and full rebuilds re-read the affected file(s).
+//! Compaction (`delete_by_path`), explicit `supersedes` marking and full rebuilds
+//! re-read the affected file(s).
 
 use std::path::Path;
 use std::sync::Arc;
 
-use byrag_types::{format_entry, iter_entries, now_iso, ApiError, ApiResult, WriteResponse};
+use byrag_types::{
+    format_entry, iso_str_to_z, iter_entries, now_z_iso, ApiError, ApiResult, Tier, WriteResponse,
+};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::actor::Actor;
 use crate::index::IndexRow;
 use crate::storage::{self, FileState};
 use crate::workspace::{blocking_index, WorkspaceRegistry, WorkspaceState};
@@ -41,31 +44,55 @@ pub struct PreparedWrite {
 /// Assign `entry_id` / `created_at` and complete the header metadata.
 pub fn prepare_write(plan: WritePlan) -> PreparedWrite {
     // Always server-generated: a caller-supplied `metadata.id` is never reused
-    // as `entry_id`, so it cannot hijack another entry's SQLite row (via
-    // ON CONFLICT(entry_id)), misdirect an entry_id delete, or overwrite
-    // another tenant's Qdrant point (`point_id` hashes `entry_id`).
+    // as `entry_id`, so it cannot hijack another entry's SQLite row.
     let entry_id = Uuid::new_v4().simple().to_string();
+    let now = now_z_iso();
     let created_at = plan
         .metadata
         .get("created_at")
         .and_then(Value::as_str)
         .map(str::to_string)
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(now_iso);
+        .map(|raw| iso_str_to_z(&raw).unwrap_or(raw))
+        .unwrap_or_else(|| now.clone());
 
     let mut metadata = plan.metadata.clone();
     metadata.insert("id".to_string(), Value::String(entry_id.clone()));
     metadata.insert("created_at".to_string(), Value::String(created_at.clone()));
-    if let Some(ttl_s) = plan.ttl_s {
-        // AMF stores an absolute deadline; an unparsable `created_at` falls back
-        // to "now" so a TTL can never become "already expired" by accident.
-        let created = byrag_types::epoch_seconds_from_iso(&created_at)
-            .unwrap_or_else(byrag_types::now_epoch_seconds);
-        metadata.insert(
-            "expires_at_s".to_string(),
-            Value::from((created + ttl_s) as f64),
-        );
+    if plan.tier != Tier::Preferences {
+        metadata.insert("recorded_at".to_string(), Value::String(created_at.clone()));
     }
+    // Expiry: an explicit `expires_at` already set on metadata wins; otherwise
+    // derive from `ttl_s` relative to `recorded_at`.
+    let has_explicit_expiry = metadata
+        .get("expires_at")
+        .and_then(|v| {
+            byrag_types::parse_timestamp_value(v, "expires_at")
+                .ok()
+                .flatten()
+        })
+        .is_some();
+    if !has_explicit_expiry {
+        if let Some(ttl_s) = plan.ttl_s {
+            crate::write::apply_relative_ttl(&mut metadata, &created_at, ttl_s);
+        } else if plan.expires_at.is_some() {
+            // Already inserted by planner when explicit.
+        } else {
+            metadata.insert("expires_at".to_string(), Value::Null);
+            metadata.remove("expires_at_s");
+        }
+    } else if let Some((_, epoch)) = metadata
+        .get("expires_at")
+        .and_then(|v| {
+            byrag_types::parse_timestamp_value(v, "expires_at")
+                .ok()
+                .flatten()
+        })
+        .map(|dt| (dt, dt.timestamp()))
+    {
+        metadata.insert("expires_at_s".to_string(), Value::from(epoch as f64));
+    }
+
     metadata.insert(
         "tier".to_string(),
         Value::String(plan.tier.as_str().to_string()),
@@ -109,8 +136,9 @@ pub fn persist_entry(
     );
     if let Some(owner) = &plan.owner {
         metadata.insert("user_id".to_string(), Value::String(owner.clone()));
-    } else if !plan.tier.is_private() {
-        // Shared tiers are not owned by a single user; drop spoofed attribution.
+    } else if plan.tier != Tier::Semantic {
+        // Non-semantic shared context: drop spoofed attribution. `semantic`
+        // keeps `user_id` strictly as provenance metadata (never private).
         metadata.remove("user_id");
     }
 
@@ -164,6 +192,7 @@ pub fn persist_entry(
                 line_start,
                 created_at: prepared.created_at.clone(),
                 superseded_entry_ids,
+                superseded: Vec::new(),
             })
         }
         WriteMode::ReplaceInFile => {
@@ -242,37 +271,7 @@ pub fn persist_entry(
                 line_start,
                 created_at: prepared.created_at.clone(),
                 superseded_entry_ids,
-            })
-        }
-        WriteMode::OverwriteFile => {
-            // Every entry of the file is replaced: read their ids before the
-            // index rows are swapped for the new one.
-            superseded_entry_ids = state
-                .index
-                .entries_for_path(&plan.path)
-                .map_err(ApiError::from)?
-                .into_iter()
-                .map(|existing| existing.entry_id)
-                .collect();
-            storage::write_atomic(&absolute, &entry_text)?;
-            let file_state = FileState {
-                line_count: byrag_types::count_lines(&entry_text) as u64,
-                byte_len: entry_text.len() as u64,
-            };
-            state
-                .index
-                .replace_path(&plan.path, &[IndexRow { line: 1, ..row }])
-                .map_err(ApiError::from)?;
-            state
-                .index
-                .set_file_state(&plan.path, file_state.line_count, file_state.byte_len)
-                .map_err(ApiError::from)?;
-            Ok(WriteResponse {
-                entry_id: prepared.entry_id.clone(),
-                path: plan.path.clone(),
-                line_start: 1,
-                created_at: prepared.created_at.clone(),
-                superseded_entry_ids,
+                superseded: Vec::new(),
             })
         }
     }
@@ -327,13 +326,21 @@ pub fn rows_from_markdown(relative: &str, text: &str) -> Vec<IndexRow> {
             if entry.content.is_empty() {
                 return None;
             }
+            // Skip legacy entries whose recorded tier is no longer supported
+            // (`wm` / `graph` Markdown files on disk are never re-indexed into recall).
+            if let Some(raw_tier) = entry.metadata.get("tier").and_then(Value::as_str) {
+                if raw_tier.parse::<byrag_types::Tier>().is_err() {
+                    return None;
+                }
+            }
             // Tier and owner come from the storage path first: an entry under a
-            // private tier directory (`stm/`, `wm/`, `preferences/`) can never be
+            // private tier directory (`stm/`, `preferences/`) can never be
             // made shared by a forged `metadata.tier` header in an external file.
-            let path_tier = relative
-                .split('/')
-                .next()
-                .and_then(|seg| seg.parse::<byrag_types::Tier>().ok());
+            let first_seg = relative.split('/').next().unwrap_or_default();
+            if first_seg == "wm" || first_seg == "graph" {
+                return None;
+            }
+            let path_tier = first_seg.parse::<byrag_types::Tier>().ok();
             let tier = match path_tier {
                 Some(by_tier) => by_tier,
                 None if relative.starts_with("memory/") => byrag_types::Tier::Semantic,
@@ -407,20 +414,287 @@ pub fn rows_from_markdown(relative: &str, text: &str) -> Vec<IndexRow> {
 }
 
 /// Write one entry end to end (plan + persist) under the workspace write lock.
+///
+/// Also:
+/// * preserves the original `created_at` of a `preferences` `(owner, key)` across upserts;
+/// * validates `plan.supersedes` target visibility BEFORE any mutation (a private
+///   target owned by another non-privileged actor is `403`; unknown ids are ignored)
+///   and marks authorized targets with `metadata.superseded_by` on disk and index
+///   atomically inside the same write lock.
 pub async fn write_entry(
     state: Arc<WorkspaceState>,
-    plan: WritePlan,
+    mut plan: WritePlan,
     tenant_id: String,
     workspace_id: String,
+    actor: &Actor,
 ) -> ApiResult<WriteResponse> {
+    if plan.tier == Tier::Preferences {
+        if let Some(logical) = &plan.logical_key {
+            let guard = WorkspaceRegistry::lock_for_write(&state).await;
+            let previous_created = blocking_index(None, {
+                let path = plan.path.clone();
+                let logical = logical.clone();
+                let state = state.clone();
+                move || {
+                    Ok::<_, ApiError>(
+                        state
+                            .index
+                            .entries_for_path(&path)
+                            .map_err(ApiError::from)?
+                            .into_iter()
+                            .find(|row| row.logical_key.as_deref() == Some(logical.as_str()))
+                            .map(|row| row.created_at),
+                    )
+                }
+            })
+            .await?;
+            drop(guard);
+            if let Some(prev) = previous_created {
+                if let Some(iso) = iso_str_to_z(&prev) {
+                    plan.metadata
+                        .insert("created_at".to_string(), Value::String(iso));
+                }
+            }
+        }
+    }
+
     let prepared = prepare_write(plan);
     let guard = WorkspaceRegistry::lock_for_write(&state).await;
-    let response = blocking_index(None, move || {
+    let (state_for_work, tenant_for_work, workspace_for_work, actor_for_work) = (
+        state.clone(),
+        tenant_id.clone(),
+        workspace_id.clone(),
+        actor.clone(),
+    );
+    blocking_index(None, move || -> ApiResult<WriteResponse> {
         let _guard = guard;
-        persist_entry(&state, &prepared, &tenant_id, &workspace_id)
+        let auto_ids = if prepared.plan.auto_supersede && prepared.plan.tier == Tier::Semantic {
+            find_auto_supersede_candidates(&state_for_work, &prepared.plan.metadata)?
+        } else {
+            Vec::new()
+        };
+        let mut all_targets = prepared.plan.supersedes.clone();
+        for id in &auto_ids {
+            if !all_targets.contains(id) {
+                all_targets.push(id.clone());
+            }
+        }
+        if !all_targets.is_empty() {
+            verify_supersede_targets(&state_for_work, &all_targets, &actor_for_work)?;
+        }
+        let mut response = persist_entry(
+            &state_for_work,
+            &prepared,
+            &tenant_for_work,
+            &workspace_for_work,
+        )?;
+        if !all_targets.is_empty() {
+            let marked = mark_superseded_entries(
+                &state_for_work,
+                &all_targets,
+                &prepared.entry_id,
+                &tenant_for_work,
+                &workspace_for_work,
+            )?;
+            response.superseded = marked;
+        }
+        Ok(response)
     })
-    .await?;
-    Ok(response)
+    .await
+}
+
+/// Find non-superseded `semantic` entries in the same workspace that share
+/// `(relationship.subject, relationship.relation)` with a **different**
+/// `relationship.object` (case-insensitive subject/object comparison). Only
+/// called for single-valued relations.
+fn find_auto_supersede_candidates(
+    state: &WorkspaceState,
+    new_metadata: &byrag_types::Metadata,
+) -> ApiResult<Vec<String>> {
+    let rel = byrag_types::stored_relationship(new_metadata);
+    let Some(rel_obj) = rel.as_object() else {
+        return Ok(Vec::new());
+    };
+    let subject = rel_obj.get("subject").and_then(Value::as_str).unwrap_or("");
+    let relation = rel_obj
+        .get("relation")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let object = rel_obj.get("object").and_then(Value::as_str).unwrap_or("");
+    if subject.is_empty()
+        || object.is_empty()
+        || !byrag_types::SINGLE_VALUED_RELATIONS.contains(&relation)
+    {
+        return Ok(Vec::new());
+    }
+
+    let rows = state
+        .index
+        .entries_with_path_prefix("memory/")
+        .map_err(ApiError::from)?;
+    let now_ms = crate::lifecycle::now_millis();
+    let mut out = Vec::new();
+    for row in rows {
+        if row.tier != Tier::Semantic || !crate::persist::is_supported_row(&row) {
+            continue;
+        }
+        if crate::lifecycle::is_superseded(&row.metadata)
+            || crate::lifecycle::is_expired_at(&row.metadata, now_ms)
+        {
+            continue;
+        }
+        let old_rel = byrag_types::stored_relationship(&row.metadata);
+        let Some(old_obj) = old_rel.as_object() else {
+            continue;
+        };
+        let old_subj = old_obj.get("subject").and_then(Value::as_str).unwrap_or("");
+        let old_rel_name = old_obj
+            .get("relation")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let old_object = old_obj.get("object").and_then(Value::as_str).unwrap_or("");
+        if old_subj.eq_ignore_ascii_case(subject)
+            && old_rel_name == relation
+            && !old_object.eq_ignore_ascii_case(object)
+        {
+            out.push(row.entry_id);
+        }
+    }
+    Ok(out)
+}
+
+/// Reject before any write if a `supersedes` target is a private entry the
+/// caller could not read. Unknown ids are ignored (idempotent supersedes).
+fn verify_supersede_targets(
+    state: &WorkspaceState,
+    target_ids: &[String],
+    actor: &Actor,
+) -> ApiResult<()> {
+    for id in target_ids {
+        let row = state.index.entry_by_id(id).map_err(ApiError::from)?;
+        if let Some(row) = row {
+            if !is_supported_row(&row) {
+                continue;
+            }
+            if row.tier.is_private() && !actor.can_read(row.tier, row.owner_user_id.as_deref()) {
+                return Err(ApiError::forbidden(
+                    "cannot supersede another user's private memory entry",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Stamp `metadata.superseded_by = new_entry_id` on each target's Markdown
+/// header line (in place, preserving every line number) and re-index its path.
+fn mark_superseded_entries(
+    state: &WorkspaceState,
+    target_ids: &[String],
+    new_entry_id: &str,
+    tenant_id: &str,
+    workspace_id: &str,
+) -> ApiResult<Vec<String>> {
+    let mut by_path: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for id in target_ids {
+        let Some(row) = state.index.entry_by_id(id).map_err(ApiError::from)? else {
+            continue;
+        };
+        if !is_supported_row(&row) {
+            continue;
+        }
+        by_path.entry(row.path).or_default().push(id.clone());
+    }
+
+    let mut marked_ids = Vec::new();
+    for (relative, ids) in by_path {
+        let absolute = match WorkspaceRegistry::resolve_existing(state, &relative) {
+            Ok(path) => path,
+            Err(error) if error.code == 404 => continue,
+            Err(error) => return Err(error),
+        };
+        let text = std::fs::read_to_string(&absolute)
+            .map_err(|_| ApiError::internal("Storage I/O error"))?;
+        let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+        let mut changed = false;
+        for line in lines.iter_mut() {
+            if let Some(mut meta) = byrag_types::parse_entry_header(line) {
+                let id_opt = meta.get("id").and_then(Value::as_str).map(str::to_string);
+                let matches = id_opt.as_ref().is_some_and(|id| {
+                    ids.iter().any(|target| target == id) && !marked_ids.contains(id)
+                }) && meta
+                    .get("workspace_id")
+                    .and_then(Value::as_str)
+                    .map(|ws| ws == workspace_id)
+                    .unwrap_or(true)
+                    && meta
+                        .get("tenant_id")
+                        .and_then(Value::as_str)
+                        .map(|t| t == tenant_id)
+                        .unwrap_or(true);
+                if matches {
+                    meta.insert(
+                        "superseded_by".to_string(),
+                        Value::String(new_entry_id.to_string()),
+                    );
+                    let rendered = format_entry(&meta, "");
+                    if let Some(header) = rendered.split('\n').next() {
+                        *line = header.to_string();
+                        changed = true;
+                        if let Some(id) = id_opt {
+                            marked_ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            while lines.last().is_some_and(|l| l.is_empty()) {
+                lines.pop();
+            }
+            let mut rendered = lines.join("\n");
+            rendered.push('\n');
+            storage::write_atomic(&absolute, &rendered)?;
+            let rows = rows_from_markdown(&relative, &rendered);
+            state
+                .index
+                .replace_path(&relative, &rows)
+                .map_err(ApiError::from)?;
+            state
+                .index
+                .set_file_state(
+                    &relative,
+                    byrag_types::count_lines(&rendered) as u64,
+                    rendered.len() as u64,
+                )
+                .map_err(ApiError::from)?;
+        }
+    }
+    // Preserve deterministic target order in reported list.
+    Ok(target_ids
+        .iter()
+        .filter(|id| marked_ids.contains(id))
+        .cloned()
+        .collect())
+}
+
+/// `true` when a row belongs to one of the three supported memory tiers (never
+/// a legacy `wm`/`graph` path or metadata label).
+pub fn is_supported_row(row: &IndexRow) -> bool {
+    let first = row.path.split('/').next().unwrap_or_default();
+    if first == "wm" || first == "graph" {
+        return false;
+    }
+    if let Some(raw) = row.metadata.get("tier").and_then(Value::as_str) {
+        if !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "preferences" | "semantic" | "stm"
+        ) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Remove entries from disk and index, returning the removed entry ids.

@@ -21,15 +21,18 @@ pub const MAX_TOP_K: usize = 100;
 pub const PREFIX_OVERFETCH_FACTOR: usize = 4;
 /// Extra candidates requested on top of the over-fetch multiplier.
 pub const PREFIX_OVERFETCH_PAD: usize = 16;
-/// Tiers visible to every actor of a workspace.
-pub const SHARED_TIERS: [&str; 2] = ["semantic", "graph"];
+/// Shared memory tier visible to every actor of a workspace.
+pub const SHARED_TIERS: [&str; 1] = ["semantic"];
 /// Generic tier visible only to its owner (and to workspace admins/owners).
 pub const PRIVATE_TIER: &str = "private";
 /// Every tier visible only to its owner (and to workspace admins/owners).
 ///
-/// Besides the generic [`PRIVATE_TIER`] these are the AMF memory-contract tiers
-/// `stm`, `wm` and `preferences`, whose entries are owner-scoped.
-pub const PRIVATE_TIERS: [&str; 4] = ["private", "stm", "wm", "preferences"];
+/// Besides the generic [`PRIVATE_TIER`] these are the memory-contract tiers
+/// `stm` and `preferences`. Legacy `wm` is removed.
+pub const PRIVATE_TIERS: [&str; 3] = ["private", "stm", "preferences"];
+/// Allowlist of every tier `byrag-vector` may recall from Qdrant. Legacy
+/// pre-existing `wm` / `graph` points in an old collection are never returned.
+pub const ALLOWED_RECALL_TIERS: [&str; 4] = ["semantic", "private", "stm", "preferences"];
 /// Roles that may see every entry of their workspace.
 pub const PRIVILEGED_ROLES: [&str; 2] = ["admin", "owner"];
 
@@ -47,10 +50,10 @@ pub struct MemoryPoint {
     pub amf_tenant_id: String,
     /// AMF workspace id. Required.
     pub amf_workspace_id: String,
-    /// Owning user; empty for shared semantic/graph entries.
+    /// Owning user; empty for shared semantic entries.
     #[serde(default)]
     pub owner_user_id: String,
-    /// Visibility tier (`semantic`, `graph`, `private`, ...).
+    /// Visibility tier (`preferences`, `semantic`, `stm`).
     #[serde(default)]
     pub tier: String,
     /// Entry scope.

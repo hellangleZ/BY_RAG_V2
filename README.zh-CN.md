@@ -202,19 +202,22 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/jobs/<job_id>
 
 ### `context_pack` —— 一次调用同时获取记忆与文档上下文
 
-三场景 A/B/C 实验表明：AMF 本地 FTS 得分 5.3/10 → AMF `byrag` profile 7.3/10 → **记忆 + BY_RAG 文档双路融合 9.7/10**（记忆提供用户偏好、历史、关系三元组与 STM，文档 `/api/retrieve` 提供记忆里不存在的精确参数如 `gRPC timeout = 120ms`）。`context_pack` 将两路检索合并为一个非 LLM 工具调用。
+三场景 A/B/C 实验表明：AMF 本地 FTS 得分 5.3/10 → AMF `byrag` profile 7.3/10 → **记忆 + BY_RAG 文档双路融合 9.7/10**（记忆提供用户偏好、语义事实及其可选实体关系与 STM 滚动摘要，文档 `/api/retrieve` 提供记忆里不存在的精确参数如 `gRPC timeout = 120ms`）。`context_pack` 将两路检索合并为一个非 LLM 工具调用。
 
 | 参数 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `query`（必填） | string | — | 非空查询（1–4000 字符），同时用于两路检索 |
 | `top_k` | integer | `8` | 每路记忆命中数 / 偏好上限，自动夹在 `1..=50` |
 | `doc_top_k` | integer | `5` | 文档分片数（接受 `1..=50`），发给 `/api/retrieve` 时自动夹在 `1..=20` |
-| `tiers` | string[] | 全部 tier | `preferences`、`stm`、`wm`、`semantic`、`graph` 的子集 |
+| `tiers` | string[] | 全部 tier | `preferences`、`semantic`、`stm` 的子集（`wm`/`graph` 记忆层级已移除，传入报错） |
 | `include_memory` | boolean | `true` | 是否查询 `byrag-mem` `/v1/memory/retrieve` |
 | `include_documents` | boolean | `true` | 是否查询 `byrag-rag` `/api/retrieve` |
 | `timeout_ms` | integer | `2000` | 每个后端各自的超时预算（ms），夹在 `50..=10000`（绝不无限等待） |
 | `workspace_id` | string | `BYRAG_MCP_WORKSPACE_ID` | 传给记忆（以及租户投影文档）的 workspace；**不能**修改 `tenant_id` |
 | `conversation_id` | string | 未设置 | 指定时 `stm` 走 `read`；不指定时 `stm` 走 `search` |
+| `exclude_recent_turns` | integer | 未设置 | 排除覆盖最近 N 轮对话的 STM 摘要（与最近原文窗口零重叠） |
+| `as_of` | string（ISO 8601） | 未设置 | 记录时间点过滤（`recorded_at <= as_of`），放在每个 retrieve query 内部转发 |
+| `entity` / `relation` | string | 未设置 | 按实体关系（`subject` 或 `object`）与规范化关系谓词过滤记忆搜索 lane |
 | `max_chars` | integer | `12000` | 文本块最大字符数（最小 `200`） |
 | `use_bm25` / `use_graph` / `use_rerank` | boolean | 未设置 | 可选透传给 `/api/retrieve` 的布尔开关 |
 | `auto_route` | boolean | `false` | `/api/retrieve` 的 Decision 通道路由（默认关闭以降低延迟、避免外部 Decision 调用） |
@@ -234,7 +237,7 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/jobs/<job_id>
   </document_context>
   ```
 - MCP `structuredContent`：
-  - `memories`：`{lane, tier, score?, text, source?, entry_id?}` 数组
+  - `memories`：`{lane, tier, score?, text, source?, entry_id?, summary?, relationship?, occurred_at?, recorded_at?}` 数组
   - `documents`：`{id?, source, text, score?}` 数组
   - `timings_ms`：`{memory_ms, documents_ms, total_ms}`
   - `degraded`：`boolean`
@@ -326,6 +329,25 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/jobs/<job_id>
 
 - **[企业账户对接与租户集成指南](docs/ENTERPRISE_ACCOUNT_INTEGRATION.zh-CN.md)**（[English](docs/ENTERPRISE_ACCOUNT_INTEGRATION.md)）—— 架构与身份映射图、三种集成模式对比（原生自建账户、外部租户投影、外部租户绑定已有语料库）、账号开通/停用/恢复 SOP、AMF 文档扇出、`context_pack` 接入、安全最佳实践、完整参数表与排错手册。
 - **[企业租户投影、同步与显式语料绑定](docs/TENANT_PROJECTION_AND_SYNC.zh-CN.md)**（[English](docs/TENANT_PROJECTION_AND_SYNC.md)）—— 服务密钥与 OIDC 投影细节，以及**显式语料绑定**：主密钥绑定与解绑（`POST/GET /api/tenant/bindings`、`POST /api/tenant/bindings/unbind`），以及原生一次性邀请码自助绑定（`POST /api/tenant/bindings/invites` → `POST /api/tenant/bindings/redeem`）。自动投影永不抢占原生 `tenants` ID；只有显式主密钥授权或有效邀请码才能把外部租户挂到已有原生语料库，解绑绝不删除任何数据。
+
+---
+
+## 记忆层级、规范 JSON 格式与容错清洗（`byrag-mem`）
+
+`byrag-mem`（`/v1/memory/*`）只保留**三种**记忆层级 —— 旧的 `wm` 和 `graph` 记忆层级已从代码中彻底移除，传入一律返回 **HTTP 422**（`preferences` 与 `stm` 按属主私有，`semantic` 在工作空间内共享）。这与 `byrag-rag` 的 Neo4j 文档知识图谱（`/graph/*`、`graph_search`、`graph_neighbors`、`graph_path`）完全无关，**文档图谱保持不变**。
+
+* **规范 JSON Schema**（`/search` 的 `hits[].data` 三层全带；`stm` 的 `/read` 数组项也正好是这 15 个键；`preferences` 的 `/read` 仍返回 `{key: 原生值}` 字典或单值；`semantic` 请用 `/search`，`/read` 返回 422）：
+  - `preferences` `data`（**11 键**）：`{key, value, type, user_id, valid_from, valid_until, recorded_at, created_at, updated_at, expires_at, entry_id}`。`value` 保留原生 JSON 类型（字符串 `"123"` 不会变成数字 `123`）；upsert 保留首次 `created_at`，`recorded_at`/`updated_at` 更新。
+  - `semantic` `data`（**15 键**）：`{text, category, tags, importance, source, user_id, occurred_at, valid_from, valid_until, recorded_at, created_at, expires_at, supersedes, relationship, entry_id}`（`user_id` 仅作来源记录，不会把 `semantic` 变成私有）。
+  - `stm` `data` / `/read` 项（**15 键**）：`{summary, content, covers_from_turn, covers_to_turn, round_id, conversation_id, key_points, occurred_at, occurred_from, occurred_to, recorded_at, created_at, expires_at, relationship, entry_id}`（`content` 恒等于 `summary`，新老调用方都能读）。
+* **双时态字段**（统一输出 UTC `YYYY-MM-DDTHH:MM:SSZ`；输入兼容带时区的 ISO 8601 和 Unix 秒时间戳）：`recorded_at` 是**系统记录时间**，`occurred_at` / `occurred_from` / `occurred_to` 是**事件发生时间**（未知就存 `null`，绝不瞎编），`valid_from` / `valid_until` 是**业务生效窗口**。查询参数 `as_of`（`recorded_at <= as_of`，“当时我们知道什么”）与 `valid_at`（“某事件时刻什么为真”）相互独立，可单独或组合使用。
+* **生命周期与新旧冲突**：默认在所有 `/read`、`/search`、`/retrieve` 中过滤已过期 TTL（`ttl_s` 或显式 `expires_at`，显式 `expires_at` 优先）与已被取代（`metadata.superseded_by`）的记录（采用 `min(500, max(limit*5, limit+100))` 超量预取再后过滤，不会少给结果；传 `include_superseded: true` 可查历史）。显式 `supersedes: [entry_id, ...]` 标记旧条目被谁取代，且**禁止跨用户取代他人私有记忆**（直接 403，绝不篡改受害者数据）。`auto_supersede: true` 只对单值关系（`hosted_in`、`deployed_in`、`reports_to`、`belongs_to`）自动取代同主体同关系但客体不同的旧 `semantic`，**绝不**自动取代 `depends_on` 等多值关系。
+* **`relationship` 字段（用字段表达关系，不复活 `graph` 记忆层）**：取值为 `null` 或 `{"subject": "...", "relation": "规范谓词", "object": "..."}`（自动归一化如 `"Depends On"` → `"depends_on"`、`"托管于"` → `"hosted_in"`，输入别名 `obj`/`predicate`/`rel` 兼容）。`/search` 与 `/retrieve` 支持 `entity`（匹配 `subject` 或 `object`，大小写不敏感）和 `relation` 过滤。
+* **宽容容错清洗（LLM 抽歪了也不会废掉整段记忆）**：`WriteRequest` 支持 `data`（兼容别名 `json`）或旧式 `content` / `metadata.key` / `metadata.value` / `metadata.stm_summary` 输入，统一规整为上述 JSON。非文本字段的格式瑕疵一律就地修复（非法时间戳 → `null`、倒置窗口 → `null`、字符串 `tags` 按逗号/空格切分、`category` 同义词归一未知归 `"fact"`、`importance` 夹在 `0..1`、`relation` 缺失补 `"related_to"`、三元组字符串解析或回退 `null`），并在 `metadata` 标记 `format_repaired: true` 和 `format_notes` —— **绝不因可修复的格式问题返回 422**。**仅以下情况返回 422**：① 已删除的 `wm`/`graph` 层级或 `target`（包括 `tiers` 里显式含 `wm`/`graph`）；② 经过所有兜底后正文仍为空或偏好 `key` 缺失；③ 非法查询过滤参数（如 `as_of`/`valid_at` 时间格式错）。
+* **兼容字段与存量数据保护**：`task_id`（和 `target`）仍作为可选字段保留在 `WriteRequest` / `ReadRequest` 上，只为让旧客户端发 `task_id` 不报未知字段错误；`task_id` 只作信息元数据，**绝不**创建 `wm/` 路径或路由到 `wm`。通过 SQL 和 Qdrant 双重 `tier` 白名单过滤与索引重建过滤，旧库里遗留的 `wm`/`graph` 向量与 Markdown 文件在升级后也绝不会被召回。
+* **独立格式校验脚本**：`BYRAG_MEM_URL=http://127.0.0.1:8010 MEMORY_SERVICE_API_KEY="$MEMORY_SERVICE_API_KEY" python3 scripts/validate_memory_format.py`（纯 Python 标准库、随机测试租户、`finally` 清理全部写入数据，退出码 0/1）。
+
+完整字段规则、`exclude_recent_turns` 零重叠语义与容错清洗表见 **[`docs/MEMORY_TIERS_AND_SCHEMAS.md`](docs/MEMORY_TIERS_AND_SCHEMAS.md)**。
 
 ---
 

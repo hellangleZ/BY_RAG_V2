@@ -61,6 +61,23 @@ pub fn validate(tool: &ToolSpec, args: &Value) -> Result<(), String> {
         Some(Constraint::ContextPackNonEmptyQuery) => {
             crate::context_pack::ContextPackInput::validate_args(&Value::Object(args.clone()))?;
         }
+        Some(Constraint::MemoryWriteBody) => {
+            let has_data = args.get("data").is_some_and(|v| !v.is_null());
+            let has_content = args
+                .get("content")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let meta_key = args
+                .get("metadata")
+                .and_then(|m| m.get("key"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_value = args.get("value").is_some()
+                || args.get("metadata").and_then(|m| m.get("value")).is_some();
+            if !(has_data || has_content || (meta_key && has_value)) {
+                return Err("memory_write needs `content` or `data`".to_string());
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -200,7 +217,7 @@ mod tests {
         );
         assert_eq!(
             check_tool("memory_write", json!({ "tier": "semantic" })).unwrap_err(),
-            "missing required argument `content`"
+            "memory_write needs `content` or `data`"
         );
         assert_eq!(
             check_tool("graph_path", json!({ "from": "a" })).unwrap_err(),
@@ -397,6 +414,9 @@ mod tests {
             }
             if tool.constraint == Some(Constraint::GraphSearchTarget) && args.is_empty() {
                 args.insert("query".to_string(), json!("k"));
+            }
+            if tool.constraint == Some(Constraint::MemoryWriteBody) {
+                args.insert("content".to_string(), json!("body"));
             }
             if tool.constraint == Some(Constraint::ContextPackNonEmptyQuery) {
                 args.insert("query".to_string(), json!("context query"));
