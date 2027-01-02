@@ -381,3 +381,7 @@ static/           # 60fps Canvas Graph Studio & Portal (no build step required)
 scripts/          # One-command full-stack deploy / smoke / parity scripts
 docs/             # Parity reference and full-stack deployment guides
 ```
+
+## Scaling model and worker capacity
+
+Scale Redis workers for independent ingestion jobs. Route generation, embeddings, reranking, Decision and optional AMF distillation to separate replica pools. The optional [deployment overlay](deploy/model-pool/README.md) adds round robin, per-replica overload thresholds and temporary removal of failing endpoints. Keep one writer per local state partition.

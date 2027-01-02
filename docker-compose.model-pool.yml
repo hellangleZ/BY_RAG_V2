@@ -1,0 +1,36 @@
+services:
+  model-pool:
+    image: caddy:2.11.9-alpine@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/data, /config, /tmp]
+    volumes:
+      - ./deploy/model-pool/Caddyfile:/etc/caddy/Caddyfile:ro
+    environment:
+      MODEL_MAX_INFLIGHT: ${MODEL_MAX_INFLIGHT:-32}
+      LLM_UPSTREAMS: ${LLM_UPSTREAMS:-127.0.0.1:1}
+      EMBEDDING_UPSTREAMS: ${EMBEDDING_UPSTREAMS:-127.0.0.1:1}
+      RERANK_UPSTREAMS: ${RERANK_UPSTREAMS:-127.0.0.1:1}
+      DECISION_UPSTREAMS: ${DECISION_UPSTREAMS:-127.0.0.1:1}
+      DISTILL_UPSTREAMS: ${DISTILL_UPSTREAMS:-127.0.0.1:1}
+
+  amf-distill-worker:
+    environment:
+      MEMORY_DISTILL_OPENAI_BASE_URL: ${DISTILL_BASE_URL:-${LLM_BASE_URL:-}}
+      MEMORY_DISTILL_OPENAI_API_KEY: ${DISTILL_API_KEY:-${LLM_API_KEY:-}}
+      MEMORY_DISTILL_MODEL: ${DISTILL_MODEL:-${LLM_MODEL:-}}
+    deploy:
+      replicas: ${DISTILL_WORKER_REPLICAS:-1}
+
+  byrag-worker:
+    deploy:
+      replicas: ${BYRAG_WORKER_REPLICAS:-1}
+    environment:
+      LOCAL_JOB_WORKERS: ${LOCAL_JOB_WORKERS:-4}
+      QUESTION_GEN_CONCURRENCY: ${QUESTION_GEN_CONCURRENCY:-4}
+
+  byrag-api:
+    environment:
+      QUESTION_GEN_CONCURRENCY: ${QUESTION_GEN_CONCURRENCY:-4}
