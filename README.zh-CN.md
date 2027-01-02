@@ -6,21 +6,98 @@
 
 问“OrcaPay 周五能上线吗？”手册可能只写了“EastCluster 周五冻结发布”。直接搜产品名很容易错过这条规定。
 
-| 能力 | 如何解决这个问题 | 如何验证 |
-|---|---|---|
-| **Ontology 本体约束** | 定义服务、集群与部署方向。沿部署关系找到 EastCluster，再回到手册 | 核对租户 Schema 版本、允许的端点和原文 |
-| **Q2Q 问题匹配** | 入库时生成“哪天禁止发布”等问题。用问题找问题，再取回关联段落 | 查看问题向量通道和实际引用，生成问题只负责导航 |
-| **Decision 路由加速** | 选路与查询向量化并行，按问题决定是否启用关键词、图谱、重排 | 查看路由来源、各阶段耗时和回退。远程路由等待上限 1 秒，整次请求另计 |
+| 核心能力 | 对业务的价值 |
+|---|---|
+| **Ontology 本体约束** | 企业定义服务、集群和部署关系。Agent 沿着 OrcaPay 的部署关系找到 EastCluster，再引用集群手册中的冻结条款。 |
+| **Q2Q 问题匹配** | 把员工口中的“能上线吗”和制度隐含的“哪些时段禁止发布”匹配起来，答案仍有原文可查。 |
+| **Decision 路由加速** | 在分析问题的同时计算查询向量，按需选择关键词、图谱和重排，减少简单问题的等待。 |
+
+## 一个问题，如何找到没有提到产品名的原文？
+
+```mermaid
+flowchart TD
+    Q["OrcaPay 周五能上线吗？"] --> D["Decision 选择检索通道"]
+    Q --> V["并行计算问题向量"]
+    D --> S["检索当前租户的共享资料"]
+    V --> S
+    S --> A["Ontology 本体与图谱<br/>OrcaPay 部署在 EastCluster"]
+    S --> B["Q2Q 问题匹配<br/>什么时候冻结发布？"]
+    S --> C["正文向量与 BM25<br/>周五发布窗口"]
+    A --> R["融合段落排名 · 按需重排"]
+    B --> R
+    C --> R
+    R --> P["运维手册第 4 节 · EastCluster 周五冻结发布"]
+    classDef focus fill:#dcfce7,stroke:#15803d,color:#14532d
+    class P focus
+```
+
+**相比只按正文向量找相似段落，多了什么？** 上图以共享库为例。问题里缺少集群名，图谱补出部署关系。用户说“上线”，手册写“冻结发布”，Q2Q 用两种问法找到同一段。简单问题可以跳过额外通道。最终引用来自手册，业务系统仍需核对是否有例外审批。
+
+## 开发者如何接入自己的应用？
+
+```mermaid
+flowchart TD
+    A["全库共享的手册"] --> B["索引原文与问题<br/>按需构建关系图谱"]
+    C["受限文件"] --> D["提交候选并同步读权<br/>按范围和时间发布"]
+    B --> E["BY_RAG · 为调用者检索可读依据"]
+    D --> E
+    E --> F["POST /api/retrieve<br/>返回段落给自有模型"]
+    E --> G["POST /api/query<br/>生成带引用的回答"]
+    E --> H["MCP 工具<br/>接入现有 Agent"]
+```
+
+**按产品需要选择输出。** 自研应用从 `source_documents` 展示原文，聊天界面可使用 `/api/query/stream` 流式回答，已有 Agent 可以通过 MCP 调用。受控文档只在授权集合内检索，不进入共享图谱或公共问题建议。
 
 [产品原理与控制台实操](docs/PRODUCT_GUIDE.zh-CN.md) · [企业导入、版本与权限](docs/ENTERPRISE_INGESTION.zh-CN.md) · [本体与事实契约](docs/FACT_SCHEMA.zh-CN.md) · [Agent-MemoryForge](https://github.com/hellangleZ/Agent-MemoryForge)
 
 BY_RAG 可独立提供文档检索与问答。需要跨会话保留决定与偏好时接入 AMF。Agent 应分别展示“团队计划周五上线”和“手册要求冻结”，拿到例外审批再行动。
 
----
+## 谁能查到哪一版制度？
 
-> **企业 IAM / 多租户系统对接？** 请阅读 [**企业账户对接与租户集成指南**](docs/ENTERPRISE_ACCOUNT_INTEGRATION.zh-CN.md)（[English](docs/ENTERPRISE_ACCOUNT_INTEGRATION.md)）—— 涵盖原生账号、外部租户投影、把外部租户绑定到已有 BY_RAG 语料库（主密钥绑定或一次性邀请码自助绑定）三种模式对比、账号生命周期与停用 SOP、AMF 文档扇出与 `context_pack`。
+**巴黎团队问“周五可以上线吗？”** 总部制度 v2 要求周五冻结。法国分支已批准 v3，允许完成审批的项目在周五上线，3 月 1 日起生效。2 月底查询仍需遵守冻结要求。3 月起，选择法国业务范围的员工能看到当地例外条款，其他地区继续执行总部制度。两次查询都要先有阅读权限。
 
-**受控文档与企业连接器**见 [PR #21](https://github.com/hellangleZ/BY_RAG_V2/pull/21) 的[分范围发布与回滚](https://github.com/hellangleZ/BY_RAG_V2/blob/48773255a40281712d2a1daea885cc9dd99b9440/docs/DOCUMENT_VERSIONS.md)和 [Python SDK](https://github.com/hellangleZ/BY_RAG_V2/blob/48773255a40281712d2a1daea885cc9dd99b9440/connectors/python/README.md)。首批为委托 Microsoft Graph 和挂载文件共享的试点适配器。旧共享入口不会继承文件权限。
+[![全球和法国发布制度的生效时间线，以及撤权后的查询结果](docs/assets/policy-timeline-zh.png)](docs/assets/policy-timeline-zh.png)
+
+### 让企业的阅读权限跟着资料走
+
+企业可以沿用已有身份系统，把员工映射到对应租户和知识库。**租户决定可进入的知识库，文档权限决定能读的内容，业务范围决定适用的版本。** 员工选择法国范围也无法获得额外阅读权限。
+
+| 资料来源 | 如何确定读者 | 适合的业务场景 |
+|---|---|---|
+| 直接上传 | 初始仅创建者可读，所有者可指定同库读者 | 法务先审阅合同，再向项目成员开放 |
+| Microsoft 365 | Microsoft Graph 以员工委托身份读取 SharePoint 或 OneDrive 文件，只为实际能下载该文件的绑定员工同步读权 | 给员工的助手接入本人可读的团队资料 |
+| 文件服务器 | 通过员工的 SMB 挂载会话打开文件，为绑定员工同步读权 | 保留部门共享盘和现有文件访问控制 |
+| 自有业务系统 | 通过开放 SDK 同步用户、组、拒绝规则、继承来源和授权有效期。连接器负责计算父目录或业务角色带来的有效权限 | 财务文件夹授权给整个财务组，单份文件仍可排除特定成员 |
+
+例如，Alice 通过财务组继承了文件夹的阅读权，Bob 被该文件单独拒绝。通过 SDK 同步这些规则后，拒绝优先，Bob 查不到正文。Alice 调岗后，只需同步组成员变更，无需重新索引文档。**撤权同步后，旧引用和历史查询也无法再取回正文。** 已经下载的副本仍由企业管理。
+
+Graph 和 SMB 内置连接器按单个员工的实际访问权定期同步，默认授权有效期为 5 分钟。源端变更到同步完成之间有时间差。权限快照缺失、过期或标记为不完整时，系统停止返回该来源文件。需要全员权限表、嵌套组或目录继承时，通过 SDK 对接企业授权系统。
+
+> **导入前先选择共享范围。** 受限资料请使用受控文档。兼容共享库的批量构建和 URL 导入面向全库读者，不继承文件权限。迁移时需一并处理共享库里的旧副本。
+
+### 从草稿、发布到回滚
+
+1. **同名文件独立管理。** 两个部门各上传一份 `policy.txt`，各自保留文档 ID、读者和历史。从已有文档选择“提交修订”，即使文件改名，也能沿用原文档 ID。
+2. **把审核与生效分开。** 索引完成后得到候选版本。负责人核对正文、提交人、变更说明和内容指纹，选择适用范围与起止时间，再明确发布。回滚会新增一条发布记录，保留原记录和原因。
+3. **给出可追溯的答案。** 默认查询当前生效的全球版。指定地区时，该地区的有效版优先，否则沿用有效的全球版。历史查询沿用今天的权限。引用可追溯到文档、修订、发布记录和原文段落。
+4. **冲突交给有权决定的人。** 两人同时基于旧版本发布时，系统拒绝过期提交。同一文档同一范围出现冲突时停止选版。两份独立制度都命中且互相矛盾时，业务负责人应核对两处原文和例外审批，不能靠上传时间裁决。
+
+**控制台中的版本历史** · 前两行的文档 ID 相同，展示改名后的生效版和可回滚的旧版。第三行虽然同名，却有独立的发布历史。点击图片查看原图。
+
+[![控制台展示生效版、历史版、独立同名文件和回滚操作](docs/assets/revision-history.png)](docs/assets/revision-history.png)
+
+[发布与回滚操作手册](docs/DOCUMENT_VERSIONS.md) · [连接器和开放 SDK](connectors/python/README.md) · [企业身份与租户接入](docs/ENTERPRISE_ACCOUNT_INTEGRATION.zh-CN.md) · [控制台图解](docs/PRODUCT_GUIDE.zh-CN.md)
+
+## 企业扩容与运维分工
+
+入库积压时可以增加 Redis 任务消费者，处理相互独立的任务。在线检索可并行运行选路和问题向量化，批量入库可分别调节问题生成与向量请求的并发。
+
+| 责任方 | 职责 |
+|---|---|
+| BY_RAG 应用层 | 请求并发、队列消费、模型接口调用、租户隔离和业务写入一致性 |
+| 企业平台或托管服务商 | 数据库、Redis、Qdrant、Neo4j 的集群部署、复制、选主、故障转移、备份恢复与容量规划 |
+
+企业提供兼容的服务地址、凭据和网络策略。部署前需核对客户端支持的协议与故障切换方式。随附 Compose 使用单实例依赖。语料库 SQLite 与发布记录由所属实例管理。同一分区应保留单一写入者。多机扩展可按租户分区并固定路由，不能通过共享 SQLite 目录获得多主写入能力。
 
 ## 核心亮点
 
@@ -125,7 +202,7 @@ TOKEN=$(curl -s -X POST http://localhost:8000/api/auth/token \
   -d 'username=alice&password=Passw0rd!2027' | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
 ```
 
-### 模式 A：你自己有 LLM —— 用 `/api/retrieve`（不调 LLM，毫秒级）
+### 模式 A：你自己有 LLM —— 用 `/api/retrieve`（只取证据）
 
 ```bash
 curl -X POST http://localhost:8000/api/retrieve \
@@ -133,7 +210,7 @@ curl -X POST http://localhost:8000/api/retrieve \
   -d '{"question":"RadixAttention 如何复用 KV 缓存？","top_k":5,"use_bm25":true,"use_graph":true}'
 ```
 
-返回 `source_documents`、`related_questions`、`graph_context`、`graph_enhanced` 与 `routing_decision`。**此接口不调用 LLM**。
+返回 `source_documents`、`related_questions`、`graph_context`、`graph_enhanced` 与 `routing_decision`。此接口跳过答案生成。设置 `auto_route: false` 可关闭 Decision 自动选路。
 
 ### 模式 B：用我们的 LLM 直接出答案 —— `/api/query` 或 `/api/query/stream`
 
@@ -178,7 +255,7 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/jobs/<job_id>
 | 分组 | 端点 | 说明 |
 |---|---|---|
 | 认证与租户 | `POST /api/auth/register`, `POST /api/auth/token`, `GET /api/me`, `GET`/`POST /api/tenant/users` | OAuth2 表单 & JSON 登录、JWT、bcrypt |
-| 检索与问答 | `POST /api/retrieve`, `POST /api/query`, `POST /api/query/stream` | `/api/retrieve` 不调 LLM；问答支持 `reasoning_effort`、`groundedness`、SSE 流式 |
+| 检索与问答 | `POST /api/retrieve`, `POST /api/query`, `POST /api/query/stream` | `/api/retrieve` 跳过答案生成，可启用 Decision 自动选路。问答支持 `reasoning_effort`、`groundedness`、SSE 流式 |
 | 文档入库 | `POST /api/build`, `POST /api/build/upload`, `POST /api/build-url` | `.txt` `.md` `.pdf` `.docx` `.csv`（UTF-8/BOM/GBK/GB18030 回退）、URL 防 SSRF、上下文分块、Q2Q |
 | 任务与集群 | `POST /api/jobs/build`, `POST /api/jobs/graph-build`, `GET /api/jobs`, `GET /api/jobs/{id}`, `GET /api/cluster/status` | 本地 + Redis 队列、崩溃恢复、Worker 心跳、死任务回收重投 |
 | 语料治理 | `GET /api/corpus/stats`, `GET /api/questions`, `GET /api/consistency`, `DELETE /api/corpus` | 清空语料保留本体 `ontology.json` 与任务暂存目录 |
