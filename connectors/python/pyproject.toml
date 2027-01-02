@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "byrag-connector"
+version = "0.1.0"
+requires-python = ">=3.10"
+description = "BY_RAG candidate ingestion and access synchronization"
+dependencies = []
+
+[project.scripts]
+byrag-sync = "byrag_sources:main"
+
+[tool.setuptools]
+py-modules = ["byrag_connector", "byrag_sources"]
