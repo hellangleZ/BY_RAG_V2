@@ -46,7 +46,7 @@ flowchart TD
 
 ## 从空库到可以引用
 
-这里展示原共享库的流程。部署 [PR #21](https://github.com/hellangleZ/BY_RAG_V2/pull/21) 后，普通文件上传默认先成为候选，需核对范围并另行发布，详见[新版截图与操作手册](https://github.com/hellangleZ/BY_RAG_V2/blob/48773255a40281712d2a1daea885cc9dd99b9440/docs/DOCUMENT_VERSIONS.md)。下方 JSON 示例用于可全库共享的资料。
+普通文件上传先创建候选，负责人核对范围与生效日期后发布。参见[版本历史与发布操作](DOCUMENT_VERSIONS.md)。下方共享库 JSON 示例只用于全库读者都可见的资料。
 
 在测试租户完成以下步骤。截图使用虚构账号与两份演示材料，点击打开原图。
 

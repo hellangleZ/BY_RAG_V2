@@ -2,21 +2,51 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-**BY_RAG helps agents find the rule that applies and show the passage behind it.** Three capabilities work together.
+**BY_RAG helps enterprise agents identify the applicable rule and cite the passage behind it.** An engineer asks whether OrcaPay can ship on Friday. The policy only mentions a release freeze on EastCluster. Three capabilities connect the question to the evidence.
 
-- **Ontology** defines which entities and directed relationships a tenant accepts. A service can lead to a cluster, then to the maintenance rule in a source document. Strict fact publication requires a saved schema.
-- **Q2Q** indexes questions a passage could answer. “Can I ship on Friday?” can match “When do releases freeze?” even when the policy uses different words. The passage remains the evidence.
-- **Decision** accelerates routing by running channel selection alongside query embedding. It can skip unnecessary graph or reranking work. A one-second remote routing deadline bounds that step. Inspect timings and fallback status for your workload.
+- **Ontology** lets the enterprise define services, clusters and valid deployment relationships. The agent can follow OrcaPay’s deployment to EastCluster and find the relevant handbook.
+- **Q2Q** matches “Can we ship on Friday?” to questions the handbook answers, such as “When do releases freeze?” The answer cites the original passage.
+- **Decision** selects search channels while the query is being embedded. Straightforward questions can skip graph traversal or reranking to reduce latency.
 
 [Product walkthrough and screenshots](docs/PRODUCT_GUIDE.zh-CN.md) · [Enterprise ingestion and permissions](docs/ENTERPRISE_INGESTION.zh-CN.md) · [Ontology contract](docs/FACT_SCHEMA.zh-CN.md) · [Agent-MemoryForge](https://github.com/hellangleZ/Agent-MemoryForge)
 
 Run BY_RAG independently for document evidence. Pair it with AMF to remember decisions and preferences. A remembered rollout plan and a published freeze policy serve different purposes. Preserve both sources when they disagree.
 
----
+## Which policy can an employee rely on?
 
-> **Enterprise IAM / Tenant Integration?** See the [**Enterprise Account Integration Guide**](docs/ENTERPRISE_ACCOUNT_INTEGRATION.md) ([中文](docs/ENTERPRISE_ACCOUNT_INTEGRATION.zh-CN.md)) — native accounts vs external tenant projection vs binding external tenants to an existing BY_RAG corpus (master-key or one-time invite code), lifecycle SOPs, AMF fanout, and `context_pack`.
+**“Can our Paris team deploy on Friday?”** The global policy (v2) freezes Friday releases. France has approved an exception (v3) for projects with sign-off, effective 1 March. A February search still returns the freeze. From March, a search in the France business scope returns the exception. Other regions keep the global rule. The employee needs read access in every case.
 
-**Controlled documents and connectors.** See [the versioned guide](https://github.com/hellangleZ/BY_RAG_V2/blob/48773255a40281712d2a1daea885cc9dd99b9440/docs/DOCUMENT_VERSIONS.md) and [Python SDK](https://github.com/hellangleZ/BY_RAG_V2/blob/48773255a40281712d2a1daea885cc9dd99b9440/connectors/python/README.md) for the changes in [PR #21](https://github.com/hellangleZ/BY_RAG_V2/pull/21). The delegated Microsoft Graph and mounted file-share adapters are pilots. Existing shared ingestion does not inherit source permissions.
+[![Global and French release policies before and after 1 March, including the effect of revocation](docs/assets/policy-timeline.png)](docs/assets/policy-timeline.png)
+
+### Carry source permissions into search
+
+Connect your enterprise identity provider to map employees to a tenant and corpus. **The tenant determines the corpus, document permissions determine readership, and business scope selects the applicable revision.** Selecting France grants no additional access.
+
+| Source | How access follows the document | Business use |
+|---|---|---|
+| Direct upload | Only the creator can read it initially. The owner can name readers in the same corpus. | Legal reviews a contract before sharing it with the project team. |
+| Microsoft 365 | Microsoft Graph uses delegated access to SharePoint or OneDrive. The connector grants the mapped employee access only to files they can download. | An employee’s assistant can look up team documents on their behalf. |
+| File server | The connector opens files through the employee’s SMB mount and grants access to that mapped employee. | Departments keep their existing file shares and access controls. |
+| Internal systems | The open SDK accepts users, groups, exclusions, inheritance sources and expiry times. Your connector resolves effective permissions from parent folders or business roles. | Finance grants access to a folder with an exception for a specific file. |
+
+Suppose Alice inherits folder access through Finance and a file explicitly excludes Bob. Once the SDK syncs these rules, the exclusion takes precedence. Bob cannot retrieve the text. When Alice changes teams, updating group membership removes her access without reindexing. **Once revocation syncs, old citations and historical searches can no longer fetch the text.** Copies already delivered remain subject to your retention policies.
+
+The built-in Graph and SMB connectors sync one employee’s effective access per binding. Grants default to five minutes. Source changes take time to sync. Missing, expired or explicitly incomplete permission snapshots block access. For organization-wide permission lists, nested groups or directory inheritance, use the SDK to connect your authorization system.
+
+> **Choose the right import path.** Use controlled documents for restricted material. Legacy shared builds and URL imports expose content to the whole corpus without file permissions. Remove shared copies when migrating sensitive material.
+
+### Manage revisions, effective dates and rollback
+
+1. **Keep identical names separate.** Two departments can upload `policy.txt` independently. Each gets its own document ID, readers and history. Submit a revision from an existing document to keep its identity across a rename.
+2. **Schedule an approved change.** Indexing creates a candidate. The owner reviews the author, change note, fingerprint and text, selects a scope and effective window, then publishes. Rollback adds a release with a reason and preserves the original history.
+3. **Trace the answer.** Searches default to the current global release. An effective regional release takes precedence for that scope, with global fallback. Historical lookups still enforce current permissions. Citations identify the document, revision, release and passage.
+4. **Handle conflicting policies.** Stale publication attempts are rejected. Conflicting effective releases for one document in one scope stop selection. When separate policies surface contradictory terms, the business owner should review both passages and any approved exception before acting.
+
+**Inside the console** · The first two rows share a document ID across a rename. The third row shares a filename with the second but has its own release history. Click the screenshot for full resolution.
+
+[![Current revision, rollback action and independent document with the same filename in the Chinese console](docs/assets/revision-history.png)](docs/assets/revision-history.png)
+
+[Publication and rollback](docs/DOCUMENT_VERSIONS.md) · [Connectors and open SDK](connectors/python/README.md) · [Enterprise identity and tenancy](docs/ENTERPRISE_ACCOUNT_INTEGRATION.md) · [Console walkthrough](docs/PRODUCT_GUIDE.zh-CN.md)
 
 ## Highlights
 
