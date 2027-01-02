@@ -95,6 +95,54 @@ pub async fn prepare(
     question: &str,
     request: &RetrieveRequest,
 ) -> ApiResult<Prepared> {
+    for _ in 0..2 {
+        let before = publication_epoch(state, tenant_id)?;
+        let view=crate::corpus::governed::view();
+        let select=||->ApiResult<crate::corpus::governed::Selection>{
+            match state.corpus.get(tenant_id,false)? {
+                Some(db)=>db.selection(&view),
+                None=>Ok(Default::default()),
+            }
+        };
+        let selection=select()?;
+        let mut result = prepare_once(state, tenant_id, question, request, &selection).await?;
+        if select()? != selection {continue;}
+        for hit in &mut result.documents {
+            if let Some(key)=hit.id.as_deref().and_then(|s|s.strip_prefix("controlled:")){
+                let (rev,index)=key.split_once(':').ok_or_else(||ApiError::conflict("Invalid passage"))?;
+                let a=selection.get(rev).ok_or_else(||ApiError::conflict("Publication changed"))?;
+                hit.document_id=a.doc.clone();
+                hit.document_version=Some(a.version);
+                hit.document_revision=Some(a.revision.clone());
+                hit.chunk_index=index.parse().ok();
+                hit.publication=Some(json!({"release_id":a.release,"scope":a.scope,"starts_ms":a.starts,"ends_ms":a.ends}));
+            }
+        }
+        if before.is_some() {
+            let Some(corpus) = state.corpus.get(tenant_id, false)? else { continue };
+            if !corpus.stamp(&mut result.documents)? { continue; }
+        }
+        if before == publication_epoch(state, tenant_id)? {
+            return Ok(result);
+        }
+    }
+    Err(ApiError::conflict("Corpus changed during retrieval. Retry the question."))
+}
+
+fn publication_epoch(state: &AppState, tenant: &str) -> ApiResult<Option<String>> {
+    match state.corpus.get(tenant, false)? {
+        Some(corpus) => corpus.epoch(),
+        None => Ok(None),
+    }
+}
+
+async fn prepare_once(
+    state: &AppState,
+    tenant_id: &str,
+    question: &str,
+    request: &RetrieveRequest,
+    selected: &crate::corpus::governed::Selection,
+) -> ApiResult<Prepared> {
     let top_k = request.validated_top_k()? as usize;
     let use_bm25_flag = request.use_bm25.unwrap_or(false);
     let use_graph_flag = request.use_graph.unwrap_or(false);
@@ -106,7 +154,7 @@ pub async fn prepare(
         .map(|corpus| corpus.chunk_count().unwrap_or(0) > 0)
         .unwrap_or(false);
 
-    let bm25_available = has_corpus;
+    let bm25_available = has_corpus || !selected.is_empty();
     let rerank_available = state.rerank.is_configured();
     let decision_cfg = decision_client::config_for(state);
     let decision_configured = decision_cfg.url.as_deref().is_some_and(|u| !u.trim().is_empty());
@@ -188,6 +236,7 @@ pub async fn prepare(
             (GraphLookup::Skipped, None)
         }
     };
+    let query_vector=vector.as_ref().ok().and_then(|v|v.clone());
     let retrieval_started = Instant::now();
     let (retrieval_res, (graph_outcome, graph_elapsed)) = tokio::join!(
         retrieval::retrieve_prepared(state, tenant_id, question, pool, route.use_bm25, vector),
@@ -198,6 +247,23 @@ pub async fn prepare(
         timings_ms.insert("graph".to_string(), graph_ms);
     }
     let mut candidates = retrieval_res?;
+    if !selected.is_empty() {
+        let db=state.corpus.get(tenant_id,false)?.ok_or_else(||ApiError::conflict("Corpus changed"))?;
+        let visible=selected.clone();
+        let text=question.to_owned();
+        let lexical=route.use_bm25;
+        let channels=crate::util::blocking(move||db.search_selected(&visible,&text,query_vector.as_deref(),lexical,pool)).await?;
+        for channel in channels {
+            if let Some(existing)=candidates.channels.iter_mut().find(|c|c.name==channel.name) {
+                existing.hits.extend(channel.hits);
+                existing.hits.sort_by(|l,r|match existing.name {
+                    "bm25"=>r.bm25_score.partial_cmp(&l.bm25_score),
+                    "question_vector"=>l.question_distance.partial_cmp(&r.question_distance),
+                    _=>l.distance.partial_cmp(&r.distance),
+                }.unwrap_or(std::cmp::Ordering::Equal));
+            }
+        }
+    }
 
     let (graph_lookup_failed, graph_context_inner, graph_summary) = match graph_outcome {
         GraphLookup::Skipped => (false, None, None),
@@ -513,7 +579,9 @@ pub async fn run_query_inner(
     let auto_route = request.auto_route_flag();
     let check_ground = request.check_groundedness_flag();
 
-    let mut use_cache = query_cache_enabled(state);
+    // Publication windows and source ACLs can change without a content rebuild.
+    let mut use_cache = query_cache_enabled(state) && !state.corpus.get(tenant_id,false)?
+        .map(|db|db.controlled()).transpose()?.unwrap_or(false);
     let mut graph_version: Option<String> = None;
     if use_cache && (use_graph || auto_route) {
         graph_version = graph_revision(state, tenant_id).await;
@@ -525,6 +593,9 @@ pub async fn run_query_inner(
 
     let corpus_ver = state.corpus_versions.get_async(tenant_id).await;
     let mut flags = format!("v{corpus_ver};{}", cache_flags(request, top_k));
+    if let Some(epoch) = publication_epoch(state, tenant_id)? {
+        flags.push_str(&format!(";publication={epoch}"));
+    }
     flags.push_str(&format!(";model={}", model_cache_tag(state)));
     if let Some(gv) = &graph_version {
         flags.push_str(&format!(";gv={gv}"));

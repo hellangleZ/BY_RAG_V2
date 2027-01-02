@@ -441,12 +441,13 @@ async fn re_ingesting_a_document_replaces_its_chunks() {
     // 300 characters at size 100 with a 10-character overlap: four chunks.
     assert_eq!(first["detail"]["total_documents"], 4);
 
+    let (_, versions)=app.get("/api/corpus/versions",Some(&token)).await;
     // A shorter text: the last two chunks no longer exist.
     let (status, second) = app
         .post(
             "/api/build",
             Some(&token),
-            json!({ "documents": [{ "name": "notes.md", "text": "b".repeat(150) }], "chunk_sizes": "100" }),
+            json!({ "expected_revisions":{"notes.md":versions["versions"][0]["revision"]},"documents": [{ "name": "notes.md", "text": "b".repeat(150) }], "chunk_sizes": "100" }),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{second}");
@@ -460,7 +461,8 @@ async fn re_ingesting_a_document_replaces_its_chunks() {
     let deleted = &delete.body["filter"]["must"][1]["match"]["any"];
     assert_eq!(
         deleted,
-        &json!(["notes.md_size_100_chunk_2", "notes.md_size_100_chunk_3"])
+        &json!(["notes.md_size_100_chunk_0", "notes.md_size_100_chunk_1",
+            "notes.md_size_100_chunk_2", "notes.md_size_100_chunk_3"])
     );
     assert_eq!(delete.body["filter"]["must"][0]["match"]["value"], stats["tenant_id"]);
 

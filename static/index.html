@@ -187,6 +187,7 @@
                   <option value="12">12</option>
                 </select>
               </label>
+              <label class="select-pill">业务范围 <input id="business-scope" value="global" size="10" maxlength="96"></label>
               <p id="groundedness-note" role="note"><strong>忠实度核验</strong>会在回答生成后逐句检查原文或图谱是否支持回答。核验需要额外时间，不会改写回答。资料本身仍可能有误。</p>
             </div>
 
@@ -444,6 +445,9 @@
               <div class="muted">支持 .txt · .md · .pdf · .docx · .csv（≤ 30MB）</div>
             </div>
 
+            <p class="muted">每份文件独立新建。更新时从右侧选中原文档提交修订。成功索引后需另行发布。手工文档默认仅自己可读。</p>
+            <label>变更说明 <input id="change-note" placeholder="例如：调整华东区回滚观察期" maxlength="500" /></label>
+            <label class="checkbox-row"><input type="checkbox" id="build-q2q" />生成 Q2Q 问题（需配置模型）</label>
             <div id="selected-files-list" class="file-queue" style="margin:10px 0;"></div>
 
             <details style="margin:12px 0">
@@ -459,19 +463,20 @@
               <input id="build-chunk-sizes" type="text" value="1000" />
             </div>
 
-            <div class="checkbox-stack">
-              <label class="checkbox-row"><input type="checkbox" id="build-use-bm25" checked /><span>同步构建双语 BM25 索引</span></label>
-              <label class="checkbox-row"><input type="checkbox" id="build-also-graph" /><span>按当前本体同时抽取图谱（需后台执行）</span></label>
-              <label class="checkbox-row"><input type="checkbox" id="build-async-mode" checked /><span>后台异步执行（多机模式交由 Worker 集群消费）</span></label>
-            </div>
-
+            <p class="muted">受控文档自动建立关键词与向量索引。不会自动向公共图谱发布。</p>
             </details>
-            <button id="build-submit-btn" class="btn btn-primary btn-full" type="button" disabled>加入知识库</button>
+            <button id="build-submit-btn" class="btn btn-primary btn-full" type="button" disabled>提交候选版本</button>
+            <details style="margin-top:14px">
+              <summary>共享库后台导入（直接生效）</summary>
+              <p class="muted">仅用于本库所有人都有权查看的材料。此入口不支持候选审核、定时生效或源权限同步。</p>
+              <label class="checkbox-row"><input id="build-also-graph" type="checkbox">同时抽取共享图谱</label>
+              <button type="button" class="btn btn-ghost" id="direct-job">提交共享库任务</button>
+            </details>
             <div id="build-result" class="result-box hidden"></div>
 
             <hr class="divider" />
 
-            <h3>网页 URL 抓取入库</h3>
+            <h3>公开网页直接入库（全库共享）</h3>
             <form id="url-build-form" class="stack-form">
               <input id="url-input" type="text" placeholder="https://example.com/article" required />
               <label class="checkbox-row"><input type="checkbox" id="url-also-graph" /><span>同时抽取网页知识图谱</span></label>
@@ -482,11 +487,22 @@
 
           <div class="panel">
             <div class="panel-header">
-              <h3>知识库文件</h3>
+              <h3>当前可检索文件</h3>
               <button id="run-consistency-btn" class="btn btn-ghost btn-sm" type="button">一致性校验</button>
             </div>
             <div id="corpus-index-issue" class="result-box hidden" role="status"></div>
             <div id="indexed-files-list" class="indexed-list"></div>
+            <details id="version-panel" open><summary>受控文档 · 候选与发布记录</summary>
+              <p class="muted">在同一范围内，下一次发布生效时替代上一版。留空立即生效。回滚会追加发布事件。</p>
+              <div class="stack-form">
+                <label>发布范围 <input id="publish-scope" value="global" maxlength="96"></label>
+                <label>开始（本地时间） <input id="publish-start" type="datetime-local"></label>
+                <label>截止（可选） <input id="publish-end" type="datetime-local"></label>
+                <label>发布依据 <input id="publish-reason" placeholder="审批单号或回滚原因"></label>
+              </div>
+              <div id="document-versions" class="indexed-list"></div>
+              <pre id="version-preview" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow:auto"></pre>
+            </details>
             <div id="corpus-consistency-box" class="result-box hidden"></div>
 
             <hr class="divider" />

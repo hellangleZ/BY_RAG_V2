@@ -48,6 +48,15 @@ pub struct DocumentSource {
     /// Stable source identifier, chunk locator and immutable revision of the cited passage.
     #[serde(default)]
     pub document_id: String,
+    /// Publication sequence within this source, independent of business effective dates.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub document_version: Option<i64>,
+    /// Immutable publication token for optimistic updates.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub document_revision: Option<String>,
+    /// Effective publication and business scope, when the source is governed.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub publication: Option<Value>,
     /// Zero-based segment within the source when encoded in the upstream identifier.
     #[serde(default)]
     pub chunk_index: Option<usize>,
@@ -87,6 +96,9 @@ impl DocumentSource {
         let passage_revision = passage_revision(&doc.text);
         Self {
             document_id,
+            document_version: None,
+            document_revision: None,
+            publication: None,
             chunk_index,
             passage_revision,
             id: Some(doc.id),
@@ -236,7 +248,7 @@ pub async fn retrieve_with_embedding(
 }
 
 pub(crate) struct Candidates {
-    channels: Vec<Channel>,
+    pub(crate) channels: Vec<Channel>,
     related_questions: Vec<RelatedQuestion>,
     channel_errors: Vec<String>,
     fused_limit: usize,
@@ -281,6 +293,23 @@ pub(crate) async fn retrieve_prepared(
     let document_hits = unwrap_channel(CHANNEL_DOCUMENT_VECTOR, document_hits, &mut channel_errors);
     let lexical_hits = unwrap_channel(CHANNEL_BM25, lexical_hits, &mut channel_errors);
 
+    // Keep vector-only deployments working until this tenant uses local publication.
+    // The reservation file survives a clear, so failed remote deletes cannot revive data.
+    let managed = state.tenant_data.tenant_dir(tenant_id)?.join(".publication.lock").exists();
+    let (question_hits, document_hits) = if let Some(corpus) = state.corpus.get(tenant_id, false)? {
+        blocking(move || {
+            let mut docs = document_hits;
+            let mut questions = question_hits;
+            if managed || corpus.has_versions()? {
+                corpus.filter_live(&mut docs, &mut questions)?;
+            }
+            Ok((questions, docs))
+        }).await?
+    } else if managed {
+        (Vec::new(), Vec::new())
+    } else {
+        (question_hits, document_hits)
+    };
     let related_questions = related_questions(&question_hits);
     let question_channel = match resolve_question_hits(state, tenant_id, &question_hits, &document_hits).await? {
         Some(hits) => Channel {

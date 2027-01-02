@@ -2200,6 +2200,8 @@ pub async fn execute_job_payload(
                 state,
                 tenant_id,
                 &validated_paths,
+                serde_json::from_value(payload.get("display_names").cloned().unwrap_or_else(||json!({}))).map_err(|_|ApiError::unprocessable("Invalid display_names"))?,
+                serde_json::from_value(payload.get("expected_revisions").cloned().unwrap_or_else(||json!({}))).map_err(|_|ApiError::unprocessable("Invalid expected_revisions"))?,
                 chunk_sizes,
                 use_bm25,
                 generate_questions,
@@ -2284,6 +2286,8 @@ async fn run_build_corpus(
     state: &Arc<AppState>,
     tenant_id: &str,
     saved_paths: &[PathBuf],
+    display_names: std::collections::HashMap<String,String>,
+    expected_revisions: std::collections::HashMap<String,String>,
     chunk_sizes: Vec<usize>,
     use_bm25: bool,
     generate_questions: bool,
@@ -2335,6 +2339,8 @@ async fn run_build_corpus(
         chunk_sizes.clone(),
         use_bm25,
         generate_questions,
+        expected_revisions,
+        display_names,
         Some(ingest_cb),
     )
     .await?;
@@ -2715,6 +2721,7 @@ pub async fn submit_build_endpoint(
         // (Python `/api/jobs/build` enqueues 202 and workers execute, matching `fresh_db` PR #2 tests).
         check_build_rate_limit(&s, &tenant_id)?;
         let form = parse_multipart_upload(&s, req).await?;
+        if !form.submissions.is_empty() { return Err(ApiError::unprocessable("Use /api/documents/stage for candidates")); }
         if form.files.is_empty() {
             return Err(ApiError::unprocessable("At least one file is required."));
         }
@@ -2765,6 +2772,8 @@ pub async fn submit_build_endpoint(
 
         let payload = json!({
             "saved_paths": saved_paths,
+            "expected_revisions": form.expected_revisions,
+            "display_names": form.display_names,
             "tmp_dir": staging_dir.to_string_lossy(),
             "chunk_sizes": chunk_sizes,
             "vectorizer_params": server_vectorizer_params(&s),

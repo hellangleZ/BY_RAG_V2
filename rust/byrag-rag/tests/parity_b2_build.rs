@@ -51,12 +51,13 @@ async fn json_build_replaces_documents_and_matches_rust_contract() {
     assert_eq!(dup["status"], "No new documents to process.", "{dup}");
     assert_eq!(app.mock.count("embeddings"), before_emb);
 
+    let (_, v) = app.get_json("/api/corpus/versions", Some(&token)).await;
     // Changed text with same doc_id -> replace-by-name (stale chunks removed).
     let (status, second) = app
         .post_json(
             "/api/build",
             Some(&token),
-            json!({"documents": [{"name": "notes.md", "text": "b".repeat(150)}], "chunk_sizes": "100"}),
+            json!({"expected_revisions":{"notes.md":v["versions"][0]["revision"]},"documents": [{"name": "notes.md", "text": "b".repeat(150)}], "chunk_sizes": "100"}),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{second}");
@@ -402,12 +403,17 @@ async fn incremental_hash_dedup_skips_identical_and_embeds_only_new() {
         "only new chunk embedded"
     );
 
-    // Same filename with DIFFERENT hash -> disambiguated `<stem>_<hash8><ext>`, both coexist.
+    let (_, v) = app
+        .get_json("/api/corpus/versions?source=doc1.txt", Some(&token))
+        .await;
+    let expected = json!({"doc1.txt":v["versions"][0]["revision"]}).to_string();
+    // Same source, new bytes. History is outside the live corpus.
     let (status, r3) = app
         .post_multipart(
             "/api/build",
             Some(&token),
             &[
+                ("expected_revisions", None, expected.as_bytes()),
                 (
                     "files",
                     Some("doc1.txt"),
@@ -421,8 +427,8 @@ async fn incremental_hash_dedup_skips_identical_and_embeds_only_new() {
         .await;
     assert_eq!(status, StatusCode::OK, "{r3}");
     assert_eq!(
-        r3["detail"]["total_documents"], 3,
-        "append keeps earlier doc1 chunks"
+        r3["detail"]["total_documents"], 2,
+        "only the latest doc1 chunks are live"
     );
     assert_eq!(r3["detail"]["bm25_enabled"], false);
     let (_, stats) = app.get_json("/api/corpus/stats", Some(&token)).await;
@@ -547,11 +553,22 @@ async fn multipart_llm_unconfigured_still_indexes_chunks() {
     );
     assert_eq!(res["total_questions"], 0);
     assert_eq!(res["total_documents"], 0);
-    assert_eq!(mock.count("qdrant.documents.upsert"), 0, "no Qdrant doc points committed");
+    assert_eq!(
+        mock.count("qdrant.documents.upsert"),
+        0,
+        "no Qdrant doc points committed"
+    );
     let user_files: Vec<_> = std::fs::read_dir(dir.path().join("td/tenant_a/documents"))
-        .map(|it| it.filter_map(|e| e.ok()).map(|e| e.file_name()).collect::<Vec<_>>())
+        .map(|it| {
+            it.filter_map(|e| e.ok())
+                .map(|e| e.file_name())
+                .collect::<Vec<_>>()
+        })
         .unwrap_or_default();
-    assert!(user_files.is_empty(), "no user files committed: {user_files:?}");
+    assert!(
+        user_files.is_empty(),
+        "no user files committed: {user_files:?}"
+    );
 }
 
 #[tokio::test]
@@ -690,4 +707,80 @@ async fn build_url_with_hooks_full_orchestration_and_graph_fail_open() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{res3}");
+}
+
+#[tokio::test]
+async fn history_is_explicit_tenant_local_and_survives_failed_replacement() {
+    let app = B2App::start(Options::default(), None).await;
+    let (tenant, token, _) = app.register("publisher").await;
+    let (_, other, _) = app.register("outsider").await;
+    let url = "/api/corpus/versions?source=policy.md";
+    let snapshot = format!("{url}&version=1");
+    let mut initial = json!({"documents":[{"name":"policy.md","text":"retiredalpha"}]});
+    let (s, _) = app
+        .post_json("/api/build", Some(&token), initial.clone())
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let corpus = app.state.corpus.get(&tenant, false).unwrap().unwrap();
+    let (_, v) = app.get_json(url, Some(&token)).await;
+    let expected = json!({"policy.md":v["versions"][0]["revision"]});
+    let id = corpus.chunk_ids_for_document("policy.md").unwrap()[0].clone();
+    let (s, _) = app
+        .post_multipart(
+            "/api/build",
+            Some(&token),
+            &[
+                ("expected_revisions", None, expected.to_string().as_bytes()),
+                ("files", Some("policy.md"), b"livebeta"),
+                ("generate_questions", None, b"false"),
+            ],
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, h) = app.get_json(url, Some(&token)).await;
+    assert_eq!(h["versions"][0]["version"], 2);
+    assert_eq!(h["versions"][0]["active"], true);
+    assert_eq!(h["versions"][1]["active"], false);
+    assert!(corpus.lexical_search("retiredalpha", 5).unwrap().is_empty());
+    assert!(corpus.chunks_by_ids(&[id]).unwrap().is_empty());
+    assert_eq!(
+        app.get_json(&snapshot, Some(&token)).await.1["chunks"][0]["text"],
+        "retiredalpha"
+    );
+    assert_eq!(
+        app.get_json(&snapshot, Some(&other)).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(app.get_json(url, None).await.0, StatusCode::UNAUTHORIZED);
+    // Republish old bytes as a new revision. The historical hash must not suppress it.
+    assert_eq!(
+        app.post_json("/api/build", Some(&token), initial.clone())
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    initial["expected_revisions"] = expected;
+    assert_eq!(
+        app.post_json("/api/build", Some(&token), initial.clone())
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    initial["expected_revisions"] = json!({"policy.md":h["versions"][0]["revision"]});
+    let (_, res) = app.post_json("/api/build", Some(&token), initial).await;
+    let (_, v) = app.get_json(url, Some(&token)).await;
+    assert_eq!(res["detail"]["new_files_processed_count"], 1);
+    app.mock
+        .always("embeddings", Reply::json(500, json!({"error":"offline"})));
+    let (s, _) = app
+        .post_json(
+            "/api/build",
+            Some(&token),
+            json!({"expected_revisions":{"policy.md":v["versions"][0]["revision"]},"documents":[{"name":"policy.md","text":"notpublished"}]}),
+        )
+        .await;
+    assert!(s.is_server_error());
+    let (_, h) = app.get_json(url, Some(&token)).await;
+    assert_eq!(h["versions"].as_array().unwrap().len(), 3);
+    assert_eq!(corpus.lexical_search("retiredalpha", 5).unwrap().len(), 1);
 }

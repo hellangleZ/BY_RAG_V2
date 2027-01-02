@@ -1113,14 +1113,15 @@ async fn m4_json_replace_clears_old_questions_in_sqlite_and_qdrant() {
         1
     );
 
-    // 2) Replace same doc_id with different text of same chunking (so chunk IDs are
-    // identical -> `stale` is empty!) with generate_questions=true -> LLM returns Q2.
+    let (_,versions)=app.send("GET","/api/corpus/versions",Some(&token),None).await;
+    // Same logical positions, different immutable vector keys.
     let (s2, r2) = app
         .send(
             "POST",
             "/api/build",
             Some(&token),
             Some(json!({
+                "expected_revisions":{"notes.md":versions["versions"][0]["revision"]},
                 "documents": [{"name": "notes.md", "text": "Banana bread uses ripe bananas flour butter sugar and eggs baked slowly."}],
                 "chunk_sizes": "1000",
                 "generate_questions": true
@@ -1163,6 +1164,7 @@ async fn m4_json_replace_clears_old_questions_in_sqlite_and_qdrant() {
         );
     }
 
+    let (_,versions)=app.send("GET","/api/corpus/versions",Some(&token),None).await;
     // 3) Replace again with generate_questions=false -> old questions cleared everywhere.
     let (s3, r3) = app
         .send(
@@ -1170,6 +1172,7 @@ async fn m4_json_replace_clears_old_questions_in_sqlite_and_qdrant() {
             "/api/build",
             Some(&token),
             Some(json!({
+                "expected_revisions":{"notes.md":versions["versions"][0]["revision"]},
                 "documents": [{"name": "notes.md", "text": "Completely different plain prose about mountain hiking trails in autumn."}],
                 "chunk_sizes": "1000",
                 "generate_questions": false

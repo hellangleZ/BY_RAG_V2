@@ -5,6 +5,7 @@
 //! `BYRAG_ALLOW_ANON=1` the protected routes accept unauthenticated requests
 //! under the `anonymous` tenant instead; this is a development switch.
 
+mod documents;
 use std::sync::Arc;
 
 use axum::extract::{Query, Request, State};
@@ -43,6 +44,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/query/stream", post(query_stream))
         .route("/api/retrieve", post(retrieve))
         .route("/api/passage", post(passage))
+        .route("/api/corpus/versions", get(versions))
+        .route("/api/documents", get(documents::catalog))
+        .route("/api/documents/stage", post(documents::stage))
+        .route("/api/documents/publish", post(documents::publish))
+        .route("/api/documents/readers", post(documents::readers))
+        .route("/api/documents/acl", post(documents::acl))
+        .route("/api/documents/groups", post(documents::groups))
         .route("/api/build", post(crate::ingest_pipeline::build_endpoint))
         .route(
             "/api/build/upload",
@@ -138,8 +146,12 @@ async fn require_auth(
                 if let Some(marker) = resolved.projection_auth {
                     request.extensions_mut().insert(marker);
                 }
+                let view = match documents::request_view(&request, &resolved.principal) {
+                    Ok(view) => view,
+                    Err(error) => return error.into_response(),
+                };
                 request.extensions_mut().insert(Caller(resolved.principal));
-                next.run(request).await
+                crate::corpus::governed::VIEW.scope(view, next.run(request)).await
             }
             Err(error) => error.into_response(),
         };
@@ -280,6 +292,25 @@ async fn retrieve(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct VersionsQuery {
+    source: Option<String>,
+    version: Option<i64>,
+}
+
+async fn versions(State(state): State<Arc<AppState>>, Query(q): Query<VersionsQuery>, request: Request) -> ApiResult<Json<Value>> {
+    let principal = caller(request.extensions())?;
+    if q.version.is_some() && q.source.is_none() {
+        return Err(ApiError::unprocessable("Specify source with version"));
+    }
+    match state.corpus.get(&principal.tenant_id, false)? {
+        Some(corpus) => crate::util::blocking(move || corpus.history(q.source, q.version)).await.map(Json),
+        None if q.version.is_some() => Err(ApiError::not_found("Unknown document version")),
+        None => Ok(Json(json!({"versions":[]}))),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PassageRequest {
     id: String,
     passage_revision: String,
@@ -302,8 +333,11 @@ async fn passage(State(state): State<Arc<AppState>>, request: Request) -> ApiRes
         .corpus
         .get(&principal.tenant_id, false)?
         .ok_or_else(missing)?;
-    let chunks = crate::util::blocking(move || corpus.chunks_by_ids(&[req.id])).await?;
-    let chunk = chunks.into_iter().next().ok_or_else(missing)?;
+    let view=crate::corpus::governed::view();
+    let chunk=crate::util::blocking(move || {
+        if req.id.starts_with("controlled:") {return corpus.resolve_controlled(&req.id,&view);}
+        corpus.chunks_by_ids(&[req.id])?.into_iter().next().ok_or_else(missing)
+    }).await?;
     if crate::retrieval::passage_revision(&chunk.text) != req.passage_revision {
         return Err(ApiError::conflict("The cited passage has changed"));
     }
@@ -394,7 +428,21 @@ async fn corpus_stats(
     let tenant_id = principal.tenant_id.clone();
     let corpus = state.corpus.get(&tenant_id, false)?;
     let stats = match corpus {
-        Some(corpus) => crate::util::blocking(move || corpus.stats(&tenant_id)).await?,
+        Some(corpus) => {
+            let view=crate::corpus::governed::view();
+            crate::util::blocking(move || {
+                let mut stats=corpus.stats(&tenant_id)?;
+                let selected=corpus.selection(&view)?;
+                for item in selected.values(){
+                    stats.files.push(format!("{} · {} · v{}",item.label,&item.doc[..8],item.version));
+                    stats.total_chunks+=corpus.visible_count(&item.revision)?;
+                    stats.file_count+=1;
+                    stats.ready=true;
+                    stats.bm25_available=true;
+                }
+                Ok(stats)
+            }).await?
+        },
         None => crate::corpus::CorpusStats {
             tenant_id: principal.tenant_id.clone(),
             ..Default::default()

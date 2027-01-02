@@ -478,7 +478,7 @@ impl QdrantClient {
             .iter()
             .map(|point| {
                 json!({
-                    "id": point_id(tenant_id, &point.question),
+                    "id": point_id(tenant_id, &json!([point.question, point.doc_ids]).to_string()),
                     "vector": point.vector,
                     "payload": {
                         "tenant_id": tenant_id,
