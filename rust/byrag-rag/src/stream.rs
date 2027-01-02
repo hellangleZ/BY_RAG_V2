@@ -229,9 +229,9 @@ pub fn stream_query(state: Arc<AppState>, tenant_id: String, request: QueryReque
     ensure_retrieval_requirements(&state, &tenant_id, request.use_bm25.unwrap_or(false))?;
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>(CHANNEL_CAPACITY);
-    tokio::spawn(async move {
-        produce(state, tenant_id, question, request, top_k, started, tx).await;
-    });
+    let view=crate::corpus::governed::view();
+    tokio::spawn(crate::corpus::governed::VIEW.scope(view,
+        produce(state, tenant_id, question, request, top_k, started, tx)));
 
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv()

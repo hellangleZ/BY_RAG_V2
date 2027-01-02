@@ -95,7 +95,20 @@ pub struct CorpusStats {
     pub unreferenced_points: Option<serde_json::Value>,
 }
 
+pub(crate) mod versions;
+pub(crate) mod governed;
+
 const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS document_versions (
+ source TEXT NOT NULL,
+ version INTEGER NOT NULL,
+ sha256 TEXT,
+ published TEXT,
+ snapshot TEXT NOT NULL,
+ revision TEXT NOT NULL,
+ display_name TEXT NOT NULL,
+ PRIMARY KEY(source, version)
+);
 CREATE TABLE IF NOT EXISTS documents (
   rowid        INTEGER PRIMARY KEY AUTOINCREMENT,
   id           TEXT NOT NULL UNIQUE,
@@ -135,6 +148,15 @@ CREATE TABLE IF NOT EXISTS questions (
   created_at   TEXT NOT NULL,
   UNIQUE (question, chunk_id)
 );
+CREATE INDEX IF NOT EXISTS idx_questions_chunk ON questions(chunk_id);
+CREATE INDEX IF NOT EXISTS idx_documents_source ON documents(source);
+CREATE VIEW IF NOT EXISTS publication_heads AS
+ SELECT source,version,sha256,published,revision,display_name FROM document_versions v
+ WHERE version=(SELECT max(version) FROM document_versions WHERE source=v.source)
+ UNION ALL
+ SELECT source,1,NULL,NULL,'legacy-' || min(created_at) || '-' || min(rowid),source
+ FROM documents d WHERE NOT EXISTS (SELECT 1 FROM document_versions WHERE source=d.source)
+ GROUP BY source;
 CREATE INDEX IF NOT EXISTS idx_questions_doc_id ON questions(doc_id);
 "#;
 
@@ -177,6 +199,7 @@ impl TenantCorpus {
             .map_err(|err| ApiError::internal("open corpus database", err))?;
         writer
             .execute_batch(SCHEMA_SQL)
+            .and_then(|()| writer.execute_batch(governed::SCHEMA))
             .map_err(|err| ApiError::internal("apply corpus schema", err))?;
         let mut readers = Vec::with_capacity(READER_POOL_SIZE);
         for _ in 0..READER_POOL_SIZE {
@@ -567,6 +590,7 @@ impl TenantCorpus {
 ///
 /// Ids are opaque elsewhere; a malformed id yields `(id, 0)`.
 pub(crate) fn split_chunk_id(id: &str) -> (String, usize) {
+    let id = id.strip_prefix("@rev:").and_then(|s| s.split_once(':')).map_or(id, |(_, raw)| raw);
     if let Some(chunk_at) = id.rfind("_chunk_") {
         let index = &id[chunk_at + "_chunk_".len()..];
         if let Ok(index) = index.parse::<usize>() {
@@ -604,6 +628,8 @@ impl TenantCorpus {
     /// Delete every chunk, question and FTS row for this tenant's local index (keeps the DB file/schema).
     pub fn clear_all(&self) -> ApiResult<()> {
         self.with_writer(|connection| {
+            connection.execute_batch("DELETE FROM revision_fts; DELETE FROM revision_chunks; DELETE FROM releases; DELETE FROM revisions; DELETE FROM directory_groups; DELETE FROM controlled_docs;")?;
+            connection.execute("DELETE FROM document_versions", [])?;
             connection.execute("DELETE FROM questions", [])?;
             connection.execute("DELETE FROM documents", [])?;
             connection.execute("INSERT INTO documents_fts(documents_fts) VALUES ('rebuild')", [])?;

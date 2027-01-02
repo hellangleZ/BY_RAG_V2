@@ -713,3 +713,25 @@ input:focus, textarea:focus, select:focus {
 .msg-meta .route-result, .msg-meta .badge-warn { white-space: normal; line-height: 1.5; }
 .query-times { margin-top: 10px; font-size: 12px; line-height: 1.7; color: var(--muted); }
 .query-times summary { cursor: pointer; }
+
+/* Candidate preparation and the release timeline. */
+#version-panel { margin: 1rem 0; }
+#version-panel summary { cursor: pointer; font-weight: 600; color: var(--text-strong); }
+#version-panel .muted { color: var(--text); margin: .8rem 0; }
+#version-panel .stack-form { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,195px),1fr)); }
+#version-panel label, #change-note { font-size: 13px; }
+#version-panel input, #change-note, #business-scope {
+  width: 100%; min-width: 0; margin-top: 4px; padding: 8px;
+  border-radius: 7px; border: 1px solid var(--border-strong);
+  background: var(--surface-2); color: var(--text-strong); font: inherit;
+}
+#business-scope { width: 7rem; margin: 0; padding: 3px; }
+[data-theme="dark"] input[type="datetime-local"] { color-scheme: dark; }
+#document-versions { margin-top: 12px; max-height: 560px; }
+#document-versions .panel { padding: 13px; background: var(--surface-2); overflow-wrap: anywhere; }
+#document-versions .panel p { font-size: 13px; margin-bottom: .45rem; }
+#document-versions .panel p:first-child { color: var(--text-strong); font-size: 15px; font-weight: 600; }
+#document-versions .panel[data-phase="生效"] { border-left: 3px solid var(--ok); }
+#document-versions .panel[data-phase="待生效"] { border-left: 3px solid var(--warn); }
+#document-versions .chip-btn { margin: 4px 5px 0 0; background: var(--surface); }
+#version-preview:not(:empty) { padding: 12px; margin-top: 10px; background: var(--bg-subtle); }

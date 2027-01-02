@@ -219,6 +219,8 @@ async fn b4_multipart_q2q_empty_keeps_pre_existing_documents_without_orphan_copi
     let upserts_before = app.mock.count("qdrant.documents.upsert");
     let chunks_before = app.chunk_count(&tenant).unwrap();
 
+    let (_,v)=app.get("/api/corpus/versions",Some(&token)).await;
+    let expected=json!({"keep.txt":v["versions"][0]["revision"]}).to_string();
     // 2) Same name, different content, Q2Q returns 0 questions -> zero commits, keep.txt intact.
     app.mock.always("llm.responses", responses_reply(" "));
     for _ in 0..2 {
@@ -227,6 +229,7 @@ async fn b4_multipart_q2q_empty_keeps_pre_existing_documents_without_orphan_copi
             "/api/build",
             &token,
             &[
+                ("expected_revisions",None,expected.as_bytes()),
                 ("files", Some("keep.txt"), b"Different content with the same name."),
                 ("chunk_sizes", None, b"200"),
             ],
@@ -341,7 +344,7 @@ async fn b4_json_replace_q2q_and_embedding_failure_preserve_prior_document_and_h
         .post(
             "/api/build",
             Some(&token),
-            json!({"documents": [{"name": "doc.txt", "text": "Replacement content v2 longer text."}], "chunk_sizes": "200", "generate_questions": true}),
+            json!({"expected_revisions":{"doc.txt":app.get("/api/corpus/versions",Some(&token)).await.1["versions"][0]["revision"]},"documents": [{"name": "doc.txt", "text": "Replacement content v2 longer text."}], "chunk_sizes": "200", "generate_questions": true}),
         )
         .await;
     assert_ne!(s1, StatusCode::OK, "{b1}");
@@ -362,7 +365,7 @@ async fn b4_json_replace_q2q_and_embedding_failure_preserve_prior_document_and_h
         .post(
             "/api/build",
             Some(&token),
-            json!({"documents": [{"name": "doc.txt", "text": "Replacement content v3 even longer text."}], "chunk_sizes": "200", "generate_questions": true}),
+            json!({"expected_revisions":{"doc.txt":app.get("/api/corpus/versions",Some(&token)).await.1["versions"][0]["revision"]},"documents": [{"name": "doc.txt", "text": "Replacement content v3 even longer text."}], "chunk_sizes": "200", "generate_questions": true}),
         )
         .await;
     assert_eq!(s2, StatusCode::OK, "{b2}");
@@ -382,7 +385,7 @@ async fn b4_json_replace_q2q_and_embedding_failure_preserve_prior_document_and_h
         .post(
             "/api/build",
             Some(&token),
-            json!({"documents": [{"name": "doc.txt", "text": "Replacement content v4 unique."}], "chunk_sizes": "200", "generate_questions": false}),
+            json!({"expected_revisions":{"doc.txt":app.get("/api/corpus/versions",Some(&token)).await.1["versions"][0]["revision"]},"documents": [{"name": "doc.txt", "text": "Replacement content v4 unique."}], "chunk_sizes": "200", "generate_questions": false}),
         )
         .await;
     assert_ne!(s3, StatusCode::OK, "{b3}");
@@ -400,7 +403,7 @@ async fn b4_json_replace_q2q_and_embedding_failure_preserve_prior_document_and_h
         .post(
             "/api/build",
             Some(&token),
-            json!({"documents": [{"name": "doc.txt", "text": long_text}], "chunk_sizes": "100", "generate_questions": false}),
+            json!({"expected_revisions":{"doc.txt":app.get("/api/corpus/versions",Some(&token)).await.1["versions"][0]["revision"]},"documents": [{"name": "doc.txt", "text": long_text}], "chunk_sizes": "100", "generate_questions": false}),
         )
         .await;
     assert_eq!(s_ok1, StatusCode::OK, "{b_ok1}");
@@ -416,7 +419,7 @@ async fn b4_json_replace_q2q_and_embedding_failure_preserve_prior_document_and_h
         .post(
             "/api/build",
             Some(&token),
-            json!({"documents": [{"name": "doc.txt", "text": "Tiny replacement."}], "chunk_sizes": "100", "generate_questions": true}),
+            json!({"expected_revisions":{"doc.txt":app.get("/api/corpus/versions",Some(&token)).await.1["versions"][0]["revision"]},"documents": [{"name": "doc.txt", "text": "Tiny replacement."}], "chunk_sizes": "100", "generate_questions": true}),
         )
         .await;
     assert_ne!(s_fail, StatusCode::OK);
@@ -428,7 +431,7 @@ async fn b4_json_replace_q2q_and_embedding_failure_preserve_prior_document_and_h
         .post(
             "/api/build",
             Some(&token),
-            json!({"documents": [{"name": "doc.txt", "text": "Tiny final version."}], "chunk_sizes": "100", "generate_questions": true}),
+            json!({"expected_revisions":{"doc.txt":app.get("/api/corpus/versions",Some(&token)).await.1["versions"][0]["revision"]},"documents": [{"name": "doc.txt", "text": "Tiny final version."}], "chunk_sizes": "100", "generate_questions": true}),
         )
         .await;
     assert_eq!(s_ok2, StatusCode::OK, "{b_ok2}");

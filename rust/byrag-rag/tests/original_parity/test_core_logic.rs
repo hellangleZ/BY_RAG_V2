@@ -598,25 +598,29 @@ async fn test_query_accepts_vectorizer_params() {
     assert!(st_q.embedding.all_inputs.iter().any(|s| s.starts_with("Query: ") && s.contains("QuantumPrefixToken")), "server EMBEDDING_QUERY_PREFIX must apply to query embedding: {:?}", st_q.embedding.all_inputs);
 }
 
-/// Hash disambiguation: uploading a DIFFERENT file under the SAME filename stores `<stem>_<hash8>.txt`
-/// and never clobbers the previous file (Python `core_logic.py` lines 310-315).
+/// Intentional departure from Python append semantics. Old content requires explicit history.
 #[tokio::test]
-async fn test_same_filename_different_content_disambiguated_by_hash8() {
+async fn test_same_filename_creates_a_revision() {
     let app = TestApp::start().await;
     let (_, token) = app.register_and_login("alice", "Secret123").await;
 
     let (s1, r1) = upload_txt(&app, &token, "notes.txt", "Original content alpha alpha alpha.", "100", true).await;
     assert_eq!(s1, 200, "{r1}");
 
-    let (s2, r2) = upload_txt(&app, &token, "notes.txt", "Different content beta beta beta.", "100", true).await;
+    let (conflict, _) = upload_txt(&app, &token, "notes.txt", "Different content beta beta beta.", "100", true).await;
+    assert_eq!(conflict,409);
+    let v=app.get("/api/corpus/versions",Some(&token)).await.json();
+    let expected=json!({"notes.txt":v["versions"][0]["revision"]}).to_string();
+    let r=app.multipart("POST","/api/build",Some(&token),
+        &[("expected_revisions",&expected),("chunk_sizes","100")],
+        &[("files","notes.txt",b"Different content beta beta beta.")]).await;
+    let (s2,r2)=(r.status,r.json());
     assert_eq!(s2, 200, "{r2}");
-    assert_eq!(r2["detail"]["total_documents"], json!(2), "second file with same name must NOT overwrite first file's chunks: {r2}");
-
+    assert_eq!(r2["detail"]["total_documents"], json!(1));
     let stats = app.get("/api/corpus/stats", Some(&token)).await.json();
-    let files: Vec<String> = stats["files"].as_array().unwrap().iter().filter_map(Value::as_str).map(str::to_string).collect();
-    assert_eq!(files.len(), 2, "two distinct stored filenames expected: {files:?}");
-    assert!(files.contains(&"notes.txt".to_string()));
-    assert!(files.iter().any(|f| f.starts_with("notes_") && f.ends_with(".txt") && f.len() == "notes_.txt".len() + 8), "disambiguated filename is `<stem>_<hash8>.txt`: {files:?}");
+    assert_eq!(stats["files"],json!(["notes.txt"]));
+    let old = app.get("/api/corpus/versions?source=notes.txt&version=1", Some(&token)).await.json();
+    assert_eq!(old["chunks"][0]["text"], "Original content alpha alpha alpha.");
 }
 
 /// Re-ingesting identical content when files were cleared vs same filename with different extension encodings.

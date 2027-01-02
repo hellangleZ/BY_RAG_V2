@@ -151,6 +151,7 @@ pub async fn clear_tenant_corpus(state: &AppState, tenant_id: &str) -> ApiResult
     validate_tenant_id(tenant_id)?;
     let lock = state.tenant_data.tenant_lock(tenant_id)?;
     let _guard = lock.lock().await;
+    let _publication = crate::corpus::versions::reserve(state, tenant_id)?;
 
     let tenant_dir = state.config.tenant_data_root.join(tenant_id);
 

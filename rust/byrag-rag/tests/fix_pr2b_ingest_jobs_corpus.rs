@@ -407,7 +407,7 @@ async fn pr2_build_rejects_invalid_chunk_sizes_before_any_service_or_staging() {
                 "/api/build",
                 &token,
                 &[
-                    ("files", Some(&format!("ok{}.txt", expected_sizes[0])), unique_content.as_bytes()),
+                    ("files", Some(&format!("ok{}.txt", expected_sizes.len())), unique_content.as_bytes()),
                     ("chunk_sizes", None, raw.as_bytes()),
                     ("generate_questions", None, b"false"),
                 ],

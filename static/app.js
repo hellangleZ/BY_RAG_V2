@@ -93,6 +93,7 @@
 
   async function apiFetch(path, options = {}) {
     const headers = new Headers(options.headers || {});
+    if (path.startsWith("/api/query") || path.startsWith("/api/retrieve") || path.startsWith("/api/corpus/stats")) headers.set("X-Business-Scope", $("#business-scope").value.trim() || "global");
     if (state.token) headers.set("Authorization", `Bearer ${state.token}`);
     const resp = await fetch(path, { ...options, headers });
     if (resp.status === 401 && state.token && !path.includes("/api/auth/")) {
@@ -127,6 +128,10 @@
   }
 
   function logout(msg) {
+    state.selectedFiles = [];
+    $("#document-versions").replaceChildren();
+    $("#version-preview").textContent = "";
+    renderSelectedFiles();
     state.token = "";
     state.user = null;
     rememberMerge(null);
@@ -268,7 +273,7 @@
     const channelLabel = { question_vector: "Q2Q", document_vector: "Vec", bm25: "BM25" };
     const pills = sources.map((s, idx) => {
       const score = s.rerank_score != null ? ` · ${s.rerank_score.toFixed(2)}` : (s.rrf_score != null ? ` · RRF ${s.rrf_score.toFixed(3)}` : "");
-      return `<button type="button" class="cite-pill" data-cite-idx="${idx}"><span class="cite-idx">[${idx + 1}]</span><span>${escapeHtml(s.source || s.id || "片段")}</span><span class="muted">${score}</span></button>`;
+      return `<button type="button" class="cite-pill" data-cite-idx="${idx}"><span class="cite-idx">[${idx + 1}]</span><span>${escapeHtml(s.source || s.id || "片段")}${s.document_version ? ` · v${Number(s.document_version)} · ${escapeHtml(s.document_id.slice(0,8))}` : ""}</span><span class="muted">${score}</span></button>`;
     });
     if (graphCtx && (graphCtx.entities?.length || graphCtx.relations?.length)) {
       pills.push(`<button type="button" class="cite-pill" data-cite-graph="1"><span class="cite-idx">[G]</span><span>${graphCtx.entities?.length || 0} 实体 · ${graphCtx.relations?.length || 0} 关系</span></button>`);
@@ -400,7 +405,7 @@
   async function submitStreamingQuery(loadingEl, bodyObj) {
     const resp = await fetch("/api/query/stream", {
       method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${state.token}` },
+      headers: { "X-Business-Scope": $("#business-scope").value.trim() || "global", "Content-Type": "application/json", Authorization: `Bearer ${state.token}` },
       body: JSON.stringify(bodyObj),
     });
     if (!resp.ok) {
@@ -1463,15 +1468,99 @@
         : (stats.index_issue ? "请到知识库查看异常" : "上传文档以启用检索");
 
       if (!stats.bm25_available) $("#opt-bm25").checked = false;
-      const buildBm25 = $("#build-use-bm25");
-      if (!buildBm25.dataset.edited) buildBm25.checked = stats.ready ? stats.bm25_available : true;
       $("#empty-upload-cta").classList.toggle("hidden", stats.ready || Boolean(stats.index_issue));
 
       const listEl = $("#indexed-files-list");
+      const { versions } = await apiFetch("/api/corpus/versions");
+      const labels = new Map(versions.filter(v => v.active).map(v => [v.source, v.display_name]));
       listEl.innerHTML = stats.files.length
-        ? stats.files.map((f) => `<div class="indexed-item"><span>${escapeHtml(f)}</span><span class="badge ${stats.ready ? "badge-ok" : "badge-warn"}">${stats.ready ? "已索引" : "待检查"}</span></div>`).join("")
+        ? stats.files.map((f) => `<div class="indexed-item"><span>${escapeHtml(labels.get(f) || f)}</span><span class="badge ${stats.ready ? "badge-ok" : "badge-warn"}">${stats.ready ? "已索引" : "待检查"}</span></div>`).join("")
         : `<div class="muted">暂无已索引文件</div>`;
+      if ($("#version-panel").open) await showVersions();
     } catch (err) { toast(`获取状态失败: ${err.message}`, "err"); }
+  }
+
+  async function showVersions() {
+    const panel = $("#document-versions");
+    const preview = $("#version-preview");
+    preview.textContent = "";
+    panel.textContent = "正在加载…";
+    try {
+      const { revisions, releases } = await apiFetch("/api/documents");
+      const scope = $("#publish-scope").value.trim();
+      panel.textContent = revisions.length ? "" : "暂无候选";
+      for (const v of revisions) {
+        const row = document.createElement("div");
+        row.className = "panel";
+        const history = releases.filter(r => r.document_id === v.document_id && r.scope === scope);
+        const head = history[0];
+        const current = history.find(r => r.starts_ms <= Date.now());
+        const records = history.filter(r => r.revision_id === v.revision_id);
+        const active = current?.revision_id === v.revision_id && (!current.ends_ms || current.ends_ms > Date.now());
+        const pending = records.some(r => r.starts_ms > Date.now());
+        const status = active ? "生效" : pending ? "待生效" : records.length ? "历史" : "本范围未发布";
+        const label = v.display_name + " · " + v.document_id.slice(0,8) + " · v" + v.version;
+        const line = text => {
+          const p = document.createElement("p");
+          p.textContent = text;
+          row.append(p);
+        };
+        row.dataset.phase = status;
+        line(label + " · " + status);
+        line(v.author + " · " + v.note + " · SHA-256 " + v.sha256.slice(0,12));
+        for (const r of records) line(r.scope + " · " + new Date(r.starts_ms).toLocaleString() + (r.ends_ms ? " 至 " + new Date(r.ends_ms).toLocaleString() : "") + " · " + r.actor + " · " + r.reason);
+        function action(title, fn) {
+          const btn = document.createElement("button");
+          btn.className = "chip-btn";
+          btn.type = "button";
+          btn.textContent = title;
+          btn.onclick = async () => {
+            btn.disabled = true;
+            try { await fn(); } catch (err) { toast(err.message, "err"); }
+            finally { btn.disabled = false; }
+          };
+          row.append(btn);
+        }
+        if (!v.origin) action("设置读者", async () => {
+          const input = window.prompt("输入同库用户名，以逗号分隔。留空仅自己可读。适用于该文档的所有版本。", v.readers.join(", "));
+          if (input == null) return;
+          const readers = [...new Set(input.split(",").map(s=>s.trim()).filter(Boolean))];
+          await apiFetch("/api/documents/readers", {method:"POST", headers:{"Content-Type":"application/json"},
+            body:JSON.stringify({document_id:v.document_id,expected_seq:v.acl_seq,readers})});
+          await showVersions();
+          toast("已更新读者");
+        });
+        if (!v.origin) action("查看正文", async () => {
+          const data = await apiFetch("/api/documents?revision_id=" + v.revision_id);
+          preview.textContent = label + "\n" + data.chunks.join("\n\n");
+          preview.scrollIntoView({block:"center"});
+        });
+        action("提交修订", () => {
+          const picker = document.createElement("input");
+          picker.type = "file";
+          picker.accept = ".txt,.md,.pdf,.docx,.csv";
+          picker.onchange = () => {
+            if (picker.files[0]) addFiles(picker.files, v);
+            $("#selected-files-list").scrollIntoView({block:"center"});
+          };
+          picker.click();
+        });
+        if (head?.revision_id !== v.revision_id) action(records.length ? "回滚到此版" : "发布", async () => {
+          const reason = $("#publish-reason").value.trim();
+          if (!reason || !scope) return toast("请填写发布范围与依据", "err");
+          const time = id => $(id).value ? new Date($(id).value).getTime() : null;
+          const start = time("#publish-start");
+          const end = time("#publish-end");
+          if (!window.confirm(`确认发布 ${label} 到 ${scope}？\n${start ? new Date(start).toLocaleString() : "立即生效"} · ${reason}`)) return;
+          await apiFetch("/api/documents/publish", { method:"POST", headers:{"Content-Type":"application/json"},
+            body: JSON.stringify({document_id:v.document_id, revision_id:v.revision_id, scope,
+              expected_release_id:head?.release_id || null, starts_ms:start, ends_ms:end, reason}) });
+          await refreshCorpusStats();
+          toast("已记录发布");
+        });
+        panel.append(row);
+      }
+    } catch (err) { panel.textContent = err.message; }
   }
 
   async function refreshJobs() {
@@ -1518,29 +1607,35 @@
 
   function renderSelectedFiles() {
     const queue = $("#selected-files-list");
-    $("#build-submit-btn").disabled = state.selectedFiles.length === 0;
-    queue.innerHTML = state.selectedFiles.map((f, i) => `
+    const keys = new Set(state.selectedFiles.map(f => f.base?.document_id || f.key));
+    const conflict = keys.size !== state.selectedFiles.length;
+    $("#build-submit-btn").disabled = !keys.size || conflict;
+    queue.innerHTML = state.selectedFiles.map(({file, key, base}, i) => `
       <div class="file-row">
-        <span>${escapeHtml(f.name)} <span class="muted">(${formatBytes(f.size)})</span></span>
+        <span>${escapeHtml(file.name)} · ${formatBytes(file.size)} · ${base ? "修订 " + escapeHtml(base.display_name) + " v" + Number(base.version) : "独立新建"} · ${escapeHtml(key.slice(0,8))}</span>
         <button type="button" class="icon-btn" data-remove-file="${i}">✕</button>
       </div>`).join("");
+    if (conflict) queue.insertAdjacentHTML("afterbegin", '<p role="alert">同一文档一次只能发布一份修订，请移除多余项。</p>');
+    else if (new Set(state.selectedFiles.map(f => f.file.name)).size < keys.size)
+      queue.insertAdjacentHTML("afterbegin", '<p role="alert">有重名文件，将按不同文档 ID 分别提交。</p>');
     queue.querySelectorAll("[data-remove-file]").forEach((btn) => {
       btn.addEventListener("click", () => { state.selectedFiles.splice(Number(btn.dataset.removeFile), 1); renderSelectedFiles(); });
     });
   }
 
-  function addFiles(fileList) {
+  function addFiles(fileList, base = null) {
     const allowed = [".txt", ".md", ".pdf", ".docx", ".csv"];
     for (const file of fileList) {
       const ext = "." + (file.name.split(".").pop() || "").toLowerCase();
       if (!allowed.includes(ext)) { toast(`不支持的格式: ${file.name}`, "err"); continue; }
-      if (state.selectedFiles.some((f) => f.name === file.name)) continue;
-      state.selectedFiles.push(file);
+      const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2,"0")).join("");
+      state.selectedFiles.push({ file, key: id + ext, base });
     }
     renderSelectedFiles();
   }
 
   function bindCorpus() {
+    $("#version-panel").addEventListener("toggle", e => { if (e.target.open) showVersions(); });
     const dz = $("#dropzone");
     const input = $("#file-input");
     dz.addEventListener("click", () => input.click());
@@ -1550,55 +1645,60 @@
     input.addEventListener("change", () => { addFiles(input.files); input.value = ""; });
     $$("[data-chunk]").forEach((btn) => btn.addEventListener("click", () => { $("#build-chunk-sizes").value = btn.dataset.chunk; }));
 
-    $("#build-use-bm25").addEventListener("change", e => { e.target.dataset.edited = "yes"; });
-    const graphOption = $("#build-also-graph");
-    const asyncOption = $("#build-async-mode");
-    graphOption.addEventListener("change", () => {
-      if (graphOption.checked) asyncOption.checked = true;
-      asyncOption.disabled = graphOption.checked;
+    $("#direct-job").addEventListener("click", async () => {
+      if (!state.selectedFiles.length || state.selectedFiles.some(f=>f.base)) {
+        return toast("请选择独立文件。受控修订不能直接共享。","err");
+      }
+      if (!window.confirm("将所选文件直接发布到整个共享库，不使用文档权限与候选审核。确认已取得共享授权？")) return;
+      const files = state.selectedFiles.slice();
+      const fd = new FormData();
+      const labels = Object.create(null);
+      for (const {file,key} of files) {
+        fd.append("files",file,key);
+        labels[key] = file.name;
+      }
+      fd.append("display_names", JSON.stringify(labels));
+      fd.append("chunk_sizes", $("#build-chunk-sizes").value.trim() || "1000");
+      fd.append("generate_questions",String($("#build-q2q").checked));
+      fd.append("also_build_graph",String($("#build-also-graph").checked));
+      try {
+        const job = await apiFetch("/api/jobs/build", {method:"POST",body:fd});
+        state.selectedFiles = state.selectedFiles.filter(f=>!files.includes(f));
+        renderSelectedFiles();
+        toast("已加入共享库队列 " + job.job_id);
+        await refreshJobs();
+      } catch (err) { toast(err.message, "err"); }
     });
-
+    $("#publish-scope").addEventListener("change", showVersions);
     $("#build-submit-btn").addEventListener("click", async () => {
-      if (!state.selectedFiles.length) return;
+      const note = $("#change-note").value.trim();
+      if (!note) return toast("请填写变更说明", "err");
       const btn = $("#build-submit-btn");
       const box = $("#build-result");
-      const asyncMode = $("#build-async-mode").checked;
       btn.disabled = true;
-      btn.textContent = asyncMode ? "提交任务中..." : "构建中...";
-      box.classList.add("hidden");
+      box.classList.remove("hidden");
+      box.textContent = "正在准备候选索引…";
       try {
         const fd = new FormData();
-        state.selectedFiles.forEach((f) => fd.append("files", f));
-        fd.append("chunk_sizes", $("#build-chunk-sizes").value.trim() || "1000");
-        fd.append("use_bm25", $("#build-use-bm25").checked ? "true" : "false");
-
-        if (asyncMode) {
-          fd.append("also_build_graph", $("#build-also-graph").checked ? "true" : "false");
-          const job = await apiFetch("/api/jobs/build", { method: "POST", body: fd });
-          box.textContent = `任务已入队 (${job.job_id})，右侧实时跟踪进度。`;
-          box.classList.remove("hidden");
-          state.selectedFiles = [];
-          renderSelectedFiles();
-          await refreshJobs();
-          toast("后台构建任务已启动");
-        } else {
-          const res = await apiFetch("/api/build", { method: "POST", body: fd });
-          box.textContent = `${res.status} · chunks=${res.detail?.total_documents ?? "-"}, questions=${res.detail?.total_questions ?? "-"}`;
-          box.classList.remove("hidden");
-          state.selectedFiles = [];
-          renderSelectedFiles();
-          await refreshCorpusStats();
-          loadSuggestedQuestions();
-          toast("知识库更新完成");
+        const labels = Object.create(null);
+        const submissions = Object.create(null);
+        const files = state.selectedFiles.slice();
+        for (const {file, key, base} of files) {
+          fd.append("files", file, key);
+          labels[key] = file.name;
+          submissions[key] = {note, client_key:base ? undefined : key, document_id:base?.document_id, base_revision:base?.revision_id};
         }
-      } catch (err) {
-        box.textContent = `失败: ${err.message}`;
-        box.classList.remove("hidden");
-        toast(err.message, "err");
-      } finally {
-        btn.textContent = "构建 / 增量更新索引";
-        btn.disabled = state.selectedFiles.length === 0;
-      }
+        fd.append("submissions", JSON.stringify(submissions));
+        fd.append("display_names", JSON.stringify(labels));
+        fd.append("generate_questions", String($("#build-q2q").checked));
+        fd.append("chunk_sizes", $("#build-chunk-sizes").value.trim() || "1000");
+        const result = await apiFetch("/api/documents/stage", {method:"POST",body:fd});
+        box.textContent = `已准备 ${result.candidates.length} 份候选，尚未发布。请在右侧核对正文、范围和生效时间。`;
+        state.selectedFiles = state.selectedFiles.filter(item => !files.includes(item));
+        $("#version-panel").open = true;
+        await refreshCorpusStats();
+      } catch (err) { box.textContent = err.message; }
+      finally { renderSelectedFiles(); }
     });
 
     $("#url-build-form").addEventListener("submit", async (e) => {
@@ -1614,7 +1714,7 @@
           body: JSON.stringify({
             url: $("#url-input").value.trim(),
             chunk_sizes: $("#build-chunk-sizes").value.trim() || "1000",
-            use_bm25: $("#build-use-bm25").checked,
+            use_bm25: true,
             also_build_graph: $("#url-also-graph").checked,
           }),
         });
