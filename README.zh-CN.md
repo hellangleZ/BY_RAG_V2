@@ -2,7 +2,17 @@
 
 [English](README.md) | **简体中文**
 
-**用 Rust 编写的高性能、多租户隔离混合检索（Hybrid RAG）、本体（Ontology）与知识图谱平台。**
+**BY_RAG 在授权语料中寻找可核对的原文，并通过租户本体约束知识图谱。**
+
+向量检索和重排可以服务多种任务。与 AMF 联用时，Agent 由 AMF 管理记忆的归属、版本和共享授权，图谱负责辅助寻找文档。已确认的项目事实可按租户本体严格校验后发布。参见[如何定义本体、发布事实并找回原文](docs/FACT_SCHEMA.zh-CN.md)。
+
+| 用户要做什么 | 建议入口 | 验证重点 |
+|---|---|---|
+| 换会话后沿用偏好和决定 | AMF `simple` 或 `byrag` | 身份、范围、有效版本和选入条目 |
+| 核对规则原文 | BY_RAG `/api/retrieve` | 原文片段、版本、适用范围和检索通道状态 |
+| 对照历史决定与现行规则 | AMF `/v1/memory/context`，开启文档查询 | 两类依据各有来源，冲突明确说明 |
+
+已有 BY_RAG MCP 客户端可以使用 `context_pack`。每轮选择一个上下文入口，避免重复取回同一批内容。
 
 BY_RAG_V2 将 **混合检索（Q2Q 问题匹配 + 向量检索 + 双语 BM25 + RRF 融合）**、**Ontology 驱动的知识图谱引擎（Neo4j）**、**逐条主张忠实度核验（groundedness）** 与 **60fps Canvas 知识图谱画布**融为一体，既可作为**独立的 RAG API 与 Web 控制台**运行，也可作为 **[Agent-MemoryForge (AMF)](https://github.com/hellangleZ/Agent-MemoryForge)** 的文档检索与记忆后端。
 

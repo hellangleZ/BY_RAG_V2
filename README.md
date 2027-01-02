@@ -2,7 +2,17 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-**A high-performance, tenant-isolated Hybrid RAG, Ontology & Knowledge Graph platform — written in Rust.**
+**BY_RAG retrieves verifiable passages from a tenant’s corpus and manages the ontology that governs its knowledge graph.**
+
+Agents can use the same search and reranking capabilities for different tasks. AMF owns memory scope, revision history and consent. Graph expansion is available for document discovery. Reviewed project facts can be published through a strict, versioned ontology contract. See the [schema and evidence guide in Chinese](docs/FACT_SCHEMA.zh-CN.md).
+
+| Goal | Start with | What to verify |
+|---|---|---|
+| Carry preferences and decisions into a new conversation | AMF `simple` or `byrag` | Identity, effective version, scope and selected entries |
+| Check a rule in the original text | BY_RAG `/api/retrieve` | Passage, revision, applicable source and channel status |
+| Compare a prior decision with a current rule | AMF `/v1/memory/context` with document lookup enabled | Separate sources and a clear explanation of any conflict |
+
+For an existing BY_RAG MCP client, `context_pack` remains available. Choose one context entry point per turn to avoid duplicate retrieval.
 
 BY_RAG_V2 combines **Hybrid Retrieval (Q2Q question matching + Vector search + Bilingual BM25 + RRF fusion)** with an **Ontology-driven Knowledge Graph engine (Neo4j)**, **claim-level groundedness verification**, and an interactive **60fps Canvas Knowledge Graph Studio**. It is designed to serve both as a **standalone RAG API & Web console** and as the **retrieval & memory backend for [Agent-MemoryForge (AMF)](https://github.com/hellangleZ/Agent-MemoryForge)**.
 

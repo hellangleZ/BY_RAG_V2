@@ -69,10 +69,7 @@ pub fn is_plausible_attribute_value(key: &str, value: &str) -> bool {
             return false;
         }
     }
-    if is_hex_hash {
-        return false;
-    }
-    true
+    !is_hex_hash
 }
 
 /// Validate and normalize entities and relations against `ontology`.

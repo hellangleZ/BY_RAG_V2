@@ -4,6 +4,7 @@
 //! request schemas with `extra="forbid"`, 422 validation before rate-limit consumption,
 //! per-tenant fixed-window limits honoring `DISABLE_RATE_LIMIT`, and exact response keys.
 
+mod facts;
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
@@ -51,6 +52,9 @@ pub fn graph_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
     let upload_body_cap = max_upload_bytes.saturating_add(MULTIPART_FRAMING_ALLOWANCE);
 
     Router::new()
+        .route("/graph/facts/schema", get(facts::schema))
+        .route("/graph/facts/publish", post(facts::publish))
+        .route("/graph/facts/retract", post(facts::retract))
         // Ontology management.
         .route(
             "/graph/ontology",
@@ -369,6 +373,8 @@ async fn put_ontology_endpoint(
     let value: Value = read_json_value(&parts.headers, body).await?;
     let ont = Ontology::from_value(&value).map_err(ApiError::unprocessable)?;
     require_tenant_rate_limit(&state, &principal.tenant_id, "rate:ontology:put", 30)?;
+    let lock = state.tenant_data.tenant_lock(&principal.tenant_id)?;
+    let _guard = lock.lock().await;
     let saved = save_tenant_ontology(&state, &principal.tenant_id, &ont)?;
     Ok(Json(saved.to_value()))
 }
@@ -389,6 +395,8 @@ async fn apply_ontology_preset_endpoint(
     let principal = caller(&request)?;
     validate_tenant_id(&principal.tenant_id)?;
     let _ = get_preset_ontology(&preset_name).map_err(ApiError::bad_request)?;
+    let lock = state.tenant_data.tenant_lock(&principal.tenant_id)?;
+    let _guard = lock.lock().await;
     let saved = apply_preset_to_tenant(&state, &principal.tenant_id, &preset_name)?;
     Ok(Json(saved.to_value()))
 }

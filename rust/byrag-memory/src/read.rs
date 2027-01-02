@@ -119,7 +119,13 @@ async fn read_preferences(
     let mut rows: Vec<IndexRow> = rows
         .into_iter()
         .filter(|row| actor.can_read(row.tier, row.owner_user_id.as_deref()))
-        .filter(|row| lifecycle.allows(row, now_ms))
+        .filter_map(|mut row| {
+            let selected = crate::lifecycle::preference_at(&row.metadata, lifecycle, now_ms)?;
+            if !std::ptr::eq(&row.metadata, selected) {
+                row.metadata = selected.clone();
+            }
+            Some(row)
+        })
         .collect();
     // Restore chronological order so the newest matching version of a key wins.
     rows.reverse();
@@ -138,7 +144,14 @@ async fn read_preferences(
     let mut latest: Map<String, Value> = Map::new();
     for row in rows {
         if let Some(key) = &row.pref_key {
-            latest.insert(key.clone(), preference_value(&row));
+            let mut value = preference_value(&row);
+            if request.include_provenance {
+                let field = |k: &str| row.metadata.get(k);
+                value = serde_json::json!({"key":key,"value":value,"entry_id":field("id").and_then(Value::as_str).unwrap_or(&row.entry_id),
+                    "revision_id":field("revision_id"),"recorded_at":field("recorded_at"),
+                    "valid_from":field("valid_from"),"valid_until":field("valid_until")});
+            }
+            latest.insert(key.clone(), value);
         }
     }
     if latest.len() > limit {
@@ -156,7 +169,12 @@ async fn read_preferences(
                 trimmed.insert(key, value);
             }
         }
-        return Ok(ReadData::Map(trimmed));
+        latest = trimmed;
+    }
+    if request.include_provenance {
+        return Ok(ReadData::Value(Value::Array(
+            latest.into_iter().map(|(_, row)| row).collect(),
+        )));
     }
     Ok(ReadData::Map(latest))
 }

@@ -566,7 +566,7 @@ impl TenantCorpus {
 /// Split `<doc_id>_size_<n>_chunk_<i>` into its document id and chunk index.
 ///
 /// Ids are opaque elsewhere; a malformed id yields `(id, 0)`.
-fn split_chunk_id(id: &str) -> (String, usize) {
+pub(crate) fn split_chunk_id(id: &str) -> (String, usize) {
     if let Some(chunk_at) = id.rfind("_chunk_") {
         let index = &id[chunk_at + "_chunk_".len()..];
         if let Ok(index) = index.parse::<usize>() {

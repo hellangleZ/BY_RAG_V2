@@ -418,6 +418,9 @@ pub struct ReadRequest {
     /// Skip items overlapping the last N turns (`stm`; alias `skip_recent`).
     #[serde(default, alias = "skip_recent", deserialize_with = "lenient_i64")]
     pub exclude_recent_turns: Option<i64>,
+    /// Return the selected preference versions as an array of entries for context assembly.
+    #[serde(default)]
+    pub include_provenance: bool,
     /// Include superseded or expired entries (`stm`/`preferences` read).
     #[serde(default)]
     pub include_superseded: bool,

@@ -21,6 +21,13 @@ use crate::graph::graph_store::{edge_save_statement, fetch_nodes_statement, node
 use crate::ontology::{NormalizedEntity, NormalizedRelation};
 use crate::state::AppState;
 
+fn incomplete_fact_response() -> GraphHttpError {
+    GraphHttpError::Status(
+        axum::http::StatusCode::BAD_GATEWAY,
+        "The graph store did not confirm the complete operation".into(),
+    )
+}
+
 fn lock_prefix_cypher(expected: bool) -> &'static str {
     if expected {
         "CALL () { MERGE (g:ByragGraph {tenant_id: $tenant_id}) SET g.generation = coalesce(g.generation, 0) + 1 WITH g, coalesce(g.version, 'initial') AS previous SET g.version = randomUUID() WITH g, previous SET g.undo = CASE WHEN previous = $expected_revision THEN [] ELSE date('__graph_revision_conflict__') END RETURN previous AS prev } "
@@ -139,12 +146,21 @@ pub async fn write_chunk(
         return Ok((0, 0));
     }
 
-    let _names: Vec<String> = facts.iter().map(|(n, _)| n.clone()).collect();
-    let ns_stmt = fetch_nodes_statement(&_names);
-    let edge_triples: Vec<String> = assertions.iter().map(|((a, b, k), _)| format!("{a}|{k}|{b}")).collect();
+    // The graph browser's top-degree snapshot can omit the very node being edited.
+    // Read the exact endpoints so type checks and evidence merges are independent of rank.
+    let names: Vec<_> = facts.iter().map(|(n, _)| n).collect();
+    let ns_stmt = Statement::new(
+        "MATCH (e:Entity {tenant_id: $tenant_id}) WHERE e.name IN $names RETURN properties(e) AS p",
+        json!({ "names": names }),
+    );
+    let projected_fact = source.starts_with("amf:");
+    let edge_triples: Vec<String> = assertions
+        .iter()
+        .map(|((a, b, k), _)| format!("{a}|{k}|{b}"))
+        .collect();
     for _attempt in 0..8 {
         // ONE read-only transaction batch for revision, node snapshots, and edge snapshots.
-        let read_batch = vec![
+        let mut read_batch = vec![
             Statement::new(
                 "MATCH (g:ByragGraph {tenant_id: $tenant_id}) RETURN g.version AS version",
                 json!({}),
@@ -155,11 +171,36 @@ pub async fn write_chunk(
                 json!({ "edge_triples": edge_triples }),
             ),
         ];
+        if projected_fact {
+            read_batch.push(Statement::new(
+                "MATCH (a:Entity {tenant_id: $tenant_id})-[r:RELATES]->(b:Entity {tenant_id: $tenant_id})
+                 WHERE r.source = $source OR $source IN coalesce(r.sources, [])
+                 RETURN a.name AS a, r.type AS kind, b.name AS b",
+                json!({ "source": source }),
+            ));
+        }
         let mut read_results = state
             .neo4j
             .run_for_tenant(tenant_id, &read_batch)
             .await
-            .unwrap_or_default();
+            .map_err(sanitize_store_error)?;
+        // A missing snapshot is not proof that a node or source is absent.
+        if projected_fact && read_results.len() != read_batch.len() {
+            return Err(incomplete_fact_response());
+        }
+        if projected_fact
+            && read_results.get(3).is_some_and(|rows| {
+                rows.iter().any(|r| {
+                    !assertions
+                        .iter()
+                        .any(|((a, b, k), _)| r["a"] == *a && r["b"] == *b && r["kind"] == *k)
+                })
+            })
+        {
+            return Err(GraphHttpError::conflict(
+                "Retract the previous assertion for this source first",
+            ));
+        }
         while read_results.len() < 3 {
             read_results.push(Vec::new());
         }
@@ -174,13 +215,31 @@ pub async fn write_chunk(
         for r in &read_results[1] {
             if let Some(p) = props_from_row(r) {
                 let name = str_field(&p, "name");
+                if projected_fact
+                    && (name.is_empty()
+                        || p["type"].as_str().is_none()
+                        || nodes_snap.contains_key(&name))
+                {
+                    return Err(GraphHttpError::conflict("Ambiguous existing graph entity"));
+                }
                 if !name.is_empty() {
                     nodes_snap.entry(name).or_insert(p);
                 }
+            } else if projected_fact {
+                return Err(incomplete_fact_response());
             }
         }
         let mut nodes_proj: BTreeMap<String, Value> = BTreeMap::new();
         for (name, row) in &facts {
+            if projected_fact {
+                if let Some(prior) = nodes_snap.get(name).and_then(|n| n["type"].as_str()) {
+                    if row["type"] != prior {
+                        return Err(GraphHttpError::conflict(
+                            "Existing entity has a different type",
+                        ));
+                    }
+                }
+            }
             let old_ev = evidence_rows(nodes_snap.get(name).unwrap_or(&Value::Null), false)
                 .map_err(|(k, m)| k.into_graph_error(m))?;
             let combined = combine_evidence(&old_ev, std::slice::from_ref(row));
@@ -268,7 +327,7 @@ pub async fn write_chunk(
                     })
                 })
                 .collect();
-            let rel_cypher = "UNWIND $relations AS rel
+            let upsert_relations = "UNWIND $relations AS rel
                  MERGE (a:Entity {tenant_id: $tenant_id, name: rel.source})
                  ON CREATE SET a.type = 'Concept', a.description = '', a.aliases = [], a.source = $source, a.sources = [$source], a.ontology = $ont_tag, a.created_at = datetime()
                  MERGE (b:Entity {tenant_id: $tenant_id, name: rel.target})
@@ -281,8 +340,12 @@ pub async fn write_chunk(
                      r.sources = reduce(acc = rel.sources, s IN COALESCE(r.sources, []) | CASE WHEN s IN acc THEN acc ELSE acc + s END),
                      r.source = CASE WHEN r.source IS NULL OR r.source = '' THEN $source ELSE r.source END,
                      r.evidence_json = rel.evidence_json,
-                     r.ontology = $ont_tag
-                 WITH collect(r) AS _rs
+                     r.ontology = $ont_tag";
+            let finish = if projected_fact {
+                // Both typed endpoints were written explicitly in the same transaction.
+                "RETURN count(r) AS _n"
+            } else {
+                "WITH collect(r) AS _rs
                  UNWIND $implicit_rows AS imp
                  MERGE (ie:Entity {tenant_id: $tenant_id, name: imp.name})
                  ON CREATE SET ie.type = 'Concept', ie.aliases = [], ie.description = '', ie.created_at = datetime(), ie.source = $source, ie.sources = [$source]
@@ -290,12 +353,14 @@ pub async fn write_chunk(
                      ie.aliases = imp.props.aliases,
                      ie.sources = reduce(acc = imp.props.sources, s IN COALESCE(ie.sources, []) | CASE WHEN s IN acc THEN acc ELSE acc + s END),
                      ie.evidence_json = imp.props.evidence_json
-                 RETURN count(ie) AS _n";
-            let cypher = if stmts.is_empty() {
-                format!("{}{}", lock_prefix_cypher(true), rel_cypher)
-            } else {
-                rel_cypher.to_string()
+                 RETURN count(ie) AS _n"
             };
+            let prefix = if stmts.is_empty() {
+                lock_prefix_cypher(true)
+            } else {
+                ""
+            };
+            let cypher = format!("{prefix}{upsert_relations} {finish}");
             let implicit_rows: Vec<Value> = nodes_proj
                 .iter()
                 .filter(|(name, _)| facts.iter().find(|(n, _)| n == *name).map(|(_, f)| truthy(f.get("implicit"))).unwrap_or(false) && !entities.iter().any(|e| &e.name == *name))
@@ -326,8 +391,22 @@ pub async fn write_chunk(
         // If implicit endpoints exist (relation-only entities not in explicit entities), write them in statement 0 or its own? Keep in one batch: append node upsert for remaining implicit nodes via CALL subquery on statement 1!
         // Ensure `stmts` never exceeds 2 so `graph_build_extracts_and_upserts` sees 1 transaction with 2 statements.
         match state.neo4j.run_for_tenant(tenant_id, &stmts).await {
-            Ok(_) => {
+            Ok(results) => {
                 bump_local_epoch(tenant_id);
+                if projected_fact {
+                    let count = |i: usize| {
+                        results
+                            .get(i)
+                            .and_then(|r| r.first())
+                            .and_then(|r| r["_n"].as_u64())
+                    };
+                    if results.len() != stmts.len()
+                        || count(0) != Some(entity_count as u64)
+                        || count(1) != Some(rel_count as u64)
+                    {
+                        return Err(incomplete_fact_response());
+                    }
+                }
                 return Ok((entity_count, rel_count));
             }
             Err(err) => {
@@ -557,9 +636,16 @@ pub async fn remove_source(state: &AppState, tenant_id: &str, source: &str) -> G
                         .filter_map(|rs| rs.first())
                         .find_map(|row| row.get(key).and_then(Value::as_i64))
                 };
+                if source.starts_with("amf:")
+                    && (results.len() != stmts.len()
+                        || find_col("deleted_relations").is_none()
+                        || find_col("deleted_entities").is_none())
+                {
+                    return Err(incomplete_fact_response());
+                }
                 let deleted_relations = find_col("deleted_relations").unwrap_or(0);
-                let deleted_entities = find_col("deleted_entities")
-                    .unwrap_or(remove_nodes.len() as i64);
+                let deleted_entities =
+                    find_col("deleted_entities").unwrap_or(remove_nodes.len() as i64);
                 return Ok(json!({
                     "source": source,
                     "deleted_entities": deleted_entities,

@@ -42,6 +42,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/query", post(query))
         .route("/api/query/stream", post(query_stream))
         .route("/api/retrieve", post(retrieve))
+        .route("/api/passage", post(passage))
         .route("/api/build", post(crate::ingest_pipeline::build_endpoint))
         .route(
             "/api/build/upload",
@@ -275,6 +276,41 @@ async fn retrieve(
     let payload = read_json::<RetrieveRequest>(parts.headers, body).await?;
     let response = pipeline::run_retrieve(&state, &principal.tenant_id, &payload).await?;
     Ok(Json(response))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PassageRequest {
+    id: String,
+    passage_revision: String,
+}
+
+/// Resolve only the exact passage previously cited. Never substitute a newer version.
+async fn passage(State(state): State<Arc<AppState>>, request: Request) -> ApiResult<Json<Value>> {
+    let principal = caller(request.extensions())?;
+    let (parts, body) = request.into_parts();
+    let req = read_json::<PassageRequest>(parts.headers, body).await?;
+    if req.id.is_empty()
+        || req.id.len() > 4096
+        || req.passage_revision.len() != 64
+        || !req.passage_revision.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(ApiError::unprocessable("Invalid passage reference"));
+    }
+    let missing = || ApiError::not_found("Passage no longer available");
+    let corpus = state
+        .corpus
+        .get(&principal.tenant_id, false)?
+        .ok_or_else(missing)?;
+    let chunks = crate::util::blocking(move || corpus.chunks_by_ids(&[req.id])).await?;
+    let chunk = chunks.into_iter().next().ok_or_else(missing)?;
+    if crate::retrieval::passage_revision(&chunk.text) != req.passage_revision {
+        return Err(ApiError::conflict("The cited passage has changed"));
+    }
+    Ok(Json(
+        json!({"id":chunk.id,"source":chunk.source,"text":chunk.text,
+        "passage_revision":req.passage_revision}),
+    ))
 }
 
 async fn query_stream(State(state): State<Arc<AppState>>, request: Request) -> Response {

@@ -1728,3 +1728,158 @@ async fn external_oidc_member_gets_403_and_backdoor_never_survives_deactivation(
     assert_eq!(peer_rows.len(), 1);
     assert_ne!(&peer_rows[0].0, &internal_tenant);
 }
+
+#[tokio::test]
+async fn approved_fact_requires_a_pinned_closed_tenant_ontology() {
+    let app = start_projection_app(
+        Options {
+            neo4j: true,
+            ..Options::default()
+        },
+        &[],
+    )
+    .await;
+    let headers = projection_headers(TENANT_A_KEY, "tenant-a", Some("ops"), Some("reviewer"));
+    let schema = "/graph/facts/schema";
+    let publish = "/graph/facts/publish";
+    let (status, body) = app.send_headers("GET", schema, &headers, None).await;
+    assert_eq!(status, 409, "no implicit preset: {body}");
+    let mut ontology = json!({"name":"production","version":"1.0","strict_mode":false,
+        "entity_types":[{"name":"Service","properties":["owner"]},{"name":"Cluster"}],
+        "relation_types":[{"name":"DEPLOYED_IN","source_types":["Service"],"target_types":["Cluster"]},
+            {"name":"RELATED"}]});
+    let (status, body) = app
+        .send_headers("PUT", "/graph/ontology", &headers, Some(ontology.clone()))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, definition) = app.send_headers("GET", schema, &headers, None).await;
+    assert_eq!(status, 200, "{definition}");
+    assert_eq!(definition["strict_mode"], true);
+    assert_eq!(definition["relation_types"].as_array().unwrap().len(), 1);
+    let revision = &definition["schema_revision"];
+    assert_eq!(revision.as_str().unwrap().len(), 64);
+    let b_headers = projection_headers(TENANT_B_KEY, "tenant-b", Some("ops"), None);
+    assert_eq!(
+        app.send_headers("GET", schema, &b_headers, None).await.0,
+        409
+    );
+    // Publication is a preview unless the service explicitly confirms it.
+    let mut fact = json!({"entry_id":"m-1","schema_revision":revision,
+        "subject":{"type":"Service","name":"orders","attributes":{"owner":"ops"}},
+        "relation":"DEPLOYED_IN","object":{"type":"Cluster","name":"east"}});
+    let (status, preview) = app
+        .send_headers("POST", publish, &headers, Some(fact.clone()))
+        .await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["validated"], true);
+    assert_eq!(preview["published"], false);
+    let second = projection_headers(TENANT_A_KEY, "tenant-a", Some("support"), None);
+    let (_, other) = app
+        .send_headers("POST", publish, &second, Some(fact.clone()))
+        .await;
+    assert_ne!(preview["source"], other["source"]);
+    let (_, token) = app.register("no_projection").await;
+    assert_eq!(app.post(publish, Some(&token), fact.clone()).await.0, 403);
+    for (ptr, value) in [
+        ("/relation", json!("RELATED")),
+        ("/relation", json!("deployed_in")),
+        ("/subject/type", json!("Company")),
+        ("/subject/type", json!("Cluster")),
+        ("/object/type", json!("Service")),
+        ("/object/name", json!("orders")),
+        ("/subject/attributes", json!({"region":"east"})),
+        ("/entry_id", json!("../m1")),
+    ] {
+        let mut bad = fact.clone();
+        *bad.pointer_mut(ptr).unwrap() = value;
+        bad["dry_run"] = json!(false);
+        let (status, body) = app.send_headers("POST", publish, &headers, Some(bad)).await;
+        assert_eq!(status, 422, "{ptr}: {body}");
+    }
+    assert_eq!(app.mock.count("neo4j.upsert_entities"), 0);
+    fact["dry_run"] = json!(false);
+    let submit = || app.send_headers("POST", publish, &headers, Some(fact.clone()));
+    // The default mock returns a single snapshot for this four-statement request.
+    assert_eq!(submit().await.0, 502);
+    let snapshots = |nodes: Vec<Vec<Value>>, sources: Vec<Vec<Value>>| {
+        common::neo4j_results(&[
+            (&["version"], vec![]),
+            (&["p"], nodes),
+            (&["p"], vec![]),
+            (&["a", "kind", "b"], sources),
+        ])
+    };
+    app.mock.on(
+        "neo4j.search",
+        snapshots(
+            vec![vec![json!({"name":"orders","type":"Cluster"})]],
+            vec![],
+        ),
+    );
+    assert_eq!(submit().await.0, 409);
+    app.mock.on(
+        "neo4j.search",
+        snapshots(
+            vec![],
+            vec![vec![json!("orders"), json!("DEPLOYED_IN"), json!("west")]],
+        ),
+    );
+    assert_eq!(submit().await.0, 409);
+    assert_eq!(app.mock.count("neo4j.upsert_entities"), 0);
+    app.mock.on("neo4j.search", snapshots(vec![], vec![]));
+    app.mock.on(
+        "neo4j.upsert_entities",
+        common::neo4j_results(&[
+            (&["_n"], vec![vec![json!(2)]]),
+            (&["_n"], vec![vec![json!(1)]]),
+        ]),
+    );
+    let (status, published) = app
+        .send_headers("POST", publish, &headers, Some(fact.clone()))
+        .await;
+    assert_eq!(status, 200, "{published}");
+    assert_eq!(published["source"], preview["source"]);
+    assert_eq!(published["published"], true);
+    let write = app.mock.last("neo4j.upsert_entities").unwrap();
+    assert_eq!(write.body["statements"].as_array().unwrap().len(), 2);
+    assert!(write
+        .body
+        .to_string()
+        .contains(preview["source"].as_str().unwrap()));
+    ontology["entity_types"][0]["properties"] = json!(["owner", "priority"]);
+    assert_eq!(
+        app.send_headers("PUT", "/graph/ontology", &headers, Some(ontology))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        app.send_headers("POST", publish, &headers, Some(fact))
+            .await
+            .0,
+        409
+    );
+    assert_eq!(app.mock.count("neo4j.upsert_entities"), 1);
+    for _ in 0..3 {
+        app.mock.on("neo4j.search", common::neo4j_empty());
+    }
+    app.mock.on(
+        "neo4j.search",
+        common::neo4j_results(&[
+            (&["version"], vec![]),
+            (&["deleted_relations"], vec![vec![json!(1)]]),
+            (&["deleted_entities"], vec![vec![json!(2)]]),
+        ]),
+    );
+    let (status, retracted) = app
+        .send_headers(
+            "POST",
+            "/graph/facts/retract",
+            &headers,
+            Some(json!({"entry_id":"m-1"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{retracted}");
+    assert_eq!(retracted["source"], published["source"]);
+    assert_eq!(retracted["retracted"], true);
+}

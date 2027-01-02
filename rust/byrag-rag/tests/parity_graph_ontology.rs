@@ -1544,6 +1544,12 @@ async fn migrate_legacy_happy_path_and_empty_case_tenant_scoped() {
                 .iter()
                 .map(|stmt| {
                     let cypher = stmt["statement"].as_str().unwrap_or_default();
+                    // write_chunk also reads a tenant-scoped revision and snapshots before the write.
+                    if stmt["parameters"].get("group_id").is_none() {
+                        assert!(cypher.contains("tenant_id: $tenant_id"));
+                        assert!(stmt["parameters"]["tenant_id"].is_string());
+                        return json!({"columns": [], "data": []});
+                    }
                     assert!(cypher.contains("tenant_id IS NULL"));
                     assert_eq!(stmt["parameters"]["group_id"], group_id);
                     if cypher.contains("labels") {
