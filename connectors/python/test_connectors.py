@@ -112,6 +112,25 @@ class Contracts(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 list(mounted_files(root,user+"-mismatch","alice"))
 
+    @unittest.skipIf(os.name == "nt", "POSIX fixture for a mounted share")
+    def test_inconsistent_mount_data_aborts_without_staging_or_inferred_removal(self):
+        import pwd
+        user = pwd.getpwuid(os.geteuid()).pw_name
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "policy.txt"
+            api = FakeAPI()
+            connector = Connector("account", api)
+            path.write_bytes(b"old text\x00\x00")
+            with self.assertRaisesRegex(ValueError, "NUL"):
+                connector.reconcile(mounted_files(root, user, "alice"), apply=True)
+            with patch("byrag_sources.read_limited", return_value=b"short"):
+                with self.assertRaisesRegex(RuntimeError, "changed"):
+                    connector.reconcile(mounted_files(root, user, "alice"), apply=True)
+            self.assertEqual(api.log, [])
+            path.rename(root / "policy.pdf")
+            self.assertEqual(next(mounted_files(root, user, "alice")).content, b"old text\x00\x00")
+
     def test_download_redirect_does_not_forward_auth(self):
         from io import BytesIO
         reqs = []
