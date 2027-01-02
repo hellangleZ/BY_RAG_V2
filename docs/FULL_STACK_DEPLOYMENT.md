@@ -8,8 +8,8 @@
 
 1. **两个仓库放同级目录**（客户机装有 Docker 24+、Docker Compose v2、`openssl`、`bash`）：
    ```bash
-   git clone <BY_RAG_V2_REPO_URL>
-   git clone <Agent-MemoryForge_REPO_URL>
+   git clone https://github.com/hellangleZ/BY_RAG_V2.git
+   git clone https://github.com/hellangleZ/Agent-MemoryForge.git
    cd BY_RAG_V2
    ```
    如果两个仓库不在同级目录，在 `.env.full-stack` 里设置 `BYRAG_BUILD_DIR` 和 `AMF_BUILD_DIR` 的绝对路径即可。
