@@ -8,6 +8,42 @@
 - **Q2Q** matches “Can we ship on Friday?” to questions the handbook answers, such as “When do releases freeze?” The answer cites the original passage.
 - **Decision** selects search channels while the query is being embedded. Straightforward questions can skip graph traversal or reranking to reduce latency.
 
+## From a business question to a source passage
+
+```mermaid
+flowchart TD
+    Q["Can OrcaPay ship on Friday?"] --> D["Decision selects channels"]
+    Q --> V["Embed the question in parallel"]
+    D --> S["Search the tenant corpus"]
+    V --> S
+    S --> A["Ontology and graph<br/>OrcaPay runs on EastCluster"]
+    S --> B["Q2Q<br/>When do releases freeze?"]
+    S --> C["Text and BM25<br/>Friday release window"]
+    A --> R["Fuse passage ranks · optional reranking"]
+    B --> R
+    C --> R
+    R --> P["Handbook §4 · EastCluster freezes releases on Fridays"]
+    classDef focus fill:#dcfce7,stroke:#15803d,color:#14532d
+    class P focus
+```
+
+**What changes compared with a basic vector search?** A search over passage embeddings alone depends on the similarity between the question and the text. In this shared-corpus example, the graph supplies the missing cluster name and Q2Q supplies an alternative way to find the rule. The handbook supplies the evidence. Decision can skip channels for a simple lookup. The application still checks for an approved exception.
+
+## Where BY_RAG fits in your application
+
+```mermaid
+flowchart TD
+    A["Shared manuals"] --> B["Index passages, questions<br/>and optional relationships"]
+    C["Restricted files"] --> D["Stage revisions and sync rights<br/>Publish by scope and time"]
+    B --> E["BY_RAG · evidence for the caller"]
+    D --> E
+    E --> F["POST /api/retrieve<br/>Passages for your own model"]
+    E --> G["POST /api/query<br/>Answer with citations"]
+    E --> H["MCP tools<br/>Evidence for an agent"]
+```
+
+**Choose the output your product needs.** Use `source_documents` to show a passage in your own UI, `/api/query/stream` for a streaming answer, or MCP for a tool-using agent. Controlled documents are searched within the authorized set and stay out of the shared graph and public question suggestions.
+
 [Product walkthrough and screenshots](docs/PRODUCT_GUIDE.zh-CN.md) · [Enterprise ingestion and permissions](docs/ENTERPRISE_INGESTION.zh-CN.md) · [Ontology contract](docs/FACT_SCHEMA.zh-CN.md) · [Agent-MemoryForge](https://github.com/hellangleZ/Agent-MemoryForge)
 
 Run BY_RAG independently for document evidence. Pair it with AMF to remember decisions and preferences. A remembered rollout plan and a published freeze policy serve different purposes. Preserve both sources when they disagree.
@@ -149,7 +185,7 @@ TOKEN=$(curl -s -X POST http://localhost:8000/api/auth/token \
   -d 'username=alice&password=Passw0rd!2027' | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
 ```
 
-### Mode A — You have your own LLM: use `/api/retrieve` (no LLM call, fastest)
+### Mode A — You have your own LLM: use `/api/retrieve` (source passages only)
 
 ```bash
 curl -X POST http://localhost:8000/api/retrieve \
@@ -157,7 +193,7 @@ curl -X POST http://localhost:8000/api/retrieve \
   -d '{"question":"How does RadixAttention reuse KV cache?","top_k":5,"use_bm25":true,"use_graph":true}'
 ```
 
-Returns `source_documents`, `related_questions`, `graph_context`, `graph_enhanced`, and `routing_decision`. **No LLM is invoked.**
+Returns `source_documents`, `related_questions`, `graph_context`, `graph_enhanced`, and `routing_decision`. This endpoint skips answer generation. Set `auto_route: false` to bypass Decision.
 
 ### Mode B — Use our LLM to answer: `/api/query` or `/api/query/stream`
 

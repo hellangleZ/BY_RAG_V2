@@ -12,6 +12,42 @@
 | **Q2Q 问题匹配** | 把员工口中的“能上线吗”和制度隐含的“哪些时段禁止发布”匹配起来，答案仍有原文可查。 |
 | **Decision 路由加速** | 在分析问题的同时计算查询向量，按需选择关键词、图谱和重排，减少简单问题的等待。 |
 
+## 一个问题，如何找到没有提到产品名的原文？
+
+```mermaid
+flowchart TD
+    Q["OrcaPay 周五能上线吗？"] --> D["Decision 选择检索通道"]
+    Q --> V["并行计算问题向量"]
+    D --> S["检索当前租户的共享资料"]
+    V --> S
+    S --> A["Ontology 本体与图谱<br/>OrcaPay 部署在 EastCluster"]
+    S --> B["Q2Q 问题匹配<br/>什么时候冻结发布？"]
+    S --> C["正文向量与 BM25<br/>周五发布窗口"]
+    A --> R["融合段落排名 · 按需重排"]
+    B --> R
+    C --> R
+    R --> P["运维手册第 4 节 · EastCluster 周五冻结发布"]
+    classDef focus fill:#dcfce7,stroke:#15803d,color:#14532d
+    class P focus
+```
+
+**相比只按正文向量找相似段落，多了什么？** 上图以共享库为例。问题里缺少集群名，图谱补出部署关系。用户说“上线”，手册写“冻结发布”，Q2Q 用两种问法找到同一段。简单问题可以跳过额外通道。最终引用来自手册，业务系统仍需核对是否有例外审批。
+
+## 开发者如何接入自己的应用？
+
+```mermaid
+flowchart TD
+    A["全库共享的手册"] --> B["索引原文与问题<br/>按需构建关系图谱"]
+    C["受限文件"] --> D["提交候选并同步读权<br/>按范围和时间发布"]
+    B --> E["BY_RAG · 为调用者检索可读依据"]
+    D --> E
+    E --> F["POST /api/retrieve<br/>返回段落给自有模型"]
+    E --> G["POST /api/query<br/>生成带引用的回答"]
+    E --> H["MCP 工具<br/>接入现有 Agent"]
+```
+
+**按产品需要选择输出。** 自研应用从 `source_documents` 展示原文，聊天界面可使用 `/api/query/stream` 流式回答，已有 Agent 可以通过 MCP 调用。受控文档只在授权集合内检索，不进入共享图谱或公共问题建议。
+
 [产品原理与控制台实操](docs/PRODUCT_GUIDE.zh-CN.md) · [企业导入、版本与权限](docs/ENTERPRISE_INGESTION.zh-CN.md) · [本体与事实契约](docs/FACT_SCHEMA.zh-CN.md) · [Agent-MemoryForge](https://github.com/hellangleZ/Agent-MemoryForge)
 
 BY_RAG 可独立提供文档检索与问答。需要跨会话保留决定与偏好时接入 AMF。Agent 应分别展示“团队计划周五上线”和“手册要求冻结”，拿到例外审批再行动。
@@ -155,7 +191,7 @@ TOKEN=$(curl -s -X POST http://localhost:8000/api/auth/token \
   -d 'username=alice&password=Passw0rd!2027' | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
 ```
 
-### 模式 A：你自己有 LLM —— 用 `/api/retrieve`（不调 LLM，毫秒级）
+### 模式 A：你自己有 LLM —— 用 `/api/retrieve`（只取证据）
 
 ```bash
 curl -X POST http://localhost:8000/api/retrieve \
@@ -163,7 +199,7 @@ curl -X POST http://localhost:8000/api/retrieve \
   -d '{"question":"RadixAttention 如何复用 KV 缓存？","top_k":5,"use_bm25":true,"use_graph":true}'
 ```
 
-返回 `source_documents`、`related_questions`、`graph_context`、`graph_enhanced` 与 `routing_decision`。**此接口不调用 LLM**。
+返回 `source_documents`、`related_questions`、`graph_context`、`graph_enhanced` 与 `routing_decision`。此接口跳过答案生成。设置 `auto_route: false` 可关闭 Decision 自动选路。
 
 ### 模式 B：用我们的 LLM 直接出答案 —— `/api/query` 或 `/api/query/stream`
 
@@ -208,7 +244,7 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/jobs/<job_id>
 | 分组 | 端点 | 说明 |
 |---|---|---|
 | 认证与租户 | `POST /api/auth/register`, `POST /api/auth/token`, `GET /api/me`, `GET`/`POST /api/tenant/users` | OAuth2 表单 & JSON 登录、JWT、bcrypt |
-| 检索与问答 | `POST /api/retrieve`, `POST /api/query`, `POST /api/query/stream` | `/api/retrieve` 不调 LLM；问答支持 `reasoning_effort`、`groundedness`、SSE 流式 |
+| 检索与问答 | `POST /api/retrieve`, `POST /api/query`, `POST /api/query/stream` | `/api/retrieve` 跳过答案生成，可启用 Decision 自动选路。问答支持 `reasoning_effort`、`groundedness`、SSE 流式 |
 | 文档入库 | `POST /api/build`, `POST /api/build/upload`, `POST /api/build-url` | `.txt` `.md` `.pdf` `.docx` `.csv`（UTF-8/BOM/GBK/GB18030 回退）、URL 防 SSRF、上下文分块、Q2Q |
 | 任务与集群 | `POST /api/jobs/build`, `POST /api/jobs/graph-build`, `GET /api/jobs`, `GET /api/jobs/{id}`, `GET /api/cluster/status` | 本地 + Redis 队列、崩溃恢复、Worker 心跳、死任务回收重投 |
 | 语料治理 | `GET /api/corpus/stats`, `GET /api/questions`, `GET /api/consistency`, `DELETE /api/corpus` | 清空语料保留本体 `ontology.json` 与任务暂存目录 |
