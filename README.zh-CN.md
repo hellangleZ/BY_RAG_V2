@@ -88,6 +88,17 @@ Graph 和 SMB 内置连接器按单个员工的实际访问权定期同步，默
 
 [发布与回滚操作手册](docs/DOCUMENT_VERSIONS.md) · [连接器和开放 SDK](connectors/python/README.md) · [企业身份与租户接入](docs/ENTERPRISE_ACCOUNT_INTEGRATION.zh-CN.md) · [控制台图解](docs/PRODUCT_GUIDE.zh-CN.md)
 
+## 企业扩容与运维分工
+
+入库积压时可以增加 Redis 任务消费者，处理相互独立的任务。在线检索可并行运行选路和问题向量化，批量入库可分别调节问题生成与向量请求的并发。
+
+| 责任方 | 职责 |
+|---|---|
+| BY_RAG 应用层 | 请求并发、队列消费、模型接口调用、租户隔离和业务写入一致性 |
+| 企业平台或托管服务商 | 数据库、Redis、Qdrant、Neo4j 的集群部署、复制、选主、故障转移、备份恢复与容量规划 |
+
+企业提供兼容的服务地址、凭据和网络策略。部署前需核对客户端支持的协议与故障切换方式。随附 Compose 使用单实例依赖。语料库 SQLite 与发布记录由所属实例管理。同一分区应保留单一写入者。多机扩展可按租户分区并固定路由，不能通过共享 SQLite 目录获得多主写入能力。
+
 ## 核心亮点
 
 - **纯 Rust 生产级实现**：`byrag-rag-server`（Axum HTTP API + Web 控制台）、`byrag-worker`（Redis 队列分布式 Worker）、`byrag-mem`（Agent 记忆服务）、`byrag-mcp`（14 个工具的 MCP 适配器）。全量测试 1,250+ 项全部通过，`clippy -D warnings` 零警告。

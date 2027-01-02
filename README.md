@@ -84,6 +84,17 @@ The built-in Graph and SMB connectors sync one employee’s effective access per
 
 [Publication and rollback](docs/DOCUMENT_VERSIONS.md) · [Connectors and open SDK](connectors/python/README.md) · [Enterprise identity and tenancy](docs/ENTERPRISE_ACCOUNT_INTEGRATION.md) · [Console walkthrough](docs/PRODUCT_GUIDE.zh-CN.md)
 
+## Enterprise scaling and ownership
+
+Add Redis consumers for independent ingestion jobs. Online requests can run routing alongside query embedding. Tune question generation and embedding concurrency independently during ingestion.
+
+| Owner | Responsibility |
+|---|---|
+| BY_RAG application | Request concurrency, queue consumption, model calls, tenant isolation and consistent business writes |
+| Enterprise platform or managed provider | Clustering, replication, leader election, failover, backup, recovery and capacity planning for databases, Redis, Qdrant and Neo4j |
+
+Supply compatible service endpoints, credentials and network policies. Check driver protocol and failover compatibility before rollout. The bundled Compose stack uses single-instance dependencies. Keep one writer per SQLite corpus and release timeline. Partition tenants with stable routing across hosts. Sharing a SQLite directory cannot provide multi-writer availability.
+
 ## Highlights
 
 - **Pure Rust, production-grade**: `byrag-rag-server` (Axum HTTP API + Web Console), `byrag-worker` (distributed Redis-queue worker), `byrag-mem` (agent memory service), and `byrag-mcp` (MCP adapter with 14 tools). Full test suite (1,250+ tests) and zero `clippy -D warnings` warnings.
