@@ -1522,3 +1522,107 @@ async fn embedding_batches_are_sent_for_long_queries_only_once() {
     assert_eq!(request.body["input"].as_array().unwrap().len(), 1);
     assert_eq!(request.body["model"], "mock-embedding-model");
 }
+
+#[tokio::test]
+async fn evidence_reports_failures_and_keeps_versioned_lexical_hits() {
+    let app = TestApp::start(Options::default()).await;
+    let (user, token) = app.register("alice").await;
+    app.seed_chunks(
+        &TestApp::tenant_of(&user),
+        &[("memo_size_500_chunk_3", "the lexical answer is here")],
+    );
+    app.mock
+        .always("embeddings", Reply::json(500, json!({"error":"offline"})));
+    for (with_bm25, expected) in [(true, "partial"), (false, "unavailable")] {
+        let before = app.mock.count("embeddings");
+        let (status, data) = app
+            .post(
+                "/api/retrieve",
+                Some(&token),
+                json!({
+                    "question":"lexical answer", "use_bm25":with_bm25, "auto_route":false,
+                    "use_graph": false, "use_rerank":false
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{data}");
+        assert_eq!(app.mock.count("embeddings") - before, 1);
+        assert_eq!(data["evidence_status"], expected);
+        assert_eq!(data["channel_errors"], json!(["embedding unavailable"]));
+        if with_bm25 {
+            let hit = &data["source_documents"][0];
+            assert_eq!(hit["document_id"], "memo");
+            assert_eq!(hit["chunk_index"], 3);
+            assert_eq!(hit["passage_revision"].as_str().unwrap().len(), 64);
+            let reference = json!({"id":hit["id"],"passage_revision":hit["passage_revision"]});
+            let (status, text) = app
+                .post("/api/passage", Some(&token), reference.clone())
+                .await;
+            assert_eq!(status, 200, "{text}");
+            assert_eq!(text["text"], hit["text"]);
+            let (_, other) = app.register("otherspace").await;
+            assert_eq!(
+                app.post("/api/passage", Some(&other), reference.clone())
+                    .await
+                    .0,
+                404
+            );
+            app.seed_chunks(
+                &TestApp::tenant_of(&user),
+                &[("memo_size_500_chunk_3", "changed passage")],
+            );
+            let (status, error) = app.post("/api/passage", Some(&token), reference).await;
+            assert_eq!(status, 409, "{error}");
+            assert!(!error.to_string().contains("changed passage"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn graph_neighbors_resolve_only_real_tenant_passages() {
+    let app = TestApp::start(Options {
+        neo4j: true,
+        ..Options::default()
+    })
+    .await;
+    let (user, token) = app.register("graph_documents").await;
+    let tenant = TestApp::tenant_of(&user);
+    app.seed_chunks(
+        &tenant,
+        &[("ops_size_500_chunk_0", "EastCluster freezes every Friday")],
+    );
+    app.mock.always(
+        "neo4j.search",
+        neo4j_results(&[(&["name"], vec![vec![json!("OrcaPay")]])]),
+    );
+    app.mock.always(
+        "neo4j.relations",
+        neo4j_results(&[(
+            &["source", "relation", "target", "description", "confidence"],
+            vec![vec![
+                json!("OrcaPay"),
+                json!("DEPLOYED_IN"),
+                json!("EastCluster"),
+                json!("unverified detail"),
+                json!(1.0),
+            ]],
+        )]),
+    );
+    for graph in [false, true] {
+        let (status,data)=app.post("/api/retrieve",Some(&token),json!({
+            "question":"OrcaPay","auto_route":false,"use_graph":graph,"use_bm25":true,"use_rerank":false
+        })).await;
+        assert_eq!(status, 200, "{data}");
+        if graph {
+            let hit = &data["source_documents"][0];
+            assert_eq!(hit["text"], "EastCluster freezes every Friday", "{data}");
+            assert_eq!(hit["matched_via"], json!(["graph"]));
+            assert_eq!(hit["channel_ranks"]["graph"], 1);
+            assert_eq!(hit["document_id"], "ops");
+            assert_eq!(data["evidence_status"], "complete");
+        } else {
+            assert_eq!(data["evidence_status"], "empty", "{data}");
+        }
+    }
+    assert_eq!(app.mock.count("llm.responses"), 0);
+}

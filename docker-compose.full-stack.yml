@@ -6,6 +6,7 @@
 #   ./scripts/init-full-stack-env.sh        # generates .env.full-stack with random strong secrets
 #   # edit .env.full-stack: set LLM_BASE_URL / LLM_API_KEY / EMBEDDING_BASE_URL / EMBEDDING_API_KEY (and RERANK/DECISION if used)
 #   ./scripts/deploy-full-stack.sh up       # builds images and starts everything, runs smoke checks
+#   docker compose --env-file .env.full-stack -f docker-compose.full-stack.yml --profile portal up -d --build --no-deps amf-portal
 #
 # Multi-machine (3 nodes example):
 #   Node A (infra + BY_RAG RAG/worker + byrag-mem):
@@ -367,6 +368,9 @@ services:
       AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY: ${AGENT_MEMORY_BYRAG_TENANT_PROJECTION_KEY:-${BYRAG_TENANT_PROJECTION_KEY:-}}
       AGENT_MEMORY_BYRAG_DOCS_TIMEOUT_MS: ${AGENT_MEMORY_BYRAG_DOCS_TIMEOUT_MS:-2000}
       AGENT_MEMORY_BYRAG_DOCS_TOP_K: ${AGENT_MEMORY_BYRAG_DOCS_TOP_K:-5}
+      AGENT_MEMORY_BYRAG_DOCS_GRAPH_ENABLED: ${AGENT_MEMORY_BYRAG_DOCS_GRAPH_ENABLED:-}
+      AGENT_MEMORY_BYRAG_DOCS_RERANK_ENABLED: ${AGENT_MEMORY_BYRAG_DOCS_RERANK_ENABLED:-}
+      AGENT_MEMORY_BYRAG_GRAPH_WRITE_ENABLED: ${AGENT_MEMORY_BYRAG_GRAPH_WRITE_ENABLED:-false}
       AGENT_MEMORY_BYRAG_USER_SYNC_ENABLED: ${AGENT_MEMORY_BYRAG_USER_SYNC_ENABLED:-0}
       AGENT_MEMORY_BYRAG_RAG_URL: ${AGENT_MEMORY_BYRAG_RAG_URL:-}
       AGENT_MEMORY_BYRAG_USER_SYNC_TIMEOUT_MS: ${AGENT_MEMORY_BYRAG_USER_SYNC_TIMEOUT_MS:-2000}
@@ -415,6 +419,27 @@ services:
       timeout: 5s
       retries: 15
       start_period: 20s
+
+  # Opt in when the portal should run with this stack. Reuse the API origin
+  # through the Next.js runtime proxy without copying service keys to the UI.
+  amf-portal:
+    profiles: ["portal"]
+    build:
+      context: ${AMF_BUILD_DIR:-../Agent-MemoryForge}/portal-ui
+      dockerfile: Dockerfile
+    image: ${AMF_PORTAL_IMAGE:-amf-portal:full-stack}
+    restart: unless-stopped
+    logging: *common-logging
+    environment:
+      PORTAL_API_PROXY_TARGET: ${AMF_INTERNAL_URL:-http://amf-gateway:8080}
+    ports:
+      - "${AMF_PORTAL_BIND_ADDR:-127.0.0.1}:${AMF_PORTAL_HOST_PORT:-18085}:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
 
   amf-distill-worker:
     profiles: ["amf"]

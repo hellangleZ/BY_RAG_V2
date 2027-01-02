@@ -45,6 +45,7 @@ pub fn router(service: Arc<MemoryService>) -> Router {
         .route("/metrics", get(metrics))
         .route("/v1/memory/write", post(write))
         .route("/v1/memory/search", post(search))
+        .route("/v1/memory/list", post(list))
         .route("/v1/memory/read", post(read))
         .route("/v1/memory/retrieve", post(retrieve))
         .route("/v1/memory/get", post(get_memory))
@@ -104,6 +105,17 @@ async fn write(
         body,
         |service, request: WriteRequest| async move { encode(service.write(request).await?) },
     )
+    .await
+}
+
+async fn list(
+    State(service): State<Arc<MemoryService>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    run(&service, &headers, body, |service, request| async move {
+        service.list(request).await
+    })
     .await
 }
 

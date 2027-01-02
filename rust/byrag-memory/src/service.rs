@@ -15,6 +15,20 @@ use byrag_types::{
 };
 
 use crate::actor::Actor;
+
+#[derive(serde::Deserialize)]
+pub(crate) struct ListRequest {
+    tenant_id: String,
+    workspace_id: String,
+    actor_user_id: Option<String>,
+    actor_role: Option<String>,
+    query: Option<String>,
+    entry_id: Option<String>,
+    tier: Option<byrag_types::Tier>,
+    lifecycle: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
 use crate::config::MemoryConfig;
 use crate::files;
 use crate::metrics::Metrics;
@@ -150,6 +164,64 @@ impl MemoryService {
         )
     }
 
+    /// List authorized versions (including scheduled and superseded rows). No vector or LLM calls.
+    pub(crate) async fn list(&self, request: ListRequest) -> ApiResult<serde_json::Value> {
+        let state = self.scoped(&request.tenant_id, &request.workspace_id)?;
+        let actor = Actor::new(
+            request.actor_user_id.as_deref(),
+            request.actor_role.as_deref(),
+        );
+        let query = request.query.unwrap_or_default().trim().to_lowercase();
+        let current = crate::lifecycle::LifecycleFilter {
+            valid_at_ms: Some(crate::lifecycle::now_millis()),
+            ..Default::default()
+        };
+        let filter = crate::lifecycle::LifecycleFilter {
+            include_superseded: true,
+            ..Default::default()
+        };
+        blocking_index(None, move || -> ApiResult<_> {
+            let mut hits = Vec::new();
+            for path in ["memory/", "preferences/", "stm/"] {
+                for row in state.index.entries_with_path_prefix(path)? {
+                    if !actor.can_read(row.tier, row.owner_user_id.as_deref())
+                        || !filter.check_row(&row)
+                        || request.tier.is_some_and(|tier| tier != row.tier)
+                        || match request.lifecycle.as_deref() {
+                            Some("current") => !current.check_row(&row),
+                            Some("archive") => current.check_row(&row),
+                            _ => false,
+                        }
+                        || request.entry_id.as_ref().is_some_and(|id| {
+                            id != &row.entry_id
+                                && !(row.tier == byrag_types::Tier::Preferences
+                                    && row
+                                        .metadata
+                                        .get("_versions")
+                                        .and_then(serde_json::Value::as_array)
+                                        .is_some_and(|history| {
+                                            history.iter().any(|old| old["id"] == *id)
+                                        }))
+                        })
+                        || (!query.is_empty()
+                            && !row.content.to_lowercase().contains(&query)
+                            && !row.entry_id.to_lowercase().contains(&query))
+                    {
+                        continue;
+                    }
+                    hits.push(crate::search::to_hit(row, 0.0, "", 4000));
+                }
+            }
+            hits.sort_by(|a, b| (&b.created_at, &b.entry_id).cmp(&(&a.created_at, &a.entry_id)));
+            let total = hits.len();
+            let offset = request.offset.unwrap_or(0);
+            let limit = request.limit.unwrap_or(50).clamp(1, 200);
+            let items: Vec<_> = hits.into_iter().skip(offset).take(limit).collect();
+            Ok(serde_json::json!({"total":total, "items":items, "offset":offset}))
+        })
+        .await
+    }
+
     /// `POST /v1/memory/search` — pure retrieval, never an LLM call.
     pub async fn search(&self, request: SearchRequest) -> ApiResult<SearchResponse> {
         self.search_primed(request, None).await
@@ -169,7 +241,7 @@ impl MemoryService {
         );
         let params = parse_search(&request, &actor)?;
         let started = Instant::now();
-        let (response, used_vector) = run_search_primed(
+        let (mut response, used_vector) = run_search_primed(
             state,
             &request.tenant_id,
             &request.workspace_id,
@@ -180,6 +252,9 @@ impl MemoryService {
             self.config.snippet_chars,
         )
         .await?;
+        for hit in &mut response.hits {
+            hit.metadata.remove("_versions");
+        }
         self.metrics
             .observe_search(started.elapsed(), response.hits.len(), used_vector);
         Ok(response)

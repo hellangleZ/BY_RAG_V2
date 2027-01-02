@@ -328,6 +328,24 @@
                 <button id="save-ontology-btn" class="btn btn-primary btn-sm" type="button">校验并保存</button>
               </div>
               <div id="ontology-visual-summary"></div>
+              <div id="fact-contract" class="muted" aria-live="polite"></div>
+              <details style="margin:12px 0;">
+                <summary>如何定义可发布的事实？</summary>
+                <p>先选一条能从原文或业务记录核对的关系。例如“订单服务部署在东区集群”。为两端命名类型，规定关系方向，再列出允许写入的属性。</p>
+                <pre class="json-editor" style="min-height:auto;white-space:pre-wrap;">{
+  "name": "production", "version": "1.0", "strict_mode": true,
+  "entity_types": [
+    {"name": "Service", "properties": ["owner"]},
+    {"name": "Cluster"}
+  ],
+  "relation_types": [{
+    "name": "DEPLOYED_IN",
+    "source_types": ["Service"],
+    "target_types": ["Cluster"]
+  }]
+}</pre>
+                <p>示例只供参考。保存会影响当前租户。AMF 发布始终严格校验，关系两端必须有明确类型。保存修改后，待发布的事实需要按新版本重新检查。</p>
+              </details>
               <textarea id="ontology-json-editor" class="json-editor"></textarea>
             </div>
 
@@ -428,6 +446,8 @@
 
             <div id="selected-files-list" class="file-queue" style="margin:10px 0;"></div>
 
+            <details style="margin:12px 0">
+              <summary>高级选项 · 默认按推荐配置处理</summary>
             <div class="field">
               <label for="build-chunk-sizes">分块大小（逗号分隔支持多粒度）</label>
               <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;">
@@ -445,7 +465,8 @@
               <label class="checkbox-row"><input type="checkbox" id="build-async-mode" checked /><span>后台异步执行（多机模式交由 Worker 集群消费）</span></label>
             </div>
 
-            <button id="build-submit-btn" class="btn btn-primary btn-full" type="button" disabled>构建 / 增量更新索引</button>
+            </details>
+            <button id="build-submit-btn" class="btn btn-primary btn-full" type="button" disabled>加入知识库</button>
             <div id="build-result" class="result-box hidden"></div>
 
             <hr class="divider" />

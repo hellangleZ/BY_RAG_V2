@@ -83,6 +83,7 @@ async fn openapi_json() -> Json<Value> {
             "/api/auth/token": {"post": {"summary": "Obtain JWT token"}},
             "/api/me": {"get": {"summary": "Current user"}},
             "/api/retrieve": {"post": {"summary": "Hybrid retrieval evidence"}},
+            "/api/passage": {"post": {"summary": "Resolve an exact passage revision"}},
             "/api/query": {"post": {"summary": "RAG query"}},
             "/api/query/stream": {"post": {"summary": "Streaming RAG query (SSE)"}},
             "/api/build": {"post": {"summary": "Ingest documents"}},

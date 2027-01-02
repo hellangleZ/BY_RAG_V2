@@ -74,7 +74,12 @@ pub fn prepare_write(plan: WritePlan) -> PreparedWrite {
         .is_some();
     if !has_explicit_expiry {
         if let Some(ttl_s) = plan.ttl_s {
-            crate::write::apply_relative_ttl(&mut metadata, &created_at, ttl_s);
+            let recorded_at = metadata
+                .get("recorded_at")
+                .and_then(Value::as_str)
+                .unwrap_or(&created_at)
+                .to_owned();
+            crate::write::apply_relative_ttl(&mut metadata, &recorded_at, ttl_s);
         } else if plan.expires_at.is_some() {
             // Already inserted by planner when explicit.
         } else {
@@ -428,37 +433,6 @@ pub async fn write_entry(
     workspace_id: String,
     actor: &Actor,
 ) -> ApiResult<WriteResponse> {
-    if plan.tier == Tier::Preferences {
-        if let Some(logical) = &plan.logical_key {
-            let guard = WorkspaceRegistry::lock_for_write(&state).await;
-            let previous_created = blocking_index(None, {
-                let path = plan.path.clone();
-                let logical = logical.clone();
-                let state = state.clone();
-                move || {
-                    Ok::<_, ApiError>(
-                        state
-                            .index
-                            .entries_for_path(&path)
-                            .map_err(ApiError::from)?
-                            .into_iter()
-                            .find(|row| row.logical_key.as_deref() == Some(logical.as_str()))
-                            .map(|row| row.created_at),
-                    )
-                }
-            })
-            .await?;
-            drop(guard);
-            if let Some(prev) = previous_created {
-                if let Some(iso) = iso_str_to_z(&prev) {
-                    plan.metadata
-                        .insert("created_at".to_string(), Value::String(iso));
-                }
-            }
-        }
-    }
-
-    let prepared = prepare_write(plan);
     let guard = WorkspaceRegistry::lock_for_write(&state).await;
     let (state_for_work, tenant_for_work, workspace_for_work, actor_for_work) = (
         state.clone(),
@@ -468,6 +442,40 @@ pub async fn write_entry(
     );
     blocking_index(None, move || -> ApiResult<WriteResponse> {
         let _guard = guard;
+        if plan.tier == Tier::Preferences {
+            let old = state_for_work
+                .index
+                .entries_for_path(&plan.path)?
+                .into_iter()
+                .find(|row| row.logical_key == plan.logical_key && row.logical_key.is_some());
+            if let Some(expected) = plan
+                .metadata
+                .get("expected_revision_id")
+                .and_then(Value::as_str)
+            {
+                if old.as_ref().map(|r| {
+                    r.metadata
+                        .get("revision_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&r.entry_id)
+                }) != Some(expected)
+                {
+                    return Err(ApiError::new(
+                        409,
+                        "Preference changed. Reload before editing.",
+                    ));
+                }
+            }
+            if let Some(iso) = old.as_ref().and_then(|r| iso_str_to_z(&r.created_at)) {
+                plan.metadata
+                    .insert("created_at".into(), Value::String(iso));
+            }
+            crate::lifecycle::carry_preference_versions(
+                &mut plan.metadata,
+                old.as_ref().map(|r| &r.metadata),
+            );
+        }
+        let prepared = prepare_write(plan);
         let auto_ids = if prepared.plan.auto_supersede && prepared.plan.tier == Tier::Semantic {
             find_auto_supersede_candidates(&state_for_work, &prepared.plan.metadata)?
         } else {
@@ -482,6 +490,25 @@ pub async fn write_entry(
         if !all_targets.is_empty() {
             verify_supersede_targets(&state_for_work, &all_targets, &actor_for_work)?;
         }
+        if let Some(expected) = prepared
+            .plan
+            .metadata
+            .get("expected_entry_id")
+            .and_then(Value::as_str)
+        {
+            if !all_targets.iter().any(|t| t == expected)
+                || state_for_work
+                    .index
+                    .entry_by_id(expected)
+                    .map_err(ApiError::from)?
+                    .is_none()
+            {
+                return Err(ApiError::new(
+                    409,
+                    "The version being edited no longer exists",
+                ));
+            }
+        }
         let mut response = persist_entry(
             &state_for_work,
             &prepared,
@@ -493,6 +520,7 @@ pub async fn write_entry(
                 &state_for_work,
                 &all_targets,
                 &prepared.entry_id,
+                &prepared.plan.metadata,
                 &tenant_for_work,
                 &workspace_for_work,
             )?;
@@ -581,6 +609,12 @@ fn verify_supersede_targets(
                     "cannot supersede another user's private memory entry",
                 ));
             }
+            if crate::lifecycle::is_superseded(&row.metadata) {
+                return Err(ApiError::new(
+                    409,
+                    "This memory was already revised. Reload the current version.",
+                ));
+            }
         }
     }
     Ok(())
@@ -592,6 +626,7 @@ fn mark_superseded_entries(
     state: &WorkspaceState,
     target_ids: &[String],
     new_entry_id: &str,
+    replacement: &byrag_types::Metadata,
     tenant_id: &str,
     workspace_id: &str,
 ) -> ApiResult<Vec<String>> {
@@ -638,6 +673,15 @@ fn mark_superseded_entries(
                         "superseded_by".to_string(),
                         Value::String(new_entry_id.to_string()),
                     );
+                    for (field, key) in [
+                        ("superseded_at", "recorded_at"),
+                        ("superseded_from", "valid_from"),
+                    ] {
+                        meta.insert(
+                            field.to_string(),
+                            replacement.get(key).cloned().unwrap_or(Value::Null),
+                        );
+                    }
                     let rendered = format_entry(&meta, "");
                     if let Some(header) = rendered.split('\n').next() {
                         *line = header.to_string();

@@ -191,6 +191,15 @@ impl QueryRequest {
 /// `POST /api/retrieve` response — exact fields from `api.py` `RetrieveResponse`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RetrieveResponse {
+    /// Evidence completeness is independent from HTTP success.
+    #[serde(default)]
+    pub evidence_status: String,
+    /// Channels that produced at least one hit.
+    #[serde(default)]
+    pub channels_used: Vec<String>,
+    /// Sanitized diagnostics for degraded evidence.
+    #[serde(default)]
+    pub channel_errors: Vec<String>,
     /// Ranked evidence documents (`DocumentSource`).
     pub source_documents: Vec<DocumentSource>,
     /// Nearest stored questions (or `[]`).

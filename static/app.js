@@ -290,7 +290,9 @@
         btn.classList.add("active");
         const s = sources[Number(btn.dataset.citeIdx)];
         const via = (s.matched_via || []).map((m) => channelLabel[m] || m).join(" / ");
-        preview.textContent = `[来源: ${s.source || s.id}${via ? " · 通道: " + via : ""}]\n\n${s.text}`;
+        const position = Number.isInteger(s.chunk_index) ? "第 " + (s.chunk_index + 1) + " 段" : s.id;
+        const version = s.passage_revision && "片段版本 " + s.passage_revision.slice(0, 12);
+        preview.textContent = [s.source || s.document_id, position, version, via].filter(Boolean).join(" · ") + "\n\n" + s.text;
         preview.classList.remove("hidden");
       });
     });
@@ -346,6 +348,9 @@
     const rd = data.routing_decision;
     showLatestRoute(rd);
     const gd = data.groundedness;
+    const hasErrors = data.channel_errors?.length || rd?.graph_status === "unavailable" || rd?.rerank_status === "fallback";
+    const status = hasErrors && (data.source_documents?.length || data.graph_context?.summary
+      ? "部分检索服务不可用，证据可能不全" : "检索未完成，无法确认资料是否存在");
     const verdictLabel = (v) => ({
       grounded: "已核验", partial: "部分核验", insufficient: "资料不足",
       ungrounded: "与资料矛盾", unknown: "未核验",
@@ -368,6 +373,7 @@
         <div class="msg-meta">
           ${routeBadge(rd)}
           ${data.warning ? `<span class="badge badge-warn">${escapeHtml(data.warning)}</span>` : ""}
+          ${status ? `<span class="badge badge-warn">${escapeHtml(status)}</span>` : ""}
           ${groundBadge}
           ${data.cache_hit ? `<span class="badge badge-ok">Cache Hit</span>` : ""}
           ${data.latency_ms != null ? `<span class="badge mono">${data.latency_ms} ms</span>` : ""}
@@ -834,12 +840,20 @@
   // --- Ontology UI (Structured Audit Panel, Zero Raw JSON Dumps) -----------
   async function loadOntologyData() {
     try {
-      const [ont, presetsRes] = await Promise.all([
+      const [ont, presetsRes, publication] = await Promise.all([
         apiFetch("/graph/ontology"),
         apiFetch("/graph/ontology/presets"),
+        apiFetch("/graph/facts/schema").catch(() => null),
       ]);
       state.ontology = ont;
       $("#ontology-json-editor").value = JSON.stringify(ont, null, 2);
+      const status = $("#fact-contract");
+      if (status) {
+        const count = publication?.relation_types?.length || 0;
+        status.textContent = publication
+          ? `已保存版本 ${publication.version} · ${publication.schema_revision.slice(0, 12)}。可严格发布 ${count} 种关系，另有 ${Math.max(0, ont.relation_types.length - count)} 种缺少完整的起点或终点类型。`
+          : "暂时无法读取事实发布规则。请确认租户已保存有效本体，并检查连接。";
+      }
 
       if (state.kg) {
         const { colorMap, relLabelMap } = buildOntologyMaps(ont);

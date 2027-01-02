@@ -1,9 +1,10 @@
-//! Retrieval: the three channels, run in parallel, then fused with RRF.
+//! Retrieval: parallel vector and lexical channels plus optional graph expansion, fused with RRF.
 //!
 //! 1. **question_vector** — nearest stored questions in Qdrant `byrag_questions`,
 //!    resolved to the chunks they map to (weight 1.05);
 //! 2. **document_vector** — nearest chunks in Qdrant `byrag_documents` (weight 1.0);
 //! 3. **bm25** — SQLite FTS5 over the tenant's corpus (weight 1.0, only when enabled).
+//! 4. **graph** — new passages containing a directly linked entity, from the same tenant.
 //!
 //! Mirrors `retriever.py` (`retrieve_documents`) and `core_logic.py`
 //! (`retrieval_metadata`): results carry `channel_ranks`, `retrieval_rank` and
@@ -44,6 +45,15 @@ pub struct DocumentSource {
     pub text: String,
     /// Source document name.
     pub source: Option<String>,
+    /// Stable source identifier, chunk locator and immutable revision of the cited passage.
+    #[serde(default)]
+    pub document_id: String,
+    /// Zero-based segment within the source when encoded in the upstream identifier.
+    #[serde(default)]
+    pub chunk_index: Option<usize>,
+    /// SHA-256 of the exact quoted text, independent of ranking and cache state.
+    #[serde(default)]
+    pub passage_revision: String,
     /// Best vector distance across vector channels.
     pub distance: Option<f64>,
     /// Best question-vector distance.
@@ -64,10 +74,21 @@ pub struct DocumentSource {
     pub final_rank: Option<usize>,
 }
 
+pub(crate) fn passage_revision(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
 impl DocumentSource {
     /// Convert a `FusedDoc` into a `DocumentSource` (no ranks yet).
     pub fn from_fused(doc: FusedDoc) -> Self {
+        let (document_id, index) = crate::corpus::split_chunk_id(&doc.id);
+        let chunk_index = (document_id != doc.id).then_some(index);
+        let passage_revision = passage_revision(&doc.text);
         Self {
+            document_id,
+            chunk_index,
+            passage_revision,
             id: Some(doc.id),
             text: doc.text,
             source: doc.source,
@@ -155,18 +176,10 @@ pub fn apply_final_order(retrieval: &Retrieval, docs: Vec<FusedDoc>) -> Vec<Docu
             let retrieval_rank = retrieval_rank_by_id.get(id.as_str()).copied().or(Some(index + 1));
             let channel_ranks = retrieval.channel_ranks.get(&id).cloned().unwrap_or_default();
             DocumentSource {
-                id: Some(id),
-                text: doc.text,
-                source: doc.source,
-                distance: doc.distance,
-                question_distance: doc.question_distance,
-                bm25_score: doc.bm25_score,
-                rrf_score: doc.rrf_score,
-                rerank_score: doc.rerank_score,
-                matched_via: doc.matched_via,
                 channel_ranks,
                 retrieval_rank,
                 final_rank: Some(index + 1),
+                ..DocumentSource::from_fused(doc)
             }
         })
         .collect()
@@ -211,21 +224,42 @@ pub async fn retrieve_with_embedding(
     query_vector: Option<Vec<f32>>,
 ) -> ApiResult<Retrieval> {
     validate_tenant_id(tenant_id)?;
+    let vector = match query_vector {
+        Some(v) => Ok(Some(v)),
+        None => embed_query_text(state, question).await,
+    };
+    Ok(
+        retrieve_prepared(state, tenant_id, question, candidate_k, use_bm25, vector)
+            .await?
+            .finish(),
+    )
+}
+
+pub(crate) struct Candidates {
+    channels: Vec<Channel>,
+    related_questions: Vec<RelatedQuestion>,
+    channel_errors: Vec<String>,
+    fused_limit: usize,
+}
+
+/// A failed prefetch is a completed attempt. Do not issue a second embedding request.
+pub(crate) async fn retrieve_prepared(
+    state: &AppState,
+    tenant_id: &str,
+    question: &str,
+    candidate_k: usize,
+    use_bm25: bool,
+    query_vector: ApiResult<Option<Vec<f32>>>,
+) -> ApiResult<Candidates> {
+    validate_tenant_id(tenant_id)?;
     let fused_limit = candidate_k.clamp(1, 100);
     let search_limit = channel_k(fused_limit);
-
-    let mut channel_errors: Vec<String> = Vec::new();
-    let vector = match query_vector {
-        Some(v) => Some(v),
-        None => match embed_query_text(state, question).await {
-            Ok(v) => v,
-            Err(error) => {
-                tracing::warn!(error = %error, "query embedding failed; vector channels skipped");
-                channel_errors.push("embedding unavailable".to_string());
-                None
-            }
-        },
-    };
+    let mut channel_errors = Vec::new();
+    let vector = query_vector.unwrap_or_else(|error| {
+        tracing::warn!(error = %error, "query embedding failed; vector channels skipped");
+        channel_errors.push("embedding unavailable".to_string());
+        None
+    });
 
     let (question_hits, document_hits, lexical_hits) = tokio::join!(
         async {
@@ -283,34 +317,108 @@ pub async fn retrieve_with_embedding(
             .collect(),
     };
 
-    let channels = [question_channel, document_channel, lexical_channel];
-    let mut channel_ranks: HashMap<String, BTreeMap<String, usize>> = HashMap::new();
-    for channel in &channels {
-        let mut seen: HashSet<&str> = HashSet::new();
-        let mut rank = 0usize;
-        for hit in &channel.hits {
-            if !seen.insert(hit.doc_id.as_str()) {
-                continue;
+    Ok(Candidates {
+        channels: vec![question_channel, document_channel, lexical_channel],
+        related_questions,
+        channel_errors,
+        fused_limit,
+    })
+}
+
+impl Candidates {
+    /// Expand at most eight neighbor names. An assertion or its attributes are never
+    /// a document. Resolve from the tenant corpus and do not count the same text twice.
+    pub(crate) async fn expand_graph(
+        &mut self,
+        state: &AppState,
+        tenant: &str,
+        question: &str,
+        graph: &crate::graph::GraphContext,
+    ) {
+        let question = question.to_lowercase();
+        let mut terms = Vec::new();
+        for name in graph.relations.iter().flat_map(|r| [&r.source, &r.target]) {
+            let term = name.trim().to_lowercase();
+            if (2..=96).contains(&term.chars().count())
+                && !question.contains(&term)
+                && !terms.contains(&term)
+            {
+                terms.push(term);
+                if terms.len() == 8 {
+                    break;
+                }
             }
-            rank += 1;
-            channel_ranks.entry(hit.doc_id.clone()).or_default().insert(channel.name.to_string(), rank);
         }
+        if terms.is_empty() {
+            return;
+        }
+        let result = lexical(
+            state,
+            tenant,
+            &terms.join(" "),
+            channel_k(self.fused_limit),
+            true,
+        )
+        .await;
+        let rows = unwrap_channel("graph", result, &mut self.channel_errors);
+        let direct: HashSet<_> = self
+            .channels
+            .iter()
+            .flat_map(|c| c.hits.iter().map(|h| h.doc_id.as_str()))
+            .collect();
+        let hits = rows
+            .into_iter()
+            .filter(|row| {
+                let text = row.text.to_lowercase();
+                !direct.contains(row.id.as_str()) && terms.iter().any(|term| text.contains(term))
+            })
+            .map(|row| ChannelHit::new(row.id, row.text, row.source).with_bm25_score(row.score))
+            .collect();
+        self.channels.push(Channel {
+            name: "graph",
+            weight: WEIGHT_BM25,
+            hits,
+        });
     }
 
-    let documents = fuse(&channels, fused_limit);
-    let channels_used = channels
-        .iter()
-        .filter(|channel| !channel.hits.is_empty())
-        .map(|channel| channel.name.to_string())
-        .collect();
+    pub(crate) fn finish(self) -> Retrieval {
+        let Candidates {
+            channels,
+            related_questions,
+            channel_errors,
+            fused_limit,
+        } = self;
+        let mut channel_ranks: HashMap<String, BTreeMap<String, usize>> = HashMap::new();
+        for channel in &channels {
+            let mut seen: HashSet<&str> = HashSet::new();
+            let mut rank = 0usize;
+            for hit in &channel.hits {
+                if !seen.insert(hit.doc_id.as_str()) {
+                    continue;
+                }
+                rank += 1;
+                channel_ranks
+                    .entry(hit.doc_id.clone())
+                    .or_default()
+                    .insert(channel.name.to_string(), rank);
+            }
+        }
 
-    Ok(Retrieval {
-        documents,
-        related_questions,
-        channels_used,
-        channel_errors,
-        channel_ranks,
-    })
+        let documents = fuse(&channels, fused_limit);
+        let channels_used = channels
+            .iter()
+            .filter(|channel| !channel.hits.is_empty())
+            .map(|channel| channel.name.to_string())
+            .collect();
+
+        Retrieval {
+            documents,
+            related_questions,
+            channels_used,
+            channel_errors,
+            channel_ranks,
+        }
+    }
 }
 
 /// Embed the question once; `Ok(None)` when a vector channel is not configured.

@@ -119,15 +119,9 @@ pub async fn prepare(
             let started = Instant::now();
             let res = retrieval::embed_query_text(state, question).await;
             timings_ms.insert("embedding".to_string(), elapsed_ms(started));
-            match res {
-                Ok(v) => v,
-                Err(error) => {
-                    tracing::warn!(error = %error, "query embedding failed");
-                    None
-                }
-            }
+            res
         } else {
-            None
+            Ok(None)
         }
     };
 
@@ -142,37 +136,44 @@ pub async fn prepare(
         question,
     };
 
-    let (vector, route): (Option<Vec<f32>>, ChannelSelection) = if auto_route && decision_configured {
-        let remote_route = async {
-            let inner_started = Instant::now();
-            let sel = decision_client::select_channels_with(&decision_cfg, &select_input).await;
-            (sel, elapsed_ms(inner_started))
+    let (vector, route): (ApiResult<Option<Vec<f32>>>, ChannelSelection) =
+        if auto_route && decision_configured {
+            let remote_route = async {
+                let inner_started = Instant::now();
+                let sel = decision_client::select_channels_with(&decision_cfg, &select_input).await;
+                (sel, elapsed_ms(inner_started))
+            };
+            let (embed_res, route_res) = tokio::join!(
+                embed_future,
+                tokio::time::timeout(std::time::Duration::from_secs(1), remote_route)
+            );
+            let route = match route_res {
+                Ok((sel, inner_ms)) => {
+                    timings_ms.insert("route".to_string(), inner_ms);
+                    sel
+                }
+                Err(_) => {
+                    // Deadline elapsed: choose locally without waiting for the remote decision.
+                    select_input.skip_remote = true;
+                    let fallback = decision_client::select_channels_with(
+                        &DecisionConfig {
+                            url: None,
+                            ..decision_cfg.clone()
+                        },
+                        &select_input,
+                    )
+                    .await;
+                    let mut fallback = fallback;
+                    fallback.route_source = "fallback".to_string();
+                    timings_ms.insert("route".to_string(), 1000.0);
+                    fallback
+                }
+            };
+            (embed_res, route)
+        } else {
+            let route = decision_client::select_channels_with(&decision_cfg, &select_input).await;
+            (embed_future.await, route)
         };
-        let (embed_res, route_res) = tokio::join!(
-            embed_future,
-            tokio::time::timeout(std::time::Duration::from_secs(1), remote_route)
-        );
-        let route = match route_res {
-            Ok((sel, inner_ms)) => {
-                timings_ms.insert("route".to_string(), inner_ms);
-                sel
-            }
-            Err(_) => {
-                // Deadline elapsed: choose locally without waiting for the remote decision.
-                select_input.skip_remote = true;
-                let fallback =
-                    decision_client::select_channels_with(&DecisionConfig { url: None, ..decision_cfg.clone() }, &select_input).await;
-                let mut fallback = fallback;
-                fallback.route_source = "fallback".to_string();
-                timings_ms.insert("route".to_string(), 1000.0);
-                fallback
-            }
-        };
-        (embed_res, route)
-    } else {
-        let route = decision_client::select_channels_with(&decision_cfg, &select_input).await;
-        (embed_future.await, route)
-    };
 
     let pool = candidate_k(top_k as u32, route.use_rerank);
 
@@ -189,14 +190,14 @@ pub async fn prepare(
     };
     let retrieval_started = Instant::now();
     let (retrieval_res, (graph_outcome, graph_elapsed)) = tokio::join!(
-        retrieval::retrieve_with_embedding(state, tenant_id, question, pool, route.use_bm25, vector),
+        retrieval::retrieve_prepared(state, tenant_id, question, pool, route.use_bm25, vector),
         graph_future,
     );
     timings_ms.insert("retrieval".to_string(), elapsed_ms(retrieval_started));
     if let Some(graph_ms) = graph_elapsed {
         timings_ms.insert("graph".to_string(), graph_ms);
     }
-    let retrieval = retrieval_res?;
+    let mut candidates = retrieval_res?;
 
     let (graph_lookup_failed, graph_context_inner, graph_summary) = match graph_outcome {
         GraphLookup::Skipped => (false, None, None),
@@ -206,6 +207,15 @@ pub async fn prepare(
             (false, Some(ctx), summary)
         }
     };
+
+    if let Some(ctx) = graph_context_inner.as_ref() {
+        let started = Instant::now();
+        candidates
+            .expand_graph(state, tenant_id, question, ctx)
+            .await;
+        timings_ms.insert("graph_documents".to_string(), elapsed_ms(started));
+    }
+    let retrieval = candidates.finish();
 
     // --- rerank ---------------------------------------------------------------
     let mut routing = route;
@@ -449,10 +459,30 @@ pub async fn run_retrieve(state: &AppState, tenant_id: &str, request: &RetrieveR
         .retrieval_results_total
         .add(prepared.documents.len() as u64);
 
+    let mut errors = prepared.retrieval.channel_errors;
+    if prepared.routing.graph_status == "unavailable" {
+        errors.push("graph unavailable".to_string());
+    }
+    if prepared.routing.rerank_status == "fallback" {
+        errors.push("rerank unavailable".to_string());
+    }
+    let has_evidence = !prepared.documents.is_empty();
     Ok(RetrieveResponse {
+        evidence_status: match (errors.is_empty(), has_evidence) {
+            (true, true) => "complete",
+            (true, false) => "empty",
+            (false, true) => "partial",
+            (false, false) => "unavailable",
+        }
+        .to_string(),
+        channels_used: prepared.retrieval.channels_used,
+        channel_errors: errors,
         source_documents: prepared.documents,
         related_questions: prepared.retrieval.related_questions.clone(),
-        graph_context: prepared.graph_context.as_ref().map(|g| GraphContextPayload::from(g.clone())),
+        graph_context: prepared
+            .graph_context
+            .as_ref()
+            .map(|g| GraphContextPayload::from(g.clone())),
         graph_enhanced: prepared.graph_summary.is_some(),
         routing_decision: Some(prepared.routing.clone()),
         timings_ms: prepared.timings_ms.clone(),

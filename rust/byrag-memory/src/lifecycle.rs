@@ -94,7 +94,16 @@ impl LifecycleFilter {
             }
         }
         if !self.include_superseded && is_superseded(metadata) {
-            return false;
+            // Older rows without revision times retain their original filtering.
+            let known = self
+                .as_of_ms
+                .is_none_or(|t| field_ms(metadata, "superseded_at").is_none_or(|at| at <= t));
+            let effective = self
+                .valid_at_ms
+                .is_none_or(|t| field_ms(metadata, "superseded_from").is_none_or(|at| at <= t));
+            if known && effective {
+                return false;
+            }
         }
         if is_expired_at(metadata, now_ms) {
             return false;
@@ -151,6 +160,90 @@ pub fn is_expired_at(metadata: &byrag_types::Metadata, now_ms: i64) -> bool {
         }
     }
     false
+}
+
+// The preference key remains one private entry. Keep bounded, non-expiring versions
+// with it so deletion also erases history and scheduled changes do not take effect early.
+pub(crate) fn carry_preference_versions(
+    meta: &mut byrag_types::Metadata,
+    previous: Option<&byrag_types::Metadata>,
+) {
+    meta.remove("_versions");
+    meta.insert(
+        "revision_id".into(),
+        Value::String(uuid::Uuid::new_v4().simple().to_string()),
+    );
+    // A direct byrag-mem preference upsert still removes its previous body by default.
+    if meta.remove("retain_preference_history") != Some(Value::Bool(true)) {
+        return;
+    }
+    let Some(old) = previous else { return };
+    if ["expires_at", "expires_at_s", "ttl_s", "superseded_by"]
+        .iter()
+        .any(|k| old.get(*k).is_some_and(|v| !v.is_null()))
+    {
+        return;
+    }
+    let mut history = old
+        .get("_versions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let fields = [
+        "id",
+        "revision_id",
+        "_request",
+        "source_actor",
+        "source_event_id",
+        "recorded_at",
+        "created_at",
+        "updated_at",
+        "valid_from",
+        "valid_until",
+        "value",
+    ];
+    let snapshot = fields
+        .into_iter()
+        .filter_map(|k| old.get(k).map(|v| (k.to_owned(), v.clone())))
+        .collect();
+    history.push(Value::Object(snapshot));
+    while history.len() > 32 || serde_json::to_vec(&history).map_or(usize::MAX, |b| b.len()) > 65536
+    {
+        if history.is_empty() {
+            break;
+        }
+        history.remove(0);
+    }
+    if !history.is_empty() {
+        meta.insert("_versions".into(), Value::Array(history));
+    }
+}
+
+pub(crate) fn preference_at<'a>(
+    meta: &'a byrag_types::Metadata,
+    filter: &LifecycleFilter,
+    now: i64,
+) -> Option<&'a byrag_types::Metadata> {
+    if is_expired_at(meta, now) || is_superseded(meta) && !filter.include_superseded {
+        return None;
+    }
+    let eligible = |row: &&byrag_types::Metadata| {
+        !filter.as_of_ms.is_some_and(|t| recorded_at_ms(row, "") > t)
+            && !filter
+                .valid_at_ms
+                .is_some_and(|t| field_ms(row, "valid_from").is_some_and(|r| r > t))
+    };
+    let prev = meta
+        .get("_versions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .rev()
+        .filter_map(Value::as_object);
+    std::iter::once(meta)
+        .chain(prev)
+        .find(eligible)
+        .filter(|row| filter.allows_entry(row, "", "preferences/", now))
 }
 
 fn field_ms(metadata: &byrag_types::Metadata, key: &str) -> Option<i64> {
